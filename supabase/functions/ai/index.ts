@@ -149,6 +149,10 @@ async function findFreeSlot(db: any, date: string, minutes: number): Promise<str
   const s = tryWindow(7 * 60, 22 * 60 + 30, busy); if (s >= 0) return toHM(s);
   return toHM(Math.max(earliest, 20 * 60));
 }
+// у каждого действия — причина «почему» (для истории пользователя)
+for (const f of TOOLS[0].functionDeclarations as { parameters: { properties: Record<string, unknown> } }[]) {
+  f.parameters.properties.reason = { type: 'STRING', description: 'Коротко, почему ты делаешь это изменение (покажется в истории пользователя)' };
+}
 const isTime = (t: unknown) => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
 const isDate = (d: unknown) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
 const area = (a: unknown) => (AREAS.includes(String(a)) ? String(a) : 'other');
@@ -173,12 +177,13 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
       if (a.title) patch.title = String(a.title).slice(0, 80);
       if (a.area) patch.area = area(a.area);
       if (a.steps) { patch.steps_text = steps(a.steps); }
-      const r = await db.from('schedule_blocks').update(patch).eq('id', a.id).select('id');
-      return r.data?.length ? { ok: true, info: 'блок изменён' } : fail(r.error?.message || 'блок не найден');
+      const r = await db.from('schedule_blocks').update(patch).eq('id', a.id).select('id,title,start_time,end_time,day_type');
+      const bb = r.data?.[0];
+      return bb ? { ok: true, info: `блок «${bb.title}» → ${bb.start_time}–${bb.end_time} (${({ weekday: 'будни', saturday: 'суббота', sunday: 'воскресенье' } as Record<string, string>)[bb.day_type] || bb.day_type})` } : fail(r.error?.message || 'блок не найден');
     }
     case 'delete_block': {
-      const r = await db.from('schedule_blocks').delete().eq('id', a.id).select('id');
-      return r.data?.length ? { ok: true, info: 'блок удалён' } : fail(r.error?.message || 'блок не найден');
+      const r = await db.from('schedule_blocks').delete().eq('id', a.id).select('id,title,start_time,end_time');
+      return r.data?.length ? { ok: true, info: `удалён блок «${r.data[0].title}» ${r.data[0].start_time}–${r.data[0].end_time}` } : fail(r.error?.message || 'блок не найден');
     }
     case 'set_day_off':
       if (!isDate(a.date)) return fail('неверная дата');
@@ -203,12 +208,12 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
       if (Array.isArray(a.days)) { patch.days = a.days; patch.date = null; }
       if (isDate(a.date)) { patch.date = a.date; patch.days = []; }
       if (typeof a.active === 'boolean') patch.active = a.active;
-      const r = await db.from('reminders').update(patch).eq('id', a.id).select('id');
-      return r.data?.length ? { ok: true, info: 'напоминание изменено' } : fail(r.error?.message || 'не найдено');
+      const r = await db.from('reminders').update(patch).eq('id', a.id).select('id,title,time');
+      return r.data?.length ? { ok: true, info: `напоминание «${r.data[0].title}» в ${r.data[0].time}` } : fail(r.error?.message || 'не найдено');
     }
     case 'delete_reminder': {
-      const r = await db.from('reminders').delete().eq('id', a.id).select('id');
-      return r.data?.length ? { ok: true, info: 'напоминание удалено' } : fail(r.error?.message || 'не найдено');
+      const r = await db.from('reminders').delete().eq('id', a.id).select('id,title');
+      return r.data?.length ? { ok: true, info: `удалено напоминание «${r.data[0].title}»` } : fail(r.error?.message || 'не найдено');
     }
     case 'set_tasks_for_day': {
       if (!isDate(a.date)) return fail('неверная дата');
@@ -248,8 +253,8 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
         `дело «${a.title}» ${a.date} в ${start}–${end}`);
     }
     case 'delete_task': {
-      const r = await db.from('day_tasks').delete().eq('id', a.id).select('id');
-      return r.data?.length ? { ok: true, info: 'дело удалено' } : fail(r.error?.message || 'не найдено');
+      const r = await db.from('day_tasks').delete().eq('id', a.id).select('id,title');
+      return r.data?.length ? { ok: true, info: `удалено дело «${r.data[0].title}»` } : fail(r.error?.message || 'не найдено');
     }
     case 'set_name':
       return check(await db.from('profiles').update({ name: String(a.name).slice(0, 60), updated_at: new Date().toISOString() }).eq('id', uid), `имя: ${a.name}`);
@@ -277,6 +282,7 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
 - Новое дополнительное дело («попробовать программу из видео», «посмотреть лекцию», «сходить в банк») → add_task. В note коротко объясни, что это и зачем и с чего начать; если пользователь не объяснил, что за программа, — объясни сам по своим знаниям (не выдумывай, если не знаешь — так и скажи). Ссылку передай в url. Если время не названо — не передавай start_time: дело само встанет в свободное время. После добавления скажи, на какое время поставил.
 - Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
 - После изменений кратко перечисли, что сделал. Время в формате HH:MM. Не выдумывай id — бери их из данных.
+- В КАЖДОМ вызове функции заполняй reason: коротко и по-человечески, почему ты это меняешь (это видно в истории).
 ${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Помогай с IELTS, учёбой и поступлением.' : ''}
 Долгая память о пользователе:
 ${(o.memory || []).map((m: { id: string; fact: string }) => `- [${m.id}] ${m.fact}`).join('\n') || '(пока пусто)'}
@@ -287,7 +293,7 @@ ${o.context ? `План на сегодня и завтра, как его ви�
 
 // Диалог с Gemini: до 5 раундов вызова функций
 // deno-lint-ignore no-explicit-any
-async function converse(system: string, contents: any[], db: any, uid: string, first?: string) {
+async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null } = {}) {
   const actions: string[] = []; const log: string[] = []; let reply = ''; let model = first || MODEL;
   for (let round = 0; round < 5; round++) {
     const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 1200 } }, log, round === 0 ? first : model);
@@ -303,8 +309,13 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
     // deno-lint-ignore no-explicit-any
     const responses: any[] = [];
     for (const c of calls) {
-      const res = await runTool(db, uid, c.functionCall.name, c.functionCall.args || {});
-      if (res.ok) actions.push(res.info);
+      const args = c.functionCall.args || {};
+      const res = await runTool(db, uid, c.functionCall.name, args);
+      if (res.ok) {
+        actions.push(res.info);
+        await db.from('change_log').insert({ user_id: uid, source: 'ai', action: c.functionCall.name, summary: res.info, reason: args.reason ? String(args.reason).slice(0, 400) : null,
+          request: meta.request ? meta.request.slice(0, 400) : null, chat_id: meta.chatId || null, for_date: isDate(args.date) ? args.date : null });
+      }
       log.push(`tool ${c.functionCall.name}: ${res.ok ? 'ok' : 'fail'} ${res.info}`);
       responses.push({ functionResponse: { name: c.functionCall.name, response: res } });
     }
@@ -447,7 +458,7 @@ Deno.serve(async req => {
 ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(пусто)'}
 После записи ответь одним предложением, сколько фактов добавил.`;
     try {
-      const rr = await converse(sys, [{ role: 'user', parts: [{ text: `Переписка:\n${talk.slice(-14000)}` }] }], db, user.id);
+      const rr = await converse(sys, [{ role: 'user', parts: [{ text: `Переписка:\n${talk.slice(-14000)}` }] }], db, user.id, undefined, { request: 'Собрать память из моих чатов' });
       if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
       return json({ reply: rr.reply, actions: rr.actions, changed: false, owner, used: owner ? used : used + 1, limit, model: rr.model });
     } catch (e) {
@@ -502,7 +513,8 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   contents.push({ role: 'user', parts: [{ text: message }] });
 
   let r;
-  try { r = await converse(system, contents, db, user.id, first); }
+  const t0iso = new Date().toISOString();
+  try { r = await converse(system, contents, db, user.id, first, { request: message, chatId }); }
   catch (e) {
     const msg = String((e as Error).message || e);
     console.error('gemini', msg);
@@ -516,6 +528,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     chatTitle = message.replace(/\s+/g, ' ').slice(0, 48) + (message.length > 48 ? '…' : '');
     const c = await db.from('ai_chats').insert({ user_id: user.id, title: chatTitle }).select('id').single();
     chatId = c.data?.id || null;
+    if (chatId && r.actions.length) await db.from('change_log').update({ chat_id: chatId }).is('chat_id', null).eq('source', 'ai').gte('created_at', t0iso);
   } else await db.from('ai_chats').update({ updated_at: new Date(t).toISOString() }).eq('id', chatId);
   await db.from('ai_messages').insert([
     { user_id: user.id, chat_id: chatId, role: 'user', content: message, created_at: new Date(t).toISOString() },

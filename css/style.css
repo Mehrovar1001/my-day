@@ -751,3 +751,39 @@ body:has(#app[data-tab="ai"]) { padding-bottom: calc(var(--nav-h) + env(safe-are
 .legend2 { display: flex; gap: 12px; margin-top: 8px; flex-wrap: wrap; } .legend2 span { display: inline-flex; align-items: center; gap: 4px; }
 .lg { width: 12px; height: 12px; border-radius: 3px; background: #2f6bf0; display: inline-block; }
 .lg.rep { background: repeating-linear-gradient(45deg, #f59e0b 0 3px, transparent 3px 6px); } .lg.offd { background: #4fd1a5; }
+
+/* ===== История ===== */
+.hist-top .hist-ic { width: 46px; height: 46px; border-radius: 16px; display: grid; place-items: center; background: var(--grad); color: #fff; flex: none; }
+.hist-top .hist-ic .ic { width: 24px; height: 24px; }
+.h-big { font-size: 17px; }
+.fut { display: flex; gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); }
+.fut-d { width: 64px; display: flex; flex-direction: column; flex: none; }
+.fut-task { color: var(--accent); margin-top: 2px; } .fut-task .ic { vertical-align: -3px; }
+.mile { padding: 8px 12px; border-radius: 12px; background: color-mix(in srgb, #f59e0b 14%, var(--surface-2)); margin-bottom: 6px; font-size: 14px; }
+.mile .ic { color: #d97706; }
+.hist-filter { margin: 14px 0 8px; }
+.hday { border-radius: 18px; background: var(--surface); border: 1px solid var(--edge); margin: 8px 0; overflow: hidden; -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); animation: rise .35s both; }
+.hday-head { width: 100%; display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 0; background: none; cursor: pointer; text-align: left; }
+.hday-date { display: flex; flex-direction: column; width: 92px; flex: none; }
+.hst { font-size: 11px; font-weight: 800; padding: 3px 9px; border-radius: 999px; white-space: nowrap; background: var(--surface-2); }
+.hst.ok { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+.hst.rep { background: color-mix(in srgb, #f59e0b 22%, transparent); color: #d97706; }
+.hst.miss { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.hst.off { background: color-mix(in srgb, #4fd1a5 22%, transparent); color: #0f8f6b; }
+.hst.today { background: var(--grad); color: #fff; }
+.hbar { flex: 1; height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; min-width: 30px; } .hbar i { display: block; height: 100%; background: var(--grad); }
+.hday-body { padding: 0 14px 12px; animation: rise .25s both; }
+.hsec { padding: 8px 0; border-top: 1px dashed var(--line); }
+.hsec-t { font-weight: 700; font-size: 13px; margin-bottom: 4px; display: flex; gap: 6px; align-items: center; } .hsec-t .ic { color: var(--accent); }
+.hsec.ai .hsec-t .ic { color: #6b47e8; }
+.hrow { display: flex; gap: 10px; font-size: 14px; padding: 3px 0; } .htime { color: var(--muted); font-variant-numeric: tabular-nums; width: 42px; flex: none; font-size: 13px; }
+.hchg { padding: 6px 10px; margin: 6px 0; border-radius: 12px; background: color-mix(in srgb, #b18cff 12%, var(--surface-2)); }
+.hwhy { font-size: 13px; margin: 2px 0 0 52px; }
+@media (max-width: 420px) { .hday-head { flex-wrap: wrap; } .hbar { order: 5; flex-basis: 100%; } .hday-date { width: auto; } }
+
+@media (min-width: 1024px) {
+  #app[data-tab="progress"][data-sub="history"] { column-count: 1; }
+  .hist-grid { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 24px; align-items: start; }
+  .hist-side { position: sticky; top: 24px; max-height: calc(100vh - 48px); overflow-y: auto; scrollbar-width: thin; }
+  .hist-side .card:first-child { margin-top: 0; } .hist-main .hist-filter { margin-top: 0; }
+}

@@ -36,6 +36,12 @@ function applyTheme(theme) {
 }
 applyTheme();
 
+// ---------- Журнал изменений ----------
+function logUser(action, summary, forDate = null) {
+  if (!store.user) return;
+  save('change_log', { source: 'user', action, summary: String(summary).slice(0, 300), for_date: forDate, created_at: new Date().toISOString() });
+}
+
 // ---------- Модель дня ----------
 function today() { return nowInTZ().date; }
 function profile() { return store.data.profiles[0] || {}; }
@@ -321,7 +327,7 @@ function renderInner() {
   }
   const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
   const y = window.scrollY;
-  app.dataset.tab = ui.tab;
+  app.dataset.tab = ui.tab; app.dataset.sub = ui.tab === 'progress' ? (ui.progTab || 'stats') : '';
   app.innerHTML = (views[ui.tab] || todayView)();
   window.scrollTo(0, y);
   tick();
@@ -530,6 +536,10 @@ function journalCard(date, now) {
 
 // ---------- Прогресс ----------
 function progressView() {
+  const tabs = `<header class="top"><h1>Прогресс</h1><div class="seg">${[['stats', 'progress', 'Статистика'], ['history', 'calendar', 'История']].map(([k, ic, v]) => `<button class="${(ui.progTab || 'stats') === k ? 'on' : ''}" data-act="prog-tab" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></header>`;
+  return tabs + ((ui.progTab || 'stats') === 'history' ? historyView() : statsView());
+}
+function statsView() {
   const t = today(); const mon = mondayOf(t); const sun = addDays(mon, 6);
   const month0 = t.slice(0, 8) + '01';
   const st = streakInfo();
@@ -553,8 +563,7 @@ function progressView() {
   const daysDone = Array.from({ length: 5 }, (_, i) => addDays(mon, i)).filter(d => d <= t && dayCounts(d)).length;
   const lastMock = store.data.mock_tests.filter(m => m.date >= mon && m.date <= sun).map(overall).filter(Boolean)[0];
 
-  return `<header class="top"><h1>Прогресс</h1></header>
-    <div class="tiles">
+  return `<div class="tiles">
       <div class="tile"><div class="big">${pct(dayPlan(t).ratio)}</div><div class="muted small">сегодня</div></div>
       <div class="tile"><div class="big">${pct(weekR)}</div><div class="muted small">неделя</div></div>
       <div class="tile"><div class="big">${pct(monthR)}</div><div class="muted small">месяц</div></div>
@@ -663,6 +672,100 @@ function planView() {
         <li>Через неделю перечитай свои заметки 5 минут.</li>
         <li>Обсуди главу с Claude: попроси задать вопросы и найти ошибки.</li>
       </ol></div>`;
+}
+
+
+// ---------- История ----------
+const tzTime = iso => { try { return new Intl.DateTimeFormat('ru', { timeZone: 'Asia/Dushanbe', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)); } catch { return ''; } };
+const tzDate = iso => { try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(new Date(iso)); } catch { return ''; } };
+const AI_ACTION_NAMES = { add_block: 'Добавил блок', update_block: 'Изменил блок', delete_block: 'Удалил блок', set_day_off: 'День отдыха', set_day_plan: 'Особое расписание', clear_day_override: 'Вернул распорядок',
+  add_reminder: 'Напоминание', update_reminder: 'Изменил напоминание', delete_reminder: 'Удалил напоминание', set_tasks_for_day: 'Задачи на день', remember: 'Запомнил', forget: 'Забыл',
+  write_journal: 'Дневник', add_mock_test: 'Пробник', add_university: 'Вуз', set_name: 'Имя', add_task: 'Новое дело', delete_task: 'Удалил дело' };
+function historyStart() {
+  const ds = [...store.data.checks.filter(c => c.done).map(c => c.date), ...store.data.journal.map(j => j.date), ...store.data.change_log.map(c => tzDate(c.created_at))].filter(Boolean).sort();
+  const f = firstDay();
+  return ds[0] && ds[0] < f ? ds[0] : f;
+}
+function stepTextFor(date, key) {
+  if (key.startsWith('mandala:')) return 'Мандала: ' + mandalaLabel(key.slice(8));
+  const p = dayPlan(date);
+  const all = [...p.all, ...(p.carried || [])];
+  const s = all.find(x => x.key === key); if (s) return s.t;
+  if (key.startsWith('carry:')) { const [, od, ...rest] = key.split(':'); const op = dayPlan(od); const o = op.all.find(x => x.key === rest.join(':')); return (o ? o.t : 'Перенесённое дело') + ` (с ${shortDay(od)})`; }
+  return 'Шаг';
+}
+function dayStatus(d) {
+  const p = dayPlan(d); const t = today();
+  if (d === t) return ['today', 'Сегодня'];
+  if (d > t) return ['future', 'Впереди'];
+  if (p.off) return ['off', 'Отдых'];
+  if (dayCounts(d)) return ['ok', p.light ? 'Засчитан · минимум' : 'Засчитан'];
+  if (repairInfo(d).repaired) return ['rep', 'Отработан'];
+  if (!p.total) return ['empty', 'Без плана'];
+  return ['miss', 'Пропуск'];
+}
+function historyView() {
+  const t = today(); const start = historyStart(); const f = ui.histFilter || 'all';
+  const dayN = diffDays(t, start) + 1;
+  const doneChecks = store.data.checks.filter(c => c.done);
+  const hours = doneChecks.reduce((a, c) => a + (c.minutes || 0), 0) / 60;
+  let okDays = 0, best = 0, run = 0;
+  for (let d = start; d <= t; d = addDays(d, 1)) { const ok = d < t ? dayOk(d) : dayCounts(d); if (ok) { okDays++; run++; best = Math.max(best, run); } else if (d < t) run = 0; }
+  const logs = store.data.change_log.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+
+  // Впереди: 7 дней и вехи
+  const future = [];
+  for (let i = 1; i <= 7; i++) {
+    const d = addDays(t, i); const p = dayPlan(d);
+    const main = p.items.filter(it => it.steps.length && !['rest', 'other'].includes(it.area) && it.block.kind !== 'catchup').slice(0, 3).map(it => it.title);
+    const tasks = p.items.filter(it => it.block.task).map(it => it.title);
+    future.push(`<div class="fut"><div class="fut-d"><b>${humanDate(d).split(',')[0]}</b><span class="small muted">${DOW_SHORT[parseD(d).getUTCDay()]}</span></div>
+      <div class="grow small">${p.off ? `${icon('palm', 'sm')} День отдыха` : `${main.map(esc).join(' · ') || 'Свой распорядок'}${tasks.length ? `<div class="fut-task">${icon('plus', 'sm')} ${tasks.map(esc).join(', ')}</div>` : ''}${p.light ? '<div class="muted">режим минимума</div>' : ''}`}</div>
+      <span class="pill">${p.total} шаг.</span></div>`);
+  }
+  const miles = isIelts() ? [['2027-01-10', 'Экзамен IELTS — цель 6.5'], ['2027-01-11', 'Старт: программирование и документы в вузы'], ['2027-02-01', 'Подача заявок с ранними дедлайнами']].filter(([d]) => d > t) : [];
+
+  // Прошлое по дням
+  const limit = ui.histDays || 14; const days = [];
+  for (let d = t; d >= start && days.length < limit; d = addDays(d, -1)) days.push(d);
+  const moreLeft = diffDays(days[days.length - 1] || t, start) > 0;
+  const dayCards = days.map(d => {
+    const p = dayPlan(d); const [cls, label] = dayStatus(d);
+    const done = doneChecks.filter(c => c.date === d).sort((a, b) => String(a.updated_at).localeCompare(String(b.updated_at)));
+    const j = store.data.journal.find(x => x.date === d);
+    const ai = logs.filter(l => l.source === 'ai' && tzDate(l.created_at) === d);
+    const mine = logs.filter(l => l.source === 'user' && tzDate(l.created_at) === d);
+    const showDone = f === 'all' || f === 'done', showAi = f === 'all' || f === 'ai', showMine = f === 'all' || f === 'user';
+    if (d !== t && !((showDone && done.length) || (showAi && ai.length) || (showMine && mine.length) || (f === 'all' && (j || cls === 'miss' || cls === 'off')))) return '';
+    const open = f !== 'all' || (ui.histOpen ? ui.histOpen.has(d) : d === t);
+    return `<div class="hday ${cls}">
+      <button class="hday-head" data-act="hist-day" data-d="${d}" aria-expanded="${open}">
+        <div class="hday-date"><b>${humanDate(d).split(',')[0]}</b><span class="small muted">${DOW_SHORT[parseD(d).getUTCDay()]} · день ${diffDays(d, start) + 1}</span></div>
+        <span class="hst ${cls}">${label}</span>
+        <span class="hbar"><i style="width:${Math.round(p.ratio * 100)}%"></i></span><b class="small">${pct(p.ratio)}</b>
+        <span class="chev ${open ? 'open' : ''}">${icon('chevD')}</span></button>
+      ${open ? `<div class="hday-body">
+        ${showDone ? (done.length ? `<div class="hsec"><div class="hsec-t">${icon('check', 'sm')} Сделано: ${done.length}</div>${(ui.histAll?.has(d) ? done : done.slice(0, 8)).map(c => `<div class="hrow"><span class="htime">${tzTime(c.updated_at)}</span><span>${esc(stepTextFor(d, c.step_key))}</span></div>`).join('')}${done.length > 8 && !ui.histAll?.has(d) ? `<button class="link small" data-act="hist-all" data-d="${d}">Показать все ${done.length}</button>` : ''}</div>`
+          : `<div class="hsec muted small">${d === t ? 'Сегодня пока ничего не отмечено — начни с 5 минут.' : 'Ничего не отмечено.'}</div>`) : ''}
+        ${f === 'all' && j && (j.went_well || j.went_bad) ? `<div class="hsec"><div class="hsec-t">${icon('moon', 'sm')} Дневник</div>${j.went_well ? `<div class="hrow"><span class="htime">+</span><span>${esc(j.went_well)}</span></div>` : ''}${j.went_bad ? `<div class="hrow"><span class="htime">−</span><span>${esc(j.went_bad)}</span></div>` : ''}</div>` : ''}
+        ${showAi && ai.length ? `<div class="hsec ai"><div class="hsec-t">${icon('sparkles', 'sm')} Помощник изменил</div>${ai.map(l => `<div class="hchg"><div class="hrow"><span class="htime">${tzTime(l.created_at)}</span><span><b>${esc(AI_ACTION_NAMES[l.action] || l.action)}:</b> ${esc(l.summary)}</span></div>
+            ${l.reason ? `<div class="hwhy"><b>Почему:</b> ${esc(l.reason)}</div>` : ''}${l.request ? `<div class="hwhy muted">По просьбе: «${esc(l.request)}»</div>` : ''}${l.chat_id ? `<button class="link small" data-act="hist-chat" data-id="${l.chat_id}">Открыть чат</button>` : ''}</div>`).join('')}</div>` : ''}
+        ${showMine && mine.length ? `<div class="hsec"><div class="hsec-t">${icon('edit', 'sm')} Ты изменил</div>${mine.map(l => `<div class="hrow"><span class="htime">${tzTime(l.created_at)}</span><span>${esc(l.summary)}</span></div>`).join('')}</div>` : ''}
+      </div>` : ''}
+    </div>`;
+  }).join('');
+
+  return `<div class="hist-grid"><div class="hist-side"><div class="card hist-top">
+      <div class="row gap"><div class="hist-ic">${icon('calendar')}</div><div class="grow"><div class="small muted">Ты начал</div><b class="h-big">${humanDate(start)}</b></div><div class="center"><div class="big">${dayN}</div><div class="small muted">день пути</div></div></div>
+      <div class="tiles mt10"><div class="tile"><div class="big">${okDays}</div><div class="muted small">дней засчитано</div></div><div class="tile"><div class="big">${doneChecks.length}</div><div class="muted small">шагов сделано</div></div>
+      <div class="tile"><div class="big">${hours.toFixed(1)}</div><div class="muted small">часов</div></div><div class="tile"><div class="big fl">${icon('flame')} ${best}</div><div class="muted small">лучшая серия</div></div></div>
+    </div>
+    <div class="card"><h3 class="h-ic">${icon('chevR')} Впереди</h3>
+      ${miles.map(([d, txt]) => `<div class="mile">${icon('star', 'sm')} <b>${humanDate(d).split(',')[0]}</b> — ${esc(txt)} <span class="small muted">через ${diffDays(d, t)} дн.</span></div>`).join('')}
+      ${future.join('')}</div></div>
+    <div class="hist-main"><div class="seg hist-filter">${[['all', 'Всё'], ['done', 'Сделано'], ['ai', 'Изменения ИИ'], ['user', 'Мои изменения']].map(([k, v]) => `<button class="${f === k ? 'on' : ''}" data-act="hist-filter" data-f="${k}">${v}</button>`).join('')}</div>
+    <div class="hist-list">${dayCards || '<p class="muted center small">Здесь пока пусто.</p>'}</div>
+    ${moreLeft ? `<button class="btn wide" data-act="hist-more">Показать ещё 14 дней</button>` : ''}</div></div>`;
 }
 
 // ---------- Вузы ----------
@@ -824,12 +927,13 @@ document.addEventListener('click', async e => {
         const time = fd.get('time'); const end = (() => { const m = toMin(time) + minutes; return `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; })();
         const days = fd.get('days') === 'weekday' ? ['weekday'] : fd.get('days') === 'weekend' ? ['saturday', 'sunday'] : ['weekday', 'saturday', 'sunday'];
         days.forEach(dt => save('schedule_blocks', { day_type: dt, start_time: time, end_time: end, title: `Навык: ${name}`, kind: `skill:${sk.id}`, area: 'mind', deleted: false }));
+        logUser('skill_add', `Новый навык «${name}» на ${months} мес., ${minutes} мин/день`);
         closeModal(); toast(`План для «${name}» построен и добавлен в твой день`);
       }, 'Построить план');
       break;
     case 'skill-del': {
       const s = store.data.skills.find(x => x.id === el.dataset.id);
-      if (s && confirm(`Удалить навык «${s.name}» и его блоки?`)) { store.data.schedule_blocks.filter(b => b.kind === `skill:${s.id}`).forEach(b => remove('schedule_blocks', b)); remove('skills', s); }
+      if (s && confirm(`Удалить навык «${s.name}» и его блоки?`)) { store.data.schedule_blocks.filter(b => b.kind === `skill:${s.id}`).forEach(b => remove('schedule_blocks', b)); remove('skills', s); logUser('skill_del', `Удалён навык «${s.name}»`); }
       break;
     }
     case 'theme': { applyTheme(el.dataset.t); if (store.user) save('profiles', { ...profile(), id: store.user.id, theme: el.dataset.t }); render(); break; }
@@ -839,10 +943,11 @@ document.addEventListener('click', async e => {
       modal(b.id ? 'Блок распорядка' : 'Новый блок', blockForm(b), fd => {
         const row = { ...b, title: fd.get('title'), start_time: fd.get('start_time'), end_time: fd.get('end_time'), kind: fd.get('kind') || 'custom', area: fd.get('area'), steps_text: fd.get('steps_text') || null, deleted: false };
         if (row.end_time <= row.start_time) return toast('Конец должен быть позже начала');
-        if (b.id) { save('schedule_blocks', row); closeModal(); return; }
+        if (b.id) { save('schedule_blocks', row); logUser('block_edit', `Блок «${row.title}» ${row.start_time}–${row.end_time} (${({ weekday: 'будни', saturday: 'суббота', sunday: 'воскресенье' })[row.day_type] || ''})`); closeModal(); return; }
         const types = ['weekday', 'saturday', 'sunday'].filter(k => fd.get('dt_' + k));
         if (!types.length) return toast('Выбери хотя бы один тип дня');
         types.forEach(dt => save('schedule_blocks', { ...row, id: undefined, day_type: dt }));
+        logUser('block_add', `Новый блок «${row.title}» ${row.start_time}–${row.end_time}`);
         closeModal(); toast('Блок добавлен');
       }, 'Сохранить', b.id ? `<button type="button" class="btn danger small" data-act="block-del" data-id="${b.id}">Удалить</button>` : '');
       break;
@@ -862,14 +967,14 @@ document.addEventListener('click', async e => {
         if (fd.get('repeat') === 'once') { row.date = fd.get('date'); row.days = []; }
         else { row.date = null; row.days = [0, 1, 2, 3, 4, 5, 6].filter(d => fd.get('d' + d)); if (!row.days.length) return toast('Выбери дни'); }
         if (!row.title) return;
-        save('reminders', row); closeModal(); askNotify(); toast('Напоминание сохранено');
+        save('reminders', row); logUser(r.id ? 'reminder_edit' : 'reminder_add', `Напоминание «${row.title}» в ${row.time} (${repeatLabel(row)})`); closeModal(); askNotify(); toast('Напоминание сохранено');
       }, 'Сохранить', `${r.id ? `<button type="button" class="btn danger small" data-act="rem-del" data-id="${r.id}">Удалить</button><button type="button" class="btn small" data-act="rem-ics" data-id="${r.id}">${icon('calendar')} В календарь телефона</button>` : ''}`);
       break;
     }
-    case 'rem-del': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r && confirm(`Удалить «${r.title}»?`)) { remove('reminders', r); closeModal(); } break; }
+    case 'rem-del': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r && confirm(`Удалить «${r.title}»?`)) { remove('reminders', r); logUser('reminder_del', `Удалено напоминание «${r.title}»`); closeModal(); } break; }
     case 'rem-ics': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r) downloadICS(r); break; }
     case 'notif-allow': askNotify(true); break;
-    case 'ov-clear': { const o = overrideFor(el.dataset.date); if (o) { remove('day_overrides', o); toast('Обычный распорядок вернулся'); } break; }
+    case 'ov-clear': { const o = overrideFor(el.dataset.date); if (o) { remove('day_overrides', o); logUser('override_clear', `${humanDate(o.date).split(',')[0]}: вернул обычный распорядок вместо ${o.mode === 'off' ? 'дня отдыха' : 'особого расписания'}`, o.date); toast('Обычный распорядок вернулся'); } break; }
     case 'go-ai': ai.pendingView = el.dataset.v || 'chat'; goTab('ai'); break;
     case 'ai-chip': sendAI(el.dataset.q); break;
     case 'ai-mic': toggleMic(); break;
@@ -886,12 +991,19 @@ document.addEventListener('click', async e => {
         fd => { save('profiles', { ...profile(), id: store.user.id, settings: { ...st, why: String(fd.get('why') || '').trim().slice(0, 300) } }); closeModal(); toast('Сохранено. Помощник будет напоминать об этом 💙'); });
       break;
     }
+    case 'prog-tab': ui.progTab = el.dataset.t; render(); window.scrollTo(0, 0); break;
+    case 'hist-filter': ui.histFilter = el.dataset.f; render(); break;
+    case 'hist-all': (ui.histAll ||= new Set()).add(el.dataset.d); render(); break;
+    case 'hist-more': ui.histDays = (ui.histDays || 14) + 14; render(); break;
+    case 'hist-day': { ui.histOpen ||= new Set([today()]); const d = el.dataset.d; ui.histOpen.has(d) ? ui.histOpen.delete(d) : ui.histOpen.add(d); render(); break; }
+    case 'hist-chat': setChat(el.dataset.id); ai.fresh = false; ai.pendingView = 'chat'; goTab('ai'); break;
     case 'carry-all': ui.carryAll = true; render(); break;
     case 'light-day': {
       const d = ui.date || today(); const st = { ...(profile().settings || {}) }; const light = { ...(st.light || {}) };
       if (light[d]) delete light[d]; else light[d] = true;
       for (const k of Object.keys(light)) if (k < addDays(today(), -30)) delete light[k];
       save('profiles', { ...profile(), id: store.user.id, settings: { ...st, light } });
+      logUser('light', `${humanDate(d).split(',')[0]}: ${light[d] ? 'включён режим «Тяжёлый день — минимум»' : 'выключен режим минимума'}`, d);
       toast(light[d] ? 'Минимум на сегодня: только самое важное и по 2 шага. Маленький шаг лучше нуля 💙' : 'Обычный план вернулся');
       break;
     }
@@ -910,12 +1022,13 @@ document.addEventListener('click', async e => {
         const url = String(fd.get('url') || '').trim(); if (url && !/^https?:\/\//i.test(url)) return toast('Ссылка должна начинаться с http:// или https://');
         const date = fd.get('date'); const min = Number(fd.get('min')) || 30;
         const startM = fd.get('start') ? toMin(fd.get('start')) : (t.id && t.date === date ? toMin(t.start_time) : freeSlot(date, min));
+        logUser(t.id ? 'task_edit' : 'task_add', `${t.id ? 'Изменено' : 'Новое'} дело «${title}» на ${humanDate(date).split(',')[0]} в ${hm(startM)}`, date);
         save('day_tasks', { ...t, date, title, note: String(fd.get('note') || '').trim() || null, url: url || null, start_time: hm(startM), end_time: hm(Math.min(startM + min, 23 * 60 + 55)), area: t.area || 'other' });
         closeModal(); toast(`Дело поставлено на ${hm(startM)}`);
       }, 'Сохранить', t.id ? `<button type="button" class="btn danger small" data-act="task-del" data-id="${t.id}">Удалить</button>` : '');
       break;
     }
-    case 'task-del': { const t = store.data.day_tasks.find(x => x.id === el.dataset.id); if (t && confirm(`Удалить дело «${t.title}»?`)) { remove('day_tasks', t); closeModal(); } break; }
+    case 'task-del': { const t = store.data.day_tasks.find(x => x.id === el.dataset.id); if (t && confirm(`Удалить дело «${t.title}»?`)) { remove('day_tasks', t); logUser('task_del', `Удалено дело «${t.title}»`, t.date); closeModal(); } break; }
     case 'letter-close': closeLetter(); break;
     case 'letter-day': queueLetter({ title: 'Письмо на сегодня', sub: humanDate(today()), text: morningText(today()), icon: 'sunSmall' }); break;
     case 'letter-blk': { const it = dayPlan(el.dataset.date).items.find(i => i.block.id === el.dataset.id); if (it) queueLetter({ title: it.title, sub: `${it.block.start_time}–${it.block.end_time}`, text: blockText(el.dataset.date, it), icon: 'timer' }); break; }
@@ -928,8 +1041,8 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'ai-del-mem': await sb.from('ai_memory').delete().eq('id', el.dataset.id); await loadMemory(); renderAI(); break;
-    case 'block-del': { const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id); if (b && confirm(`Удалить блок «${b.title}»?`)) { remove('schedule_blocks', b); closeModal(); } break; }
-    case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) resetSchedule(); break;
+    case 'block-del': { const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id); if (b && confirm(`Удалить блок «${b.title}»?`)) { remove('schedule_blocks', b); logUser('block_del', `Удалён блок «${b.title}» ${b.start_time}–${b.end_time}`); closeModal(); } break; }
+    case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) { resetSchedule(); logUser('schedule_reset', 'Распорядок возвращён к варианту по умолчанию'); } break;
     case 'sync-now': await flush(); await pull(); toast(store.queue.length ? 'Часть данных ждёт сети' : 'Всё синхронизировано'); break;
     case 'export': exportJSON(); break;
     case 'install': if (window.__installPrompt) window.__installPrompt.prompt(); else showInstall(); break;
