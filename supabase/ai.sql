@@ -10,6 +10,7 @@ drop policy if exists "read own role" on public.app_roles;
 create policy "read own role" on public.app_roles for select to authenticated using ((select auth.uid()) = user_id);
 revoke all on public.app_roles from anon, authenticated;
 grant select on public.app_roles to authenticated;
+grant select, insert, update, delete on public.app_roles to service_role;
 
 -- Счётчик запросов к ИИ по дням. Пишет только сервер (Edge Function), пользователь только читает.
 create table if not exists public.ai_usage (
@@ -23,6 +24,7 @@ drop policy if exists "read own usage" on public.ai_usage;
 create policy "read own usage" on public.ai_usage for select to authenticated using ((select auth.uid()) = user_id);
 revoke all on public.ai_usage from anon, authenticated;
 grant select on public.ai_usage to authenticated;
+grant select, insert, update, delete on public.ai_usage to service_role;
 
 -- История переписки (короткая память)
 create table if not exists public.ai_messages (

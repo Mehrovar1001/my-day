@@ -10,29 +10,59 @@ const SERVICE = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const GEMINI_KEY = Deno.env.get('GEMINI_API_KEY');
 const MODEL = Deno.env.get('GEMINI_MODEL') || 'gemini-4-hydrogen';
 // Если основная модель перегружена или недоступна — пробуем запасные по очереди
-const FALLBACKS = (Deno.env.get('GEMINI_FALLBACKS') || 'gemini-3.7-flash,gemini-3.5-flash,gemini-flash-latest').split(',').map(x => x.trim()).filter(Boolean);
+const FALLBACKS = (Deno.env.get('GEMINI_FALLBACKS') || 'gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.5-flash,gemini-3.6-flash').split(',').map(x => x.trim()).filter(Boolean);
 const MODELS = [MODEL, ...FALLBACKS.filter(m => m !== MODEL)];
 
+// Быстрые ответы: минимальное «обдумывание». Если модель не поддерживает параметр — пробуем мягче, потом без него.
+const THINK_VARIANTS = (m: string) => m.startsWith('gemini-2.5')
+  ? [{ thinkingBudget: 0 }, null]
+  : [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }, null];
+const thinkOk: Record<string, number> = {}; // запоминаем рабочий вариант для модели (на время жизни функции)
+
+const skipUntil: Record<string, number> = {}; // модели с исчерпанным лимитом/перегрузкой пропускаем на время
+let preferred = 0;                              // с какой модели начинать (та, что недавно ответила)
+
 // deno-lint-ignore no-explicit-any
-async function gemini(payload: unknown): Promise<{ data: any; model: string }> {
+async function gemini(payload: any, log: string[] = []): Promise<{ data: any; model: string }> {
   let lastErr = '';
-  for (const m of MODELS) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY! }, body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) return { data, model: m };
+  const order = [...MODELS.slice(preferred), ...MODELS.slice(0, preferred)].sort((a, b) => MODELS.indexOf(a) - MODELS.indexOf(b));
+  for (const m of order) {
+    if ((skipUntil[m] || 0) > Date.now() && m !== order[order.length - 1]) { log.push(`${m}: skip`); continue; }
+    const variants = THINK_VARIANTS(m);
+    let v = thinkOk[m] ?? 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const think = variants[v];
+      const body = { ...payload, generationConfig: { ...payload.generationConfig, ...(think ? { thinkingConfig: think } : {}) } };
+      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 9000);
+      const t0 = Date.now();
+      let res: Response; let data: any = {};
+      try {
+        res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY! }, body: JSON.stringify(body), signal: ctrl.signal,
+        });
+        data = await res.json().catch(() => ({}));
+      } catch (_e) {
+        clearTimeout(timer); lastErr = 'timeout'; log.push(`${m}: timeout`); skipUntil[m] = Date.now() + 60000; break;
+      }
+      clearTimeout(timer);
+      log.push(`${m}${think ? ' ' + JSON.stringify(think) : ''}: ${res.status} ${Date.now() - t0}ms`);
+      if (res.ok) { thinkOk[m] = v; preferred = MODELS.indexOf(m); return { data, model: m }; }
       lastErr = data?.error?.message || `Gemini ${res.status}`;
-      const busy = [429, 500, 503, 504].includes(res.status) || /high demand|overloaded|unavailable/i.test(lastErr);
-      const missing = res.status === 404 || /not found|not supported/i.test(lastErr);
-      if (res.status === 400 && !missing) throw new Error(lastErr); // ошибка запроса/ключа — запасные не помогут
-      if (missing) break;                                            // такой модели нет — следующая
-      if (busy && attempt === 0) { await new Promise(r => setTimeout(r, 900)); continue; } // одна повторная попытка
+      if (res.status === 400 && /think/i.test(lastErr) && v < variants.length - 1) { v++; thinkOk[m] = v; continue; }
+      if (res.status === 404 || /not found|not supported for generateContent/i.test(lastErr)) { skipUntil[m] = Date.now() + 3600000; break; }
+      if (res.status === 400 || res.status === 401 || res.status === 403) throw new Error(lastErr);
+      if (res.status === 429) { // лимит: ждём до сброса (Google пишет «retry in …»), минимум минуту
+        const h = /retry in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/.exec(lastErr);
+        const ms = h ? ((+(h[1] || 0)) * 3600 + (+(h[2] || 0)) * 60 + (+(h[3] || 0))) * 1000 : 60000;
+        skipUntil[m] = Date.now() + Math.max(60000, ms); break;
+      }
+      if (/high demand|overloaded/i.test(lastErr)) { skipUntil[m] = Date.now() + 45000; break; }
+      if (res.status >= 500 && attempt === 0) { await new Promise(r => setTimeout(r, 400)); continue; }
       break;
     }
   }
-  throw new Error(lastErr);
+  preferred = 0;
+  const err = new Error(lastErr) as Error & { log?: string[] }; err.log = log; throw err;
 }
 const DAILY_LIMIT = Number(Deno.env.get('AI_DAILY_LIMIT') || 10);
 const TZ = 'Asia/Dushanbe';
@@ -157,9 +187,104 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
   return fail('неизвестная команда');
 }
 
+const DIAG_TOKEN = Deno.env.get('AI_DIAG_TOKEN'); // временная самопроверка (секрет задаёт разработчик; без него режим выключен)
+
+// deno-lint-ignore no-explicit-any
+function buildSystem(o: { name?: string; now: ReturnType<typeof nowTZ>; owner: boolean; memory: any[]; snapshot: unknown; context?: string }) {
+  return `Ты — ИИ-помощник в приложении «Мой день». Пользователь: ${o.name || 'без имени'}.
+Сейчас: ${o.now.date} (${o.now.weekday}), ${o.now.time}, часовой пояс ${TZ}.
+Отвечай сразу, по-русски, дружелюбно, коротко (1–4 предложения) и по делу, без давления. Поддерживай, если день не получился.
+Ты можешь МЕНЯТЬ данные пользователя только через функции. Правила:
+- «Сегодня/в такой-то день не могу заниматься», «сегодня занят, освободи день» → set_day_off на эту дату (распорядок не удаляй).
+- «Перенеси дела на завтра» → set_day_off на сегодня и set_tasks_for_day на завтра с главными делами сегодняшнего дня.
+- Разовое изменение одного дня (появилась работа, перенести блок только сегодня) → set_day_plan с ПОЛНЫМ списком блоков на этот день: возьми обычный распорядок этого типа дня и измени нужное.
+- Постоянные изменения → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday).
+- Напоминания → add_reminder / update_reminder / delete_reminder (days: 0=вс … 6=сб).
+- Важные долгие факты о человеке (работа, цели, привычки) → remember. Не запоминай мелочи.
+- Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
+- После изменений кратко перечисли, что сделал. Время в формате HH:MM. Не выдумывай id — бери их из данных.
+${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Помогай с IELTS, учёбой и поступлением.' : ''}
+Долгая память о пользователе:
+${(o.memory || []).map((m: { id: string; fact: string }) => `- [${m.id}] ${m.fact}`).join('\n') || '(пока пусто)'}
+Данные пользователя (JSON):
+${JSON.stringify(o.snapshot).slice(0, 12000)}
+${o.context ? `План на сегодня и завтра, как его видит пользователь в приложении:\n${String(o.context).slice(0, 5000)}` : ''}`;
+}
+
+// Диалог с Gemini: до 5 раундов вызова функций
+// deno-lint-ignore no-explicit-any
+async function converse(system: string, contents: any[], db: any, uid: string) {
+  const actions: string[] = []; const log: string[] = []; let reply = ''; let model = MODEL;
+  for (let round = 0; round < 5; round++) {
+    const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 1200 } }, log);
+    model = r.model;
+    const cand = r.data.candidates?.[0]; const content = cand?.content;
+    if (!content?.parts?.length) { reply = cand?.finishReason === 'SAFETY' ? 'Не могу ответить на это. Давай о другом?' : ''; break; }
+    contents.push(content); // целиком, вместе с подписями мыслей модели
+    // deno-lint-ignore no-explicit-any
+    const calls = content.parts.filter((p: any) => p.functionCall);
+    // deno-lint-ignore no-explicit-any
+    const text = content.parts.filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('').trim();
+    if (!calls.length) { reply = text; break; }
+    // deno-lint-ignore no-explicit-any
+    const responses: any[] = [];
+    for (const c of calls) {
+      const res = await runTool(db, uid, c.functionCall.name, c.functionCall.args || {});
+      if (res.ok) actions.push(res.info);
+      log.push(`tool ${c.functionCall.name}: ${res.ok ? 'ok' : 'fail'} ${res.info}`);
+      responses.push({ functionResponse: { name: c.functionCall.name, response: res } });
+    }
+    contents.push({ role: 'user', parts: responses });
+  }
+  if (!reply) reply = actions.length ? 'Готово ✅' : 'Хм, не уверен, что понял. Можешь сказать иначе?';
+  return { reply, actions, model, log };
+}
+
+// Поддельная база для самопроверки: принимает любые запросы и ничего не пишет
+function fakeDb(log: string[]) {
+  // deno-lint-ignore no-explicit-any
+  const mk = (path: string): any => new Proxy(function () {}, {
+    get(_t, k) {
+      if (k === 'then') return (res: (v: unknown) => void) => res({ data: [{ id: 'fake' }], error: null });
+      return (...a: unknown[]) => { if (['insert', 'upsert', 'update', 'delete'].includes(String(k))) log.push(`${path}.${String(k)} ${JSON.stringify(a[0] ?? '').slice(0, 220)}`); return mk(`${path}.${String(k)}`); };
+    },
+  });
+  return { from: (t: string) => mk(t) };
+}
+
+async function diag() {
+  const now = nowTZ();
+  const schedule = [
+    ['b1', 'weekday', '07:00', '07:30', 'Утро без телефона', 'morning', 'mind'], ['b2', 'weekday', '08:00', '15:00', 'Школа', 'school', 'other'],
+    ['b3', 'weekday', '16:00', '17:50', 'IELTS блок 1', 'ielts1', 'ielts'], ['b4', 'weekday', '17:50', '18:30', 'Спорт', 'sport', 'sport'],
+    ['b5', 'weekday', '19:00', '20:40', 'IELTS блок 2', 'ielts2', 'ielts'], ['b6', 'weekday', '21:40', '22:10', 'Книга', 'book', 'books'],
+  ].map(([id, day_type, start_time, end_time, title, kind, area]) => ({ id, day_type, start_time, end_time, title, kind, area }));
+  const snapshot = { profile: { name: 'Тест' }, schedule, reminders: [], day_overrides_next_14_days: [] };
+  const system = buildSystem({ name: 'Тест', now, owner: true, memory: [], snapshot });
+  const prompts = ['Привет', 'Сегодня я занят. Переведи мои дела на завтра, чтоб сегодня был свободный день'];
+  const out = [];
+  for (const q of prompts) {
+    const writes: string[] = []; const t0 = Date.now();
+    try {
+      const r = await converse(system, [{ role: 'user', parts: [{ text: q }] }], fakeDb(writes), '00000000-0000-0000-0000-000000000000');
+      out.push({ q, ms: Date.now() - t0, model: r.model, reply: r.reply, actions: r.actions, writes, log: r.log });
+    } catch (e) { out.push({ q, ms: Date.now() - t0, error: String((e as Error).message || e).slice(0, 300), log: (e as { log?: string[] }).log }); }
+  }
+  // список доступных моделей (только названия)
+  const lm = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': GEMINI_KEY! } }).then(r => r.json()).catch(() => ({}));
+  // deno-lint-ignore no-explicit-any
+  const models = (lm.models || []).map((m: any) => m.name.replace('models/', '')).filter((n: string) => /flash|hydrogen|pro|carbon|argon/.test(n));
+  return { now, models_chain: MODELS, available: models, results: out };
+}
+
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   if (req.method !== 'POST') return json({ error: 'method' }, 405);
+  const body = await req.json().catch(() => ({}));
+  if (body.action === 'diag') {
+    if (!DIAG_TOKEN || body.token !== DIAG_TOKEN || !GEMINI_KEY) return json({ error: 'forbidden' }, 403);
+    return json(await diag());
+  }
   const auth = req.headers.get('Authorization');
   if (!auth) return json({ error: 'auth' }, 401);
 
@@ -168,11 +293,13 @@ Deno.serve(async req => {
   const { data: { user } } = await db.auth.getUser();
   if (!user) return json({ error: 'auth' }, 401);
 
-  const body = await req.json().catch(() => ({}));
   const now = nowTZ();
-  const role = await admin.from('app_roles').select('role').eq('user_id', user.id).maybeSingle();
+  const [role, usage] = await Promise.all([
+    admin.from('app_roles').select('role').eq('user_id', user.id).maybeSingle(),
+    admin.from('ai_usage').select('count').eq('user_id', user.id).eq('day', now.date).maybeSingle(),
+  ]);
+  if (role.error || usage.error) console.error('roles/usage', role.error?.message, usage.error?.message);
   const owner = role.data?.role === 'owner';
-  const usage = await admin.from('ai_usage').select('count').eq('user_id', user.id).eq('day', now.date).maybeSingle();
   const used = usage.data?.count || 0;
   const limit = owner ? null : DAILY_LIMIT;
 
@@ -181,82 +308,50 @@ Deno.serve(async req => {
   const message = String(body.message || '').trim().slice(0, 2000);
   if (!message) return json({ error: 'empty' }, 400);
   if (!owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
-  await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
 
   // ---- данные пользователя (через RLS) ----
-  const in14 = (() => { const d = new Date(now.date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + 14); return d.toISOString().slice(0, 10); })();
-  const ago7 = (() => { const d = new Date(now.date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() - 7); return d.toISOString().slice(0, 10); })();
+  const shift = (n: number) => { const d = new Date(now.date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
   const [prof, blocks, rems, ovs, skills, journal, mem, hist, checks, mocks, unis] = await Promise.all([
     db.from('profiles').select('name').maybeSingle(),
     db.from('schedule_blocks').select('id,day_type,start_time,end_time,title,kind,area,steps_text').eq('deleted', false).order('start_time'),
     db.from('reminders').select('id,title,time,days,date,active'),
-    db.from('day_overrides').select('date,mode,note,blocks').gte('date', now.date).lte('date', in14),
+    db.from('day_overrides').select('date,mode,note,blocks').gte('date', now.date).lte('date', shift(14)),
     db.from('skills').select('name,months,daily_minutes,start_date').eq('active', true),
-    db.from('journal').select('date,went_well,went_bad,tomorrow').gte('date', ago7).order('date', { ascending: false }).limit(7),
+    db.from('journal').select('date,went_well,went_bad,tomorrow').gte('date', shift(-7)).order('date', { ascending: false }).limit(7),
     db.from('ai_memory').select('id,fact').order('created_at'),
-    db.from('ai_messages').select('role,content').order('created_at', { ascending: false }).limit(20),
-    db.from('checks').select('date,done').gte('date', ago7).eq('done', true),
+    db.from('ai_messages').select('role,content,created_at').order('created_at', { ascending: false }).limit(12),
+    db.from('checks').select('date,done').gte('date', shift(-7)).eq('done', true),
     owner ? db.from('mock_tests').select('date,listening,reading,writing,speaking').order('date') : Promise.resolve({ data: [] }),
     owner ? db.from('universities').select('name,country,deadline,docs_status,category') : Promise.resolve({ data: [] }),
   ]);
   const doneByDay: Record<string, number> = {}; (checks.data || []).forEach((c: { date: string }) => { doneByDay[c.date] = (doneByDay[c.date] || 0) + 1; });
-
   const snapshot = {
     profile: prof.data, schedule: blocks.data, reminders: rems.data, day_overrides_next_14_days: ovs.data, skills: skills.data,
     journal_last_7_days: journal.data, checked_steps_per_day_last_7: doneByDay,
     ...(owner ? { ielts_mock_tests: mocks.data, universities: unis.data } : {}),
   };
+  const system = buildSystem({ name: prof.data?.name, now, owner, memory: mem.data || [], snapshot, context: body.context });
 
-  const system = `Ты — ИИ-помощник в приложении «Мой день». Пользователь: ${prof.data?.name || 'без имени'}.
-Сейчас: ${now.date} (${now.weekday}), ${now.time}, часовой пояс ${TZ}.
-Говори по-русски, дружелюбно, коротко и по делу, без давления. Поддерживай, если день не получился.
-Ты можешь МЕНЯТЬ данные пользователя только через функции. Правила:
-- «Сегодня/в такой-то день не могу заниматься» → set_day_off на эту дату (распорядок не удаляй).
-- Разовое изменение одного дня (появилась работа, перенести блок только сегодня) → set_day_plan с ПОЛНЫМ списком блоков на этот день: возьми обычный распорядок этого типа дня и измени нужное.
-- Постоянные изменения → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday).
-- Напоминания → add_reminder / update_reminder / delete_reminder (days: 0=вс … 6=сб).
-- Важные долгие факты о человеке (работа, цели, привычки) → remember. Не запоминай мелочи.
-- Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
-- После изменений кратко перечисли, что сделал. Время в формате HH:MM.
-${owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Помогай с IELTS, учёбой и поступлением.' : ''}
-Долгая память о пользователе:
-${(mem.data || []).map((m: { id: string; fact: string }) => `- [${m.id}] ${m.fact}`).join('\n') || '(пока пусто)'}
-Данные пользователя (JSON):
-${JSON.stringify(snapshot).slice(0, 24000)}
-${body.context ? `План на сегодня и завтра, как его видит пользователь в приложении:\n${String(body.context).slice(0, 6000)}` : ''}`;
-
+  // история: старые → новые; первая реплика должна быть от пользователя
   // deno-lint-ignore no-explicit-any
-  const contents: any[] = (hist.data || []).reverse().map((m: { role: string; content: string }) => ({ role: m.role, parts: [{ text: m.content }] }));
+  let contents: any[] = (hist.data || []).reverse().map((m: { role: string; content: string }) => ({ role: m.role, parts: [{ text: m.content }] }));
+  while (contents.length && contents[0].role !== 'user') contents.shift();
   contents.push({ role: 'user', parts: [{ text: message }] });
 
-  const actions: string[] = []; let reply = ''; let usedModel = MODEL;
-  try {
-    for (let round = 0; round < 6; round++) {
-      const { data, model } = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.6, maxOutputTokens: 1500 } });
-      usedModel = model;
-      const content = data.candidates?.[0]?.content;
-      if (!content?.parts) { reply = 'Не получилось ответить, попробуй переформулировать.'; break; }
-      contents.push(content); // целиком, вместе с подписями мыслей модели
-      // deno-lint-ignore no-explicit-any
-      const calls = content.parts.filter((p: any) => p.functionCall);
-      // deno-lint-ignore no-explicit-any
-      const text = content.parts.filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('').trim();
-      if (!calls.length) { reply = text; break; }
-      // deno-lint-ignore no-explicit-any
-      const responses: any[] = [];
-      for (const c of calls) {
-        const r = await runTool(db, user.id, c.functionCall.name, c.functionCall.args || {});
-        if (r.ok) actions.push(r.info);
-        responses.push({ functionResponse: { name: c.functionCall.name, response: r } });
-      }
-      contents.push({ role: 'user', parts: responses });
-    }
-  } catch (e) {
-    await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used }); // не списываем неудачный запрос
-    return json({ error: 'gemini', detail: String((e as Error).message || e), owner, used, limit }, 502);
+  let r;
+  try { r = await converse(system, contents, db, user.id); }
+  catch (e) {
+    const msg = String((e as Error).message || e);
+    console.error('gemini', msg);
+    return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, used, limit }, 502);
   }
-  if (!reply) reply = actions.length ? 'Готово ✅' : 'Хм, не уверен, что понял. Можешь сказать иначе?';
 
-  await db.from('ai_messages').insert([{ user_id: user.id, role: 'user', content: message }, { user_id: user.id, role: 'model', content: reply }]);
-  return json({ reply, actions, changed: actions.length > 0, owner, used: used + 1, limit, model: usedModel });
+  // считаем только успешные запросы
+  if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
+  const t = Date.now();
+  await db.from('ai_messages').insert([
+    { user_id: user.id, role: 'user', content: message, created_at: new Date(t).toISOString() },
+    { user_id: user.id, role: 'model', content: r.reply, created_at: new Date(t + 1).toISOString() },
+  ]);
+  return json({ reply: r.reply, actions: r.actions, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model });
 });

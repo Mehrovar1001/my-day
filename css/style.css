@@ -614,3 +614,5 @@ body.ai-on .ai-fab, body.ai-on .timerbar { display: none; }
 .side-brand { display: none; }
 .enter .tmain > *, .enter .tside > * { animation: rise .5s cubic-bezier(.2, .8, .2, 1) both; }
 .enter .tside > * { animation-delay: .12s; }
+.msg.err { background: color-mix(in srgb, var(--warn) 14%, var(--surface-2)); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.msg.err::before { content: "⚠︎ "; font-weight: 800; color: var(--warn); }

@@ -388,7 +388,7 @@ function emptyDay(date) {
 
 function remCard(date, plan) {
   const head = `<div class="row"><h3 class="grow h-ic">${icon('bell')} Напоминания</h3><button class="btn small" data-act="rem-new">${icon('plus')} Добавить</button></div>`;
-  if (!plan.rems.length) return isIelts() ? '' : `<div class="card slim">${head}<p class="muted small">Напоминаний на этот день нет.</p></div>`;
+  if (!plan.rems.length) return `<div class="card slim">${head}<p class="muted small">Напоминаний на этот день нет.</p></div>`;
   return `<div class="card">${head}${plan.rems.map(s => stepRow(date, s, `data-rem="${s.rem.id}"`)).join('')}</div>`;
 }
 
@@ -822,9 +822,15 @@ const ai = { open: false, msgs: [], status: null, busy: false, rec: null, loaded
 const AI_CHIPS = ['Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Добавь напоминание пить воду каждые 2 часа днём', 'Как прошла моя неделя?'];
 async function aiCall(body) {
   const { data } = await sb.auth.getSession();
-  const res = await fetch(`${SUPABASE_URL}/functions/v1/ai`, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY, Authorization: `Bearer ${data.session?.access_token}` }, body: JSON.stringify(body) });
-  const j = await res.json().catch(() => ({ error: 'bad' }));
-  return { ok: res.ok, ...j };
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 90000);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/ai`, { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY, Authorization: `Bearer ${data.session?.access_token}` }, body: JSON.stringify(body) });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok && !j.error) j.error = res.status === 401 ? 'auth' : res.status === 546 || res.status === 504 ? 'busy' : 'server';
+    if (res.ok && !j.error && body.message && typeof j.reply !== 'string') j.error = 'server';
+    return { ok: res.ok, status: res.status, ...j };
+  } catch (e) { return { ok: false, error: e.name === 'AbortError' ? 'busy' : 'net' }; }
+  finally { clearTimeout(timer); }
 }
 function aiContext() {
   const t = today(); const out = [];
@@ -867,7 +873,7 @@ function renderAI() {
       <button class="icon-btn" data-act="ai-close" aria-label="Закрыть">${icon('x')}</button></div>
     <div class="ai-list" id="ai-list">
       ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания и прогресс и могу их менять. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
-      ${ai.msgs.map(m => `<div class="msg ${m.role}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}</ul>` : ''}</div>`).join('')}
+      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}</ul>` : ''}</div>`).join('')}
       ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
     ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
@@ -883,12 +889,11 @@ async function sendAI(text) {
   text = String(text || '').trim(); if (!text || ai.busy) return;
   if (!navigator.onLine) return toast('Для помощника нужен интернет');
   ai.msgs.push({ role: 'user', content: text }); ai.busy = true; renderAI();
-  let r;
-  try { r = await aiCall({ message: text, context: aiContext() }); } catch { r = { error: 'net' }; }
+  const r = await aiCall({ message: text, context: aiContext() });
   ai.busy = false;
   if (r.owner !== undefined) ai.status = { owner: r.owner, used: r.used, limit: r.limit };
-  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, gemini: `Gemini сейчас не ответил: ${r.detail || ''}. Попробуй ещё раз чуть позже.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Нужно заново войти в аккаунт.' }[r.error];
-  ai.msgs.push(err ? { role: 'model', content: '⚠️ ' + (err || r.error) } : { role: 'model', content: r.reply, actions: r.actions });
+  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, busy: 'Gemini сейчас перегружен или на сегодня закончился бесплатный лимит Google. Попробуй через минуту — я сам переключусь на свободную модель.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.' }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
+  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions });
   renderAI();
   if (r.changed) { planCache.clear(); await pull(); toast('Помощник обновил твои данные ✨'); }
 }
