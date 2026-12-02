@@ -938,8 +938,7 @@ function renderAI() {
     return;
   }
   el.innerHTML = `${head}
-    <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
-      <span class="small muted">если занята — ответит другая</span></div>
+    <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select></div>
     <div class="ai-list" id="ai-list">
       ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания, дневник и прогресс и могу их менять. Я помню важное о тебе во всех чатах. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
       ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}</ul>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
