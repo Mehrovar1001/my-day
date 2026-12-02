@@ -70,3 +70,37 @@ end $$;
 
 -- Владелец (подставь свою почту при повторной установке):
 -- insert into public.app_roles(user_id, role) select id, 'owner' from auth.users where email = 'твоя@почта' on conflict do nothing;
+
+-- ===== Чаты (история разговоров, закрепление) =====
+create table if not exists public.ai_chats (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  title text not null default 'Новый чат',
+  pinned boolean not null default false,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+create index if not exists ai_chats_user_idx on public.ai_chats(user_id, pinned desc, updated_at desc);
+alter table public.ai_messages add column if not exists chat_id uuid references public.ai_chats(id) on delete cascade;
+alter table public.ai_messages add column if not exists model text;
+create index if not exists ai_messages_chat_idx on public.ai_messages(chat_id, created_at);
+
+alter table public.ai_chats enable row level security;
+drop policy if exists "own rows" on public.ai_chats;
+create policy "own rows" on public.ai_chats for all to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
+revoke all on public.ai_chats from anon;
+grant select, insert, update, delete on public.ai_chats to authenticated;
+
+-- сообщение можно привязать только к СВОЕМУ чату
+drop policy if exists "own rows" on public.ai_messages;
+create policy "own rows" on public.ai_messages for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id and (chat_id is null or exists (select 1 from public.ai_chats c where c.id = chat_id and c.user_id = (select auth.uid()))));
+
+-- перенос старой переписки в чат «Первый чат»
+insert into public.ai_chats (user_id, title, created_at, updated_at)
+select m.user_id, 'Первый чат', min(m.created_at), max(m.created_at) from public.ai_messages m
+where m.chat_id is null and not exists (select 1 from public.ai_chats c where c.user_id = m.user_id and c.title = 'Первый чат')
+group by m.user_id;
+update public.ai_messages m set chat_id = c.id from public.ai_chats c
+where m.chat_id is null and c.user_id = m.user_id and c.title = 'Первый чат';

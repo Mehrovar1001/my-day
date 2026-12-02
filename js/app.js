@@ -756,7 +756,13 @@ document.addEventListener('click', async e => {
     case 'ai-close': closeAI(); break;
     case 'ai-chip': sendAI(el.dataset.q); break;
     case 'ai-mic': toggleMic(); break;
-    case 'ai-clear': if (confirm('Очистить переписку и память ИИ? Твои данные (распорядок и т. д.) не пострадают.')) { await sb.from('ai_messages').delete().eq('user_id', store.user.id); await sb.from('ai_memory').delete().eq('user_id', store.user.id); ai.msgs = []; renderAI(); } break;
+    case 'ai-view': ai.view = el.dataset.v; if (ai.view === 'memory') await loadMemory(); if (ai.view === 'chats') await loadChats(); renderAI(); break;
+    case 'ai-new': setChat(null); ai.msgs = []; ai.view = 'chat'; renderAI(); setTimeout(() => $('#ai-q')?.focus(), 50); break;
+    case 'ai-open-chat': setChat(el.dataset.id); ai.view = 'chat'; ai.msgs = []; renderAI(); await loadMessages(); renderAI(); break;
+    case 'ai-pin': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; c.pinned = !c.pinned; await sb.from('ai_chats').update({ pinned: c.pinned }).eq('id', c.id); await loadChats(); renderAI(); toast(c.pinned ? 'Чат закреплён' : 'Чат откреплён'); break; }
+    case 'ai-rename': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; const t = prompt('Название чата', c.title); if (t && t.trim()) { await sb.from('ai_chats').update({ title: t.trim().slice(0, 80) }).eq('id', c.id); await loadChats(); renderAI(); } break; }
+    case 'ai-del-chat': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c || !confirm(`Удалить чат «${c.title}»? Память помощника останется.`)) break; await sb.from('ai_chats').delete().eq('id', c.id); if (ai.chatId === c.id) { setChat(null); ai.msgs = []; } await loadChats(); renderAI(); break; }
+    case 'ai-del-mem': await sb.from('ai_memory').delete().eq('id', el.dataset.id); await loadMemory(); renderAI(); break;
     case 'block-del': { const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id); if (b && confirm(`Удалить блок «${b.title}»?`)) { remove('schedule_blocks', b); closeModal(); } break; }
     case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) resetSchedule(); break;
     case 'sync-now': await flush(); await pull(); toast(store.queue.length ? 'Часть данных ждёт сети' : 'Всё синхронизировано'); break;
@@ -787,6 +793,7 @@ document.addEventListener('submit', e => {
   if (f.id === 'auth-form') return onAuthSubmit(f);
   if (f.id === 'modal-form') return modalSubmit?.(fd);
   if (f.id === 'ai-form') { const t = fd.get('q'); f.reset(); return sendAI(t); }
+  if (f.id === 'mem-form') { const fact = String(fd.get('fact') || '').trim(); if (fact) { sb.from('ai_memory').insert({ user_id: store.user.id, fact: fact.slice(0, 300) }).then(async () => { await loadMemory(); renderAI(); toast('Запомнил'); }); } return; }
   if (f.id === 'journal-form') {
     save('journal', { date: f.dataset.date, went_well: fd.get('went_well'), went_bad: fd.get('went_bad'), gratitude: [0, 1, 2].map(i => fd.get('g' + i) || ''), tomorrow: [0, 1, 2].map(i => fd.get('t' + i) || '') });
     ui.journalOpen = false; toast('Дневник сохранён. Спокойной ночи 🌙');
@@ -818,8 +825,17 @@ document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; if (installShown && !$('#modal').hidden && $('.install')) { installShown = false; closeModal(); maybeInstall(); } });
 
 // ---------- ИИ-помощник (Gemini через Edge Function) ----------
-const ai = { open: false, msgs: [], status: null, busy: false, rec: null, loaded: false };
-const AI_CHIPS = ['Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Добавь напоминание пить воду каждые 2 часа днём', 'Как прошла моя неделя?'];
+const MODEL_NAMES = {
+  auto: 'Авто (самая быстрая свободная)', 'gemini-4-hydrogen': 'Gemini 4 Hydrogen', 'gemini-4-carbon': 'Gemini 4 Carbon', 'gemini-4-argon': 'Gemini 4 Argon',
+  'gemini-3.8-flash': 'Gemini 3.8 Flash', 'gemini-3.7-flash': 'Gemini 3.7 Flash', 'gemini-3.6-flash': 'Gemini 3.6 Flash', 'gemini-3.5-flash': 'Gemini 3.5 Flash',
+  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite', 'gemini-3.1-flash-lite': 'Gemini 3.1 Flash-Lite', 'gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
+};
+const modelName = m => MODEL_NAMES[m] || m;
+const ai = {
+  open: false, view: 'chat', msgs: [], chats: [], memory: [], status: null, busy: false, rec: null, loaded: false, q: '',
+  chatId: lsGet('myday:ai-chat', null), model: lsGet('myday:ai-model', 'auto'),
+};
+const AI_CHIPS = ['Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Добавь напоминание пить воду каждые 2 часа днём', 'Как прошла моя неделя?', 'Запомни: я работаю по субботам'];
 async function aiCall(body) {
   const { data } = await sb.auth.getSession();
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 90000);
@@ -838,17 +854,32 @@ function aiContext() {
     const p = dayPlan(d); const ov = overrideFor(d);
     out.push(`${d === t ? 'СЕГОДНЯ' : 'ЗАВТРА'} ${humanDate(d)}${ov ? (ov.mode === 'off' ? ' — день отдыха' : ' — особое расписание') : ''}:`);
     if (p.top.length) out.push('  Главные задачи: ' + p.top.map(x => x.t).join('; '));
-    p.rems.forEach(r => out.push(`  ⏰ ${r.t}`));
+    p.rems.forEach(r => out.push(`  Напоминание ${r.t}`));
     p.items.forEach(i => { const done = i.steps.filter(x => isDone(d, x.key)).length; out.push(`  ${i.block.start_time}–${i.block.end_time} ${i.title} [id ${i.block.id}] (${done}/${i.steps.length})${i.steps.length ? ': ' + i.steps.slice(0, 6).map(x => x.t.slice(0, 90)).join('; ') : ''}`); });
     out.push(`  Выполнено: ${Math.round(p.ratio * 100)}%`);
   }
   return out.join('\n');
 }
+async function loadChats() {
+  const r = await sb.from('ai_chats').select('id,title,pinned,updated_at').order('pinned', { ascending: false }).order('updated_at', { ascending: false }).limit(200);
+  if (!r.error) ai.chats = r.data || [];
+  if (ai.chatId && !ai.chats.some(c => c.id === ai.chatId)) setChat(null);
+}
+async function loadMessages() {
+  if (!ai.chatId) { ai.msgs = []; return; }
+  const r = await sb.from('ai_messages').select('role,content,model,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
+  ai.msgs = r.error ? [] : r.data || [];
+}
+async function loadMemory() {
+  const r = await sb.from('ai_memory').select('id,fact,created_at').order('created_at', { ascending: false });
+  ai.memory = r.error ? [] : r.data || [];
+}
+function setChat(id) { ai.chatId = id; lsSet('myday:ai-chat', id); }
 async function openAI() {
-  ai.open = true; $('#ai').hidden = false; document.body.classList.add('ai-on'); renderAI();
-  if (!ai.loaded && navigator.onLine) {
-    const [h, st] = await Promise.all([sb.from('ai_messages').select('role,content,created_at').order('created_at', { ascending: false }).limit(40), aiCall({ action: 'status' })]);
-    ai.msgs = (h.data || []).reverse(); ai.status = st; ai.loaded = true; renderAI();
+  ai.open = true; $('#ai').hidden = false; document.body.classList.add('ai-on'); ai.view = 'chat'; renderAI();
+  if (navigator.onLine && store.user) {
+    const [st] = await Promise.all([ai.loaded ? Promise.resolve(ai.status) : aiCall({ action: 'status' }), loadChats()]);
+    ai.status = st; await loadMessages(); ai.loaded = true; renderAI();
   }
   setTimeout(() => $('#ai-q')?.focus({ preventScroll: true }), 300);
 }
@@ -865,36 +896,79 @@ function aiLimitText() {
   if (s.limit != null) return `осталось ${Math.max(0, s.limit - (s.used || 0))} из ${s.limit} сегодня${who}`;
   return '';
 }
+const shortDate = iso => { const d = new Date(iso); const t = today(); const ds = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(d);
+  return ds === t ? new Intl.DateTimeFormat('ru', { timeZone: 'Asia/Dushanbe', hour: '2-digit', minute: '2-digit' }).format(d) : humanDate(ds).split(',')[0]; };
+
 function renderAI() {
   const el = $('#ai'); if (!el || el.hidden) return;
   const md = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
-  el.innerHTML = `<div class="ai-head"><div class="ai-av">${icon('sparkles')}</div><div class="grow"><b>Помощник</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
-      <button class="icon-btn" data-act="ai-clear" aria-label="Очистить память" title="Очистить память">${icon('eraser')}</button>
-      <button class="icon-btn" data-act="ai-close" aria-label="Закрыть">${icon('x')}</button></div>
+  const chat = ai.chats.find(c => c.id === ai.chatId);
+  const models = ['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))];
+  const head = `<div class="ai-head">
+      ${ai.view === 'chat' ? `<button class="icon-btn" data-act="ai-view" data-v="chats" aria-label="Все чаты" title="Все чаты">${icon('chats')}</button>`
+        : `<button class="icon-btn" data-act="ai-view" data-v="chat" aria-label="Назад" title="Назад">${icon('back')}</button>`}
+      <div class="grow ai-title"><b>${esc(ai.view === 'chats' ? 'Мои чаты' : ai.view === 'memory' ? 'Память помощника' : (chat?.title || 'Новый чат'))}</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
+      <button class="icon-btn" data-act="ai-new" aria-label="Новый чат" title="Новый чат">${icon('newChat')}</button>
+      <button class="icon-btn" data-act="ai-view" data-v="memory" aria-label="Память" title="Память">${icon('brain')}</button>
+      <button class="icon-btn" data-act="ai-close" aria-label="Закрыть">${icon('x')}</button></div>`;
+
+  if (ai.view === 'chats') {
+    const q = ai.q.trim().toLowerCase();
+    const list = ai.chats.filter(c => !q || c.title.toLowerCase().includes(q));
+    el.innerHTML = `${head}<div class="ai-side">
+      <label class="ai-search">${icon('search', 'sm')}<input id="ai-search" placeholder="Поиск по чатам" value="${esc(ai.q)}"></label>
+      <button class="btn primary wide" data-act="ai-new">${icon('newChat')} Новый чат</button>
+      <div class="chat-list">${list.map(c => `<div class="chat-item ${c.id === ai.chatId ? 'cur' : ''} ${c.pinned ? 'pinned' : ''}">
+          <button class="chat-open" data-act="ai-open-chat" data-id="${c.id}">${c.pinned ? icon('pin', 'sm pinned-ic') : icon('chats', 'sm')}<span class="grow">${esc(c.title)}</span><span class="small muted">${shortDate(c.updated_at)}</span></button>
+          <button class="icon-btn sm ${c.pinned ? 'on' : ''}" data-act="ai-pin" data-id="${c.id}" aria-label="${c.pinned ? 'Открепить' : 'Закрепить'}" title="${c.pinned ? 'Открепить' : 'Закрепить'}">${icon('pin')}</button>
+          <button class="icon-btn sm" data-act="ai-rename" data-id="${c.id}" aria-label="Переименовать" title="Переименовать">${icon('edit')}</button>
+          <button class="icon-btn sm" data-act="ai-del-chat" data-id="${c.id}" aria-label="Удалить" title="Удалить">${icon('trash')}</button>
+        </div>`).join('') || `<p class="muted small center">${q ? 'Ничего не найдено' : 'Пока нет чатов — начни новый разговор.'}</p>`}</div>
+    </div>`;
+    const si = $('#ai-search'); si?.addEventListener('input', () => { ai.q = si.value; const pos = si.selectionStart; renderAI(); const n = $('#ai-search'); n.focus(); n.setSelectionRange(pos, pos); });
+    return;
+  }
+  if (ai.view === 'memory') {
+    el.innerHTML = `${head}<div class="ai-side">
+      <p class="small muted">Это общая память для всех чатов: помощник сам запоминает важное о тебе и использует это в любом разговоре. Можно дописать или удалить.</p>
+      <form id="mem-form" class="row gap"><input name="fact" placeholder="Например: «Работаю в субботу с 9 до 14»" maxlength="300" required><button class="btn primary" type="submit" aria-label="Добавить">${icon('plus')}</button></form>
+      <div class="chat-list">${ai.memory.map(m => `<div class="chat-item mem"><span class="grow">${esc(m.fact)}</span><span class="small muted">${shortDate(m.created_at)}</span>
+        <button class="icon-btn sm" data-act="ai-del-mem" data-id="${m.id}" aria-label="Удалить" title="Забыть">${icon('trash')}</button></div>`).join('') || '<p class="muted small center">Пока пусто. Скажи помощнику, например: «Запомни, что я встаю в 6:30».</p>'}</div>
+    </div>`;
+    return;
+  }
+  el.innerHTML = `${head}
+    <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
+      <span class="small muted">если занята — ответит другая</span></div>
     <div class="ai-list" id="ai-list">
-      ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания и прогресс и могу их менять. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
-      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}</ul>` : ''}</div>`).join('')}
+      ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания, дневник и прогресс и могу их менять. Я помню важное о тебе во всех чатах. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
+      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}</ul>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
       ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
     ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
-    <form id="ai-form" class="ai-form"><textarea id="ai-q" name="q" rows="1" placeholder="${navigator.onLine ? 'Напиши или скажи…' : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
+    <form id="ai-form" class="ai-form"><textarea id="ai-q" name="q" rows="1" maxlength="2000" placeholder="${navigator.onLine ? 'Напиши или скажи…' : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
       ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">${icon('mic')}</button>` : ''}
       <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">${icon('send')}</button></form>`;
   const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
   const ta = $('#ai-q');
-  ta?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
+  ta?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
   ta?.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; });
+  $('#ai-model')?.addEventListener('change', e => { ai.model = e.target.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); });
 }
 async function sendAI(text) {
   text = String(text || '').trim(); if (!text || ai.busy) return;
   if (!navigator.onLine) return toast('Для помощника нужен интернет');
+  ai.view = 'chat';
   ai.msgs.push({ role: 'user', content: text }); ai.busy = true; renderAI();
-  const r = await aiCall({ message: text, context: aiContext() });
+  const r = await aiCall({ message: text, context: aiContext(), chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model });
   ai.busy = false;
-  if (r.owner !== undefined) ai.status = { owner: r.owner, used: r.used, limit: r.limit };
-  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, busy: 'Gemini сейчас перегружен или на сегодня закончился бесплатный лимит Google. Попробуй через минуту — я сам переключусь на свободную модель.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.' }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
-  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions });
+  if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, used: r.used, limit: r.limit };
+  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.' }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
+  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, model: r.model });
+  if (r.chat_id && r.chat_id !== ai.chatId) setChat(r.chat_id);
+  if (r.chat_id && !ai.chats.some(c => c.id === r.chat_id)) ai.chats.unshift({ id: r.chat_id, title: r.title || text.slice(0, 48), pinned: false, updated_at: new Date().toISOString() });
   renderAI();
+  if (!err) loadChats().then(() => { if (ai.open && ai.view === 'chat' && !ai.busy) { const keep = $('#ai-q')?.value || ''; renderAI(); if ($('#ai-q')) $('#ai-q').value = keep; } });
   if (r.changed) { planCache.clear(); await pull(); toast('Помощник обновил твои данные ✨'); }
 }
 function toggleMic() {
@@ -977,7 +1051,7 @@ async function onAuth(event, session) {
   if (user && store.user?.id !== user.id) {
     await initUser(user);
     const th = profile().theme; if (th) applyTheme(th);
-  } else if (!user && store.user) { clearUser(); }
+  } else if (!user && store.user) { clearUser(); Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false }); setChat(null); }
   render();
 }
 

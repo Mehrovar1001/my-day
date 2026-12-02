@@ -12,6 +12,8 @@ const MODEL = Deno.env.get('GEMINI_MODEL') || 'gemini-4-hydrogen';
 // Если основная модель перегружена или недоступна — пробуем запасные по очереди
 const FALLBACKS = (Deno.env.get('GEMINI_FALLBACKS') || 'gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.5-flash,gemini-3.6-flash').split(',').map(x => x.trim()).filter(Boolean);
 const MODELS = [MODEL, ...FALLBACKS.filter(m => m !== MODEL)];
+// модели, которые пользователь может выбрать сам (выбранная пробуется первой, затем цепочка выше)
+const CHOOSABLE = ['gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-pro-preview'];
 
 // Быстрые ответы: минимальное «обдумывание». Если модель не поддерживает параметр — пробуем мягче, потом без него.
 const THINK_VARIANTS = (m: string) => m.startsWith('gemini-2.5')
@@ -20,14 +22,14 @@ const THINK_VARIANTS = (m: string) => m.startsWith('gemini-2.5')
 const thinkOk: Record<string, number> = {}; // запоминаем рабочий вариант для модели (на время жизни функции)
 
 const skipUntil: Record<string, number> = {}; // модели с исчерпанным лимитом/перегрузкой пропускаем на время
-let preferred = 0;                              // с какой модели начинать (та, что недавно ответила)
 
 // deno-lint-ignore no-explicit-any
-async function gemini(payload: any, log: string[] = []): Promise<{ data: any; model: string }> {
+async function gemini(payload: any, log: string[] = [], first?: string): Promise<{ data: any; model: string }> {
   let lastErr = '';
-  const order = [...MODELS.slice(preferred), ...MODELS.slice(0, preferred)].sort((a, b) => MODELS.indexOf(a) - MODELS.indexOf(b));
+  const order = first && CHOOSABLE.includes(first) ? [first, ...MODELS.filter(m => m !== first)] : [...MODELS];
+  const chosen = order[0];
   for (const m of order) {
-    if ((skipUntil[m] || 0) > Date.now() && m !== order[order.length - 1]) { log.push(`${m}: skip`); continue; }
+    if ((skipUntil[m] || 0) > Date.now() && m !== order[order.length - 1] && !(m === chosen && first)) { log.push(`${m}: skip`); continue; }
     const variants = THINK_VARIANTS(m);
     let v = thinkOk[m] ?? 0;
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -46,7 +48,7 @@ async function gemini(payload: any, log: string[] = []): Promise<{ data: any; mo
       }
       clearTimeout(timer);
       log.push(`${m}${think ? ' ' + JSON.stringify(think) : ''}: ${res.status} ${Date.now() - t0}ms`);
-      if (res.ok) { thinkOk[m] = v; preferred = MODELS.indexOf(m); return { data, model: m }; }
+      if (res.ok) { thinkOk[m] = v; return { data, model: m }; }
       lastErr = data?.error?.message || `Gemini ${res.status}`;
       if (res.status === 400 && /think/i.test(lastErr) && v < variants.length - 1) { v++; thinkOk[m] = v; continue; }
       if (res.status === 404 || /not found|not supported for generateContent/i.test(lastErr)) { skipUntil[m] = Date.now() + 3600000; break; }
@@ -61,7 +63,6 @@ async function gemini(payload: any, log: string[] = []): Promise<{ data: any; mo
       break;
     }
   }
-  preferred = 0;
   const err = new Error(lastErr) as Error & { log?: string[] }; err.log = log; throw err;
 }
 const DAILY_LIMIT = Number(Deno.env.get('AI_DAILY_LIMIT') || 10);
@@ -108,6 +109,13 @@ const TOOLS = [{
       date: S('YYYY-MM-DD — день, НА который задачи'), tasks: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['date', 'tasks'] } },
     { name: 'remember', description: 'Запомнить важный факт о пользователе надолго (цели, работа, привычки, предпочтения).', parameters: { type: 'OBJECT', properties: { fact: S('Короткий факт') }, required: ['fact'] } },
     { name: 'forget', description: 'Забыть факт из долгой памяти по id.', parameters: { type: 'OBJECT', properties: { id: S('id факта') }, required: ['id'] } },
+    { name: 'write_journal', description: 'Записать дневник за дату: что получилось, что нет, благодарности.', parameters: { type: 'OBJECT', properties: {
+      date: S('YYYY-MM-DD'), went_well: S('Что получилось'), went_bad: S('Что не получилось'), gratitude: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['date'] } },
+    { name: 'add_mock_test', description: 'Записать баллы пробного теста IELTS (0–9, шаг 0.5).', parameters: { type: 'OBJECT', properties: {
+      date: S('YYYY-MM-DD'), listening: { type: 'NUMBER' }, reading: { type: 'NUMBER' }, writing: { type: 'NUMBER' }, speaking: { type: 'NUMBER' } }, required: ['date'] } },
+    { name: 'add_university', description: 'Добавить вуз или стипендию в список.', parameters: { type: 'OBJECT', properties: {
+      name: S('Название'), country: S('Страна'), scholarship: S('Стипендия'), deadline: S('YYYY-MM-DD'), category: S('Категория', { enum: ['dream', 'real', 'safe'] }), notes: S('Заметки') }, required: ['name'] } },
+    { name: 'set_name', description: 'Изменить имя пользователя в профиле.', parameters: { type: 'OBJECT', properties: { name: S('Имя') }, required: ['name'] } },
   ],
 }];
 
@@ -183,6 +191,25 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
       return check(await db.from('ai_memory').insert({ user_id: uid, fact: String(a.fact).slice(0, 300) }), 'запомнил');
     case 'forget':
       return check(await db.from('ai_memory').delete().eq('id', a.id), 'забыл');
+    case 'write_journal': {
+      if (!isDate(a.date)) return fail('неверная дата');
+      const ex = await db.from('journal').select('*').eq('date', a.date).maybeSingle();
+      const row = { ...(ex.data || {}), user_id: uid, date: a.date, updated_at: new Date().toISOString() } as Record<string, unknown>;
+      if (a.went_well !== undefined) row.went_well = String(a.went_well).slice(0, 1000);
+      if (a.went_bad !== undefined) row.went_bad = String(a.went_bad).slice(0, 1000);
+      if (Array.isArray(a.gratitude)) { const g = a.gratitude.map(String).slice(0, 3); while (g.length < 3) g.push(''); row.gratitude = g; }
+      return check(await db.from('journal').upsert(row), `дневник за ${a.date}`);
+    }
+    case 'add_mock_test': {
+      if (!isDate(a.date)) return fail('неверная дата');
+      const band = (x: unknown) => (x === undefined || x === null || isNaN(Number(x)) ? null : Math.max(0, Math.min(9, Math.round(Number(x) * 2) / 2)));
+      return check(await db.from('mock_tests').insert({ user_id: uid, date: a.date, listening: band(a.listening), reading: band(a.reading), writing: band(a.writing), speaking: band(a.speaking) }), `пробник ${a.date}`);
+    }
+    case 'add_university':
+      return check(await db.from('universities').insert({ user_id: uid, name: String(a.name).slice(0, 120), country: a.country || null, scholarship: a.scholarship || null,
+        deadline: isDate(a.deadline) ? a.deadline : null, category: ['dream', 'real', 'safe'].includes(a.category) ? a.category : 'real', notes: a.notes || null, docs_status: 'not_started' }), `вуз «${a.name}»`);
+    case 'set_name':
+      return check(await db.from('profiles').update({ name: String(a.name).slice(0, 60), updated_at: new Date().toISOString() }).eq('id', uid), `имя: ${a.name}`);
   }
   return fail('неизвестная команда');
 }
@@ -190,7 +217,7 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
 const DIAG_TOKEN = Deno.env.get('AI_DIAG_TOKEN'); // временная самопроверка (секрет задаёт разработчик; без него режим выключен)
 
 // deno-lint-ignore no-explicit-any
-function buildSystem(o: { name?: string; now: ReturnType<typeof nowTZ>; owner: boolean; memory: any[]; snapshot: unknown; context?: string }) {
+function buildSystem(o: { name?: string; now: ReturnType<typeof nowTZ>; owner: boolean; memory: any[]; snapshot: unknown; context?: string; otherChats?: string }) {
   return `Ты — ИИ-помощник в приложении «Мой день». Пользователь: ${o.name || 'без имени'}.
 Сейчас: ${o.now.date} (${o.now.weekday}), ${o.now.time}, часовой пояс ${TZ}.
 Отвечай сразу, по-русски, дружелюбно, коротко (1–4 предложения) и по делу, без давления. Поддерживай, если день не получился.
@@ -200,23 +227,24 @@ function buildSystem(o: { name?: string; now: ReturnType<typeof nowTZ>; owner: b
 - Разовое изменение одного дня (появилась работа, перенести блок только сегодня) → set_day_plan с ПОЛНЫМ списком блоков на этот день: возьми обычный распорядок этого типа дня и измени нужное.
 - Постоянные изменения → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday).
 - Напоминания → add_reminder / update_reminder / delete_reminder (days: 0=вс … 6=сб).
-- Важные долгие факты о человеке (работа, цели, привычки) → remember. Не запоминай мелочи.
+- Важные долгие факты о человеке (работа, цели, расписание, привычки, предпочтения, имена близких) → remember. Память общая для ВСЕХ чатов, поэтому запоминай всё, что пригодится потом. Не дублируй уже записанное.
+- Дневник → write_journal; баллы пробника → add_mock_test; новый вуз → add_university; имя → set_name.
 - Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
 - После изменений кратко перечисли, что сделал. Время в формате HH:MM. Не выдумывай id — бери их из данных.
 ${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Помогай с IELTS, учёбой и поступлением.' : ''}
 Долгая память о пользователе:
 ${(o.memory || []).map((m: { id: string; fact: string }) => `- [${m.id}] ${m.fact}`).join('\n') || '(пока пусто)'}
-Данные пользователя (JSON):
+${o.otherChats ? `Недавние разговоры в других чатах (для связи между чатами):\n${o.otherChats}\n` : ''}Данные пользователя (JSON):
 ${JSON.stringify(o.snapshot).slice(0, 12000)}
 ${o.context ? `План на сегодня и завтра, как его видит пользователь в приложении:\n${String(o.context).slice(0, 5000)}` : ''}`;
 }
 
 // Диалог с Gemini: до 5 раундов вызова функций
 // deno-lint-ignore no-explicit-any
-async function converse(system: string, contents: any[], db: any, uid: string) {
-  const actions: string[] = []; const log: string[] = []; let reply = ''; let model = MODEL;
+async function converse(system: string, contents: any[], db: any, uid: string, first?: string) {
+  const actions: string[] = []; const log: string[] = []; let reply = ''; let model = first || MODEL;
   for (let round = 0; round < 5; round++) {
-    const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 1200 } }, log);
+    const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 1200 } }, log, round === 0 ? first : model);
     model = r.model;
     const cand = r.data.candidates?.[0]; const content = cand?.content;
     if (!content?.parts?.length) { reply = cand?.finishReason === 'SAFETY' ? 'Не могу ответить на это. Давай о другом?' : ''; break; }
@@ -303,11 +331,20 @@ Deno.serve(async req => {
   const used = usage.data?.count || 0;
   const limit = owner ? null : DAILY_LIMIT;
 
-  if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY, email: user.email });
+  if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY, email: user.email, models: CHOOSABLE, default: MODEL });
   if (!GEMINI_KEY) return json({ error: 'no_key', owner, used, limit }, 503);
   const message = String(body.message || '').trim().slice(0, 2000);
   if (!message) return json({ error: 'empty' }, 400);
   if (!owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
+
+  // ---- чат ----
+  let chatId: string | null = typeof body.chat_id === 'string' ? body.chat_id : null;
+  let chatTitle = '';
+  if (chatId) {
+    const c = await db.from('ai_chats').select('id,title').eq('id', chatId).maybeSingle();
+    if (!c.data) chatId = null; else chatTitle = c.data.title;
+  }
+  const first = typeof body.model === 'string' && CHOOSABLE.includes(body.model) ? body.model : undefined;
 
   // ---- данные пользователя (через RLS) ----
   const shift = (n: number) => { const d = new Date(now.date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
@@ -319,7 +356,7 @@ Deno.serve(async req => {
     db.from('skills').select('name,months,daily_minutes,start_date').eq('active', true),
     db.from('journal').select('date,went_well,went_bad,tomorrow').gte('date', shift(-7)).order('date', { ascending: false }).limit(7),
     db.from('ai_memory').select('id,fact').order('created_at'),
-    db.from('ai_messages').select('role,content,created_at').order('created_at', { ascending: false }).limit(12),
+    chatId ? db.from('ai_messages').select('role,content,created_at').eq('chat_id', chatId).order('created_at', { ascending: false }).limit(14) : Promise.resolve({ data: [] }),
     db.from('checks').select('date,done').gte('date', shift(-7)).eq('done', true),
     owner ? db.from('mock_tests').select('date,listening,reading,writing,speaking').order('date') : Promise.resolve({ data: [] }),
     owner ? db.from('universities').select('name,country,deadline,docs_status,category') : Promise.resolve({ data: [] }),
@@ -330,7 +367,10 @@ Deno.serve(async req => {
     journal_last_7_days: journal.data, checked_steps_per_day_last_7: doneByDay,
     ...(owner ? { ielts_mock_tests: mocks.data, universities: unis.data } : {}),
   };
-  const system = buildSystem({ name: prof.data?.name, now, owner, memory: mem.data || [], snapshot, context: body.context });
+  const others = await db.from('ai_chats').select('id,title,updated_at').order('updated_at', { ascending: false }).limit(8);
+  const otherChats = (others.data || []).filter((c: { id: string }) => c.id !== chatId).slice(0, 6)
+    .map((c: { title: string; updated_at: string }) => `- «${c.title}» (${String(c.updated_at).slice(0, 10)})`).join('\n');
+  const system = buildSystem({ name: prof.data?.name, now, owner, memory: mem.data || [], snapshot, context: body.context, otherChats });
 
   // история: старые → новые; первая реплика должна быть от пользователя
   // deno-lint-ignore no-explicit-any
@@ -339,7 +379,7 @@ Deno.serve(async req => {
   contents.push({ role: 'user', parts: [{ text: message }] });
 
   let r;
-  try { r = await converse(system, contents, db, user.id); }
+  try { r = await converse(system, contents, db, user.id, first); }
   catch (e) {
     const msg = String((e as Error).message || e);
     console.error('gemini', msg);
@@ -349,9 +389,14 @@ Deno.serve(async req => {
   // считаем только успешные запросы
   if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
   const t = Date.now();
+  if (!chatId) {
+    chatTitle = message.replace(/\s+/g, ' ').slice(0, 48) + (message.length > 48 ? '…' : '');
+    const c = await db.from('ai_chats').insert({ user_id: user.id, title: chatTitle }).select('id').single();
+    chatId = c.data?.id || null;
+  } else await db.from('ai_chats').update({ updated_at: new Date(t).toISOString() }).eq('id', chatId);
   await db.from('ai_messages').insert([
-    { user_id: user.id, role: 'user', content: message, created_at: new Date(t).toISOString() },
-    { user_id: user.id, role: 'model', content: r.reply, created_at: new Date(t + 1).toISOString() },
+    { user_id: user.id, chat_id: chatId, role: 'user', content: message, created_at: new Date(t).toISOString() },
+    { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, created_at: new Date(t + 1).toISOString() },
   ]);
-  return json({ reply: r.reply, actions: r.actions, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model });
+  return json({ reply: r.reply, actions: r.actions, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
 });
