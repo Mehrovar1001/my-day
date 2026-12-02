@@ -29,7 +29,7 @@ function applyTheme(theme) {
   else document.documentElement.setAttribute('data-theme', t);
   lsSet('myday:theme', t);
   const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#1d0e26' : '#ffeee4');
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#091326' : '#e3edf9');
 }
 applyTheme();
 
