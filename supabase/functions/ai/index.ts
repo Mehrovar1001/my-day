@@ -96,7 +96,7 @@ const TOOLS = [{
     { name: 'update_block', description: 'Изменить блок постоянного распорядка по id (время, название, направление, шаги).', parameters: { type: 'OBJECT', properties: {
       id: S('id блока'), start_time: S('HH:MM'), end_time: S('HH:MM'), title: S('Название'), area: S('Направление', { enum: AREAS }), steps: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['id'] } },
     { name: 'delete_block', description: 'Удалить блок постоянного распорядка по id.', parameters: { type: 'OBJECT', properties: { id: S('id блока') }, required: ['id'] } },
-    { name: 'set_day_off', description: 'Сделать конкретную дату днём отдыха (обычный распорядок не удаляется, серия дней не рвётся).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD'), note: S('Причина/заметка') }, required: ['date'] } },
+    { name: 'set_day_off', description: 'Сделать конкретную дату днём отдыха (обычный распорядок не удаляется; день НЕ засчитывается как выполненный; невыполненные дела автоматически перенесутся на следующий день).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD'), note: S('Причина/заметка') }, required: ['date'] } },
     { name: 'set_day_plan', description: 'Задать ОСОБОЕ расписание только на одну дату (например, появилась работа). Передай ПОЛНЫЙ список блоков на этот день.', parameters: { type: 'OBJECT', properties: {
       date: S('YYYY-MM-DD'), note: S('Заметка'), blocks: { type: 'ARRAY', items: BLOCK_ITEM } }, required: ['date', 'blocks'] } },
     { name: 'clear_day_override', description: 'Вернуть обычный распорядок на дату (убрать отдых/особое расписание).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD') }, required: ['date'] } },
@@ -115,10 +115,40 @@ const TOOLS = [{
       date: S('YYYY-MM-DD'), listening: { type: 'NUMBER' }, reading: { type: 'NUMBER' }, writing: { type: 'NUMBER' }, speaking: { type: 'NUMBER' } }, required: ['date'] } },
     { name: 'add_university', description: 'Добавить вуз или стипендию в список.', parameters: { type: 'OBJECT', properties: {
       name: S('Название'), country: S('Страна'), scholarship: S('Стипендия'), deadline: S('YYYY-MM-DD'), category: S('Категория', { enum: ['dream', 'real', 'safe'] }), notes: S('Заметки') }, required: ['name'] } },
+    { name: 'add_task', description: 'Добавить ДОПОЛНИТЕЛЬНОЕ дело на дату (например: попробовать программу, посмотреть видео, сходить куда-то). Если время не названо — НЕ передавай start_time: дело само встанет в свободное время дня.', parameters: { type: 'OBJECT', properties: {
+      date: S('YYYY-MM-DD'), title: S('Коротко, что сделать'), note: S('Пояснение: что это и зачем, как начать (1–3 предложения)'), url: S('Ссылка, если есть'),
+      minutes: { type: 'INTEGER', description: 'Сколько минут займёт (по умолчанию 30)' }, start_time: S('HH:MM, только если пользователь сам назвал время') }, required: ['date', 'title'] } },
+    { name: 'delete_task', description: 'Удалить дополнительное дело по id.', parameters: { type: 'OBJECT', properties: { id: S('id дела') }, required: ['id'] } },
     { name: 'set_name', description: 'Изменить имя пользователя в профиле.', parameters: { type: 'OBJECT', properties: { name: S('Имя') }, required: ['name'] } },
   ],
 }];
 
+const toM = (t: string) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+const toHM = (m: number) => { m = Math.max(0, Math.min(23 * 60 + 55, m)); return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; };
+// Свободное время для нового дела: сначала блок «Свободное время», потом любое окно между делами (07:00–22:30)
+// deno-lint-ignore no-explicit-any
+async function findFreeSlot(db: any, date: string, minutes: number): Promise<string> {
+  const dow = new Date(date + 'T00:00:00Z').getUTCDay(); const dayType = dow === 0 ? 'sunday' : dow === 6 ? 'saturday' : 'weekday';
+  const [bl, ov, tk] = await Promise.all([
+    db.from('schedule_blocks').select('start_time,end_time,title,kind').eq('day_type', dayType).eq('deleted', false),
+    db.from('day_overrides').select('mode,blocks').eq('date', date).maybeSingle(),
+    db.from('day_tasks').select('start_time,end_time').eq('date', date),
+  ]);
+  let blocks = ((bl.data || []) as { start_time: string; end_time: string; title: string; kind: string }[]).filter(b => b && isTime(b.start_time) && isTime(b.end_time));
+  if (ov.data?.mode === 'custom' && Array.isArray(ov.data.blocks)) blocks = (ov.data.blocks || []).map((b: { start_time: string; end_time: string; title: string }) => ({ ...b, kind: /свобод/i.test(b.title) ? 'free' : 'custom' }));
+  if (ov.data?.mode === 'off') blocks = [];
+  const tasks = (tk.data || []).filter((t: { start_time: string }) => t && isTime(t.start_time)).map((t: { start_time: string; end_time: string }) => [toM(t.start_time), toM(t.end_time)]);
+  const now = nowTZ(); const earliest = date === now.date ? Math.ceil((toM(now.time) + 10) / 5) * 5 : 7 * 60;
+  const isFree = (b: { kind: string; title: string }) => b.kind === 'free' || /свобод|free/i.test(b.title);
+  const busy = [...blocks.filter(b => !isFree(b) && b.kind !== 'rest').map(b => [toM(b.start_time), toM(b.end_time)]), ...tasks];
+  const fits = (s: number, e: number, list: number[][]) => list.every(([a, b]) => e <= a || s >= b);
+  const tryWindow = (ws: number, we: number, list: number[][]) => { for (let s = Math.max(ws, earliest); s + minutes <= we; s += 5) if (fits(s, s + minutes, list)) return s; return -1; };
+  for (const b of blocks.filter(isFree).sort((x, y) => x.start_time.localeCompare(y.start_time))) {
+    const s = tryWindow(toM(b.start_time), toM(b.end_time), tasks); if (s >= 0) return toHM(s);
+  }
+  const s = tryWindow(7 * 60, 22 * 60 + 30, busy); if (s >= 0) return toHM(s);
+  return toHM(Math.max(earliest, 20 * 60));
+}
 const isTime = (t: unknown) => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
 const isDate = (d: unknown) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
 const area = (a: unknown) => (AREAS.includes(String(a)) ? String(a) : 'other');
@@ -208,6 +238,19 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
     case 'add_university':
       return check(await db.from('universities').insert({ user_id: uid, name: String(a.name).slice(0, 120), country: a.country || null, scholarship: a.scholarship || null,
         deadline: isDate(a.deadline) ? a.deadline : null, category: ['dream', 'real', 'safe'].includes(a.category) ? a.category : 'real', notes: a.notes || null, docs_status: 'not_started' }), `вуз «${a.name}»`);
+    case 'add_task': {
+      if (!isDate(a.date)) return fail('неверная дата');
+      const minutes = Math.max(5, Math.min(240, Number(a.minutes) || 30));
+      let start = isTime(a.start_time) ? a.start_time : await findFreeSlot(db, a.date, minutes);
+      const end = toHM(toM(start) + minutes);
+      const url = typeof a.url === 'string' && /^https?:\/\//i.test(a.url.trim()) ? a.url.trim().slice(0, 500) : null;
+      return check(await db.from('day_tasks').insert({ user_id: uid, date: a.date, start_time: start, end_time: end, title: String(a.title).slice(0, 120), note: a.note ? String(a.note).slice(0, 600) : null, url, area: 'other' }),
+        `дело «${a.title}» ${a.date} в ${start}–${end}`);
+    }
+    case 'delete_task': {
+      const r = await db.from('day_tasks').delete().eq('id', a.id).select('id');
+      return r.data?.length ? { ok: true, info: 'дело удалено' } : fail(r.error?.message || 'не найдено');
+    }
     case 'set_name':
       return check(await db.from('profiles').update({ name: String(a.name).slice(0, 60), updated_at: new Date().toISOString() }).eq('id', uid), `имя: ${a.name}`);
   }
@@ -217,18 +260,21 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
 const DIAG_TOKEN = Deno.env.get('AI_DIAG_TOKEN'); // временная самопроверка (секрет задаёт разработчик; без него режим выключен)
 
 // deno-lint-ignore no-explicit-any
-function buildSystem(o: { name?: string; now: ReturnType<typeof nowTZ>; owner: boolean; memory: any[]; snapshot: unknown; context?: string; otherChats?: string }) {
+function buildSystem(o: { why?: string; name?: string; now: ReturnType<typeof nowTZ>; owner: boolean; memory: any[]; snapshot: unknown; context?: string; otherChats?: string }) {
   return `Ты — ИИ-помощник в приложении «Мой день». Пользователь: ${o.name || 'без имени'}.
 Сейчас: ${o.now.date} (${o.now.weekday}), ${o.now.time}, часовой пояс ${TZ}.
 Отвечай сразу, по-русски, дружелюбно, коротко (1–4 предложения) и по делу, без давления. Поддерживай, если день не получился.
+${o.why ? `Его главное «зачем» (напоминай об этом, когда нужна мотивация): ${o.why}` : ''}
+Как психолог: дели большое на маленькие шаги, предлагай начать с 5 минут, хвали за прогресс, а не за идеал; если человек устал — предложи режим минимума, а не отказ от всего.
 Ты можешь МЕНЯТЬ данные пользователя только через функции. Правила:
 - «Сегодня/в такой-то день не могу заниматься», «сегодня занят, освободи день» → set_day_off на эту дату (распорядок не удаляй).
-- «Перенеси дела на завтра» → set_day_off на сегодня и set_tasks_for_day на завтра с главными делами сегодняшнего дня.
+- Невыполненные дела приложение САМО переносит на следующий день (карточка «Перенесено»), поэтому для «перенеси дела на завтра» достаточно set_day_off на сегодня (и, если просят, set_tasks_for_day на завтра).
 - Разовое изменение одного дня (появилась работа, перенести блок только сегодня) → set_day_plan с ПОЛНЫМ списком блоков на этот день: возьми обычный распорядок этого типа дня и измени нужное.
 - Постоянные изменения → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday).
 - Напоминания → add_reminder / update_reminder / delete_reminder (days: 0=вс … 6=сб).
 - Важные долгие факты о человеке (работа, цели, расписание, привычки, предпочтения, имена близких) → remember. Память общая для ВСЕХ чатов, поэтому запоминай всё, что пригодится потом. Не дублируй уже записанное.
 - Дневник → write_journal; баллы пробника → add_mock_test; новый вуз → add_university; имя → set_name.
+- Новое дополнительное дело («попробовать программу из видео», «посмотреть лекцию», «сходить в банк») → add_task. В note коротко объясни, что это и зачем и с чего начать; если пользователь не объяснил, что за программа, — объясни сам по своим знаниям (не выдумывай, если не знаешь — так и скажи). Ссылку передай в url. Если время не названо — не передавай start_time: дело само встанет в свободное время. После добавления скажи, на какое время поставил.
 - Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
 - После изменений кратко перечисли, что сделал. Время в формате HH:MM. Не выдумывай id — бери их из данных.
 ${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Помогай с IELTS, учёбой и поступлением.' : ''}
@@ -305,6 +351,39 @@ async function diag() {
   return { now, models_chain: MODELS, available: models, results: out };
 }
 
+async function makeLetters(o: { why?: string; name?: string; owner: boolean; date: string; facts: string[]; plan: string }) {
+  const sys = `Ты — тёплый, умный наставник в приложении «Мой день». Пиши по-русски, на «ты», живо и по-человечески, без пафоса и штампов.
+Имя: ${o.name || 'друг'}. Дата: ${o.date}. ${o.owner ? 'Главная цель: IELTS 6.5 к 10 января, потом программирование и поступление на Computer Science.' : ''}
+Что известно о человеке: ${o.facts.join('; ') || 'пока немного'}.
+${o.why ? `Его «зачем»: ${o.why}. Опирайся на это.` : ''}
+Напиши мотивационные письма на этот день по его плану:
+- morning: утреннее письмо на весь день, 3–5 предложений: настрой, на чём сфокусироваться, тёплое пожелание.
+- blocks: для КАЖДОГО блока из плана (по его id) — короткое письмо 1–3 предложения к началу этого блока: зачем это важно и как начать прямо сейчас (правило 5 минут). Учитывай время и смысл блока.
+- cheers: 12 разных коротких (до 12 слов) восклицаний-похвал за выполненный шаг.
+Можно 1 эмодзи в письме, не больше.`;
+      const rr = await gemini({
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: [{ role: 'user', parts: [{ text: `План на день:\n${o.plan || '(план пустой — напиши общие письма)'}` }] }],
+        generationConfig: { temperature: 0.9, maxOutputTokens: 3500, responseMimeType: 'application/json', responseSchema: {
+          type: 'OBJECT', properties: {
+            morning: { type: 'STRING' },
+            blocks: { type: 'ARRAY', items: { type: 'OBJECT', properties: { id: { type: 'STRING' }, text: { type: 'STRING' } }, required: ['id', 'text'] } },
+            cheers: { type: 'ARRAY', items: { type: 'STRING' } },
+          }, required: ['morning', 'blocks', 'cheers'] } },
+      });
+      // deno-lint-ignore no-explicit-any
+      const txt = (rr.data.candidates?.[0]?.content?.parts || []).filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('');
+      const parsed = JSON.parse(txt);
+      const letters = {
+        morning: String(parsed.morning || '').slice(0, 1200),
+        blocks: Object.fromEntries((parsed.blocks || []).filter((b: { id: string; text: string }) => b && b.id && b.text).map((b: { id: string; text: string }) => [String(b.id), String(b.text).slice(0, 600)])),
+        cheers: (parsed.cheers || []).map(String).filter(Boolean).slice(0, 16),
+        model: rr.model,
+      };
+      if (!letters.morning) throw new Error('empty letters');
+  return letters;
+}
+
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   if (req.method !== 'POST') return json({ error: 'method' }, 405);
@@ -333,6 +412,23 @@ Deno.serve(async req => {
 
   if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY, email: user.email, models: CHOOSABLE, default: MODEL });
   if (!GEMINI_KEY) return json({ error: 'no_key', owner, used, limit }, 503);
+  // ---- Мотивационные письма на день: один запрос в день, в лимит не входит ----
+  if (body.action === 'letters') {
+    const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : now.date;
+    const ex = await db.from('ai_letters').select('data').eq('date', date).maybeSingle();
+    if (ex.data?.data?.morning) return json({ letters: ex.data.data, cached: true });
+    const [prof1, mem1] = await Promise.all([db.from('profiles').select('name,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
+    const plan = String(body.plan || '').slice(0, 6000);
+    try {
+      const letters = await makeLetters({ why: prof1.data?.settings?.why, name: prof1.data?.name, owner, date, facts: (mem1.data || []).map((m: { fact: string }) => m.fact), plan });
+      await db.from('ai_letters').upsert({ user_id: user.id, date, data: letters });
+      return json({ letters });
+    } catch (e) {
+      const msg = String((e as Error).message || e);
+      return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg.slice(0, 200) }, 502);
+    }
+  }
+
   if (!owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
 
   // ---- «Собрать память из чатов»: ИИ перечитывает переписку и записывает важные факты ----
@@ -374,12 +470,13 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
 
   // ---- данные пользователя (через RLS) ----
   const shift = (n: number) => { const d = new Date(now.date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
-  const [prof, blocks, rems, ovs, skills, journal, mem, hist, checks, mocks, unis] = await Promise.all([
-    db.from('profiles').select('name').maybeSingle(),
+  const [prof, blocks, rems, ovs, skills, tasks, journal, mem, hist, checks, mocks, unis] = await Promise.all([
+    db.from('profiles').select('name,settings').maybeSingle(),
     db.from('schedule_blocks').select('id,day_type,start_time,end_time,title,kind,area,steps_text').eq('deleted', false).order('start_time'),
     db.from('reminders').select('id,title,time,days,date,active'),
     db.from('day_overrides').select('date,mode,note,blocks').gte('date', now.date).lte('date', shift(14)),
     db.from('skills').select('name,months,daily_minutes,start_date').eq('active', true),
+    db.from('day_tasks').select('id,date,start_time,end_time,title,note,url').gte('date', shift(-1)).lte('date', shift(14)).order('date'),
     db.from('journal').select('date,went_well,went_bad,tomorrow').gte('date', shift(-7)).order('date', { ascending: false }).limit(7),
     db.from('ai_memory').select('id,fact').order('created_at'),
     chatId ? db.from('ai_messages').select('role,content,created_at').eq('chat_id', chatId).order('created_at', { ascending: false }).limit(14) : Promise.resolve({ data: [] }),
@@ -389,14 +486,14 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   ]);
   const doneByDay: Record<string, number> = {}; (checks.data || []).forEach((c: { date: string }) => { doneByDay[c.date] = (doneByDay[c.date] || 0) + 1; });
   const snapshot = {
-    profile: prof.data, schedule: blocks.data, reminders: rems.data, day_overrides_next_14_days: ovs.data, skills: skills.data,
+    profile: prof.data, schedule: blocks.data, reminders: rems.data, day_overrides_next_14_days: ovs.data, skills: skills.data, extra_tasks: tasks.data,
     journal_last_7_days: journal.data, checked_steps_per_day_last_7: doneByDay,
     ...(owner ? { ielts_mock_tests: mocks.data, universities: unis.data } : {}),
   };
   const others = await db.from('ai_chats').select('id,title,updated_at').order('updated_at', { ascending: false }).limit(8);
   const otherChats = (others.data || []).filter((c: { id: string }) => c.id !== chatId).slice(0, 6)
     .map((c: { title: string; updated_at: string }) => `- «${c.title}» (${String(c.updated_at).slice(0, 10)})`).join('\n');
-  const system = buildSystem({ name: prof.data?.name, now, owner, memory: mem.data || [], snapshot, context: body.context, otherChats });
+  const system = buildSystem({ why: prof.data?.settings?.why, name: prof.data?.name, now, owner, memory: mem.data || [], snapshot, context: body.context, otherChats });
 
   // история: старые → новые; первая реплика должна быть от пользователя
   // deno-lint-ignore no-explicit-any

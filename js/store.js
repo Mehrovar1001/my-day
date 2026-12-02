@@ -9,7 +9,7 @@ export const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
 // Первичные ключи для upsert
 const PK = {
   profiles: 'id', schedule_blocks: 'id', checks: 'user_id,date,step_key', journal: 'user_id,date',
-  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id', reminders: 'id', day_overrides: 'user_id,date',
+  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id', reminders: 'id', day_overrides: 'user_id,date', day_tasks: 'id',
 };
 export const TABLES = Object.keys(PK);
 
@@ -29,7 +29,7 @@ export const store = {
   emit() { this.listeners.forEach(fn => fn()); },
 };
 
-function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [], day_overrides: [] }; }
+function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [], day_overrides: [], day_tasks: [] }; }
 const cacheKey = () => `myday:cache:${store.user.id}`;
 const queueKey = () => `myday:queue:${store.user.id}`;
 const keyOf = (table, row) => PK[table].split(',').map(k => row[k]).join('|');

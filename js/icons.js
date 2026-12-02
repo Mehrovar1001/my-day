@@ -50,6 +50,7 @@ const P = {
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
   cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect class="core" width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
   back: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  mail: '<rect width="20" height="16" x="2" y="4" rx="2"/><path class="flap" d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
 };
 
 export function icon(name, cls = '') {

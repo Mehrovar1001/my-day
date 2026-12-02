@@ -43,7 +43,11 @@ function profile() { return store.data.profiles[0] || {}; }
 function isIelts() { return profile().settings?.plan === 'ielts'; }
 
 const overrideFor = date => store.data.day_overrides.find(o => o.date === date);
-function blocksFor(date) {
+function tasksFor(date) {
+  return store.data.day_tasks.filter(t => t.date === date).map(t => ({ id: `task-${t.id}`, day_type: dayType(date), start_time: t.start_time, end_time: t.end_time, title: t.title, kind: 'custom', area: t.area || 'other', steps_text: t.title, task: t }));
+}
+function blocksFor(date) { return [...blocksBase(date), ...tasksFor(date)].sort((a, b) => a.start_time.localeCompare(b.start_time)); }
+function blocksBase(date) {
   const ov = overrideFor(date);
   if (ov?.mode === 'off') return [];
   if (ov?.mode === 'custom') return (ov.blocks || []).map((b, i) => ({ id: `ov-${date}-${i}`, day_type: dayType(date), kind: 'custom', area: b.area || 'other', ...b }))
@@ -79,22 +83,94 @@ function checks() {
 const isDone = (date, key) => !!checks().get(`${date}|${key}`)?.done;
 
 const planCache = new Map();
+// Свободное время для нового дела: сначала «Свободное время», потом окно между блоками (07:00–22:30)
+function freeSlot(date, minutes) {
+  const now = nowInTZ(); const earliest = date === now.date ? Math.ceil((now.minutes + 10) / 5) * 5 : 7 * 60;
+  const blocks = blocksBase(date); const tasks = tasksFor(date).map(t => [toMin(t.start_time), toMin(t.end_time)]);
+  const isFree = b => b.kind === 'free' || /свобод/i.test(b.title);
+  const busy = [...blocks.filter(b => !isFree(b) && b.kind !== 'rest').map(b => [toMin(b.start_time), toMin(b.end_time)]), ...tasks];
+  const fits = (s, e, list) => list.every(([a, b]) => e <= a || s >= b);
+  const win = (ws, we, list) => { for (let s = Math.max(ws, earliest); s + minutes <= we; s += 5) if (fits(s, s + minutes, list)) return s; return -1; };
+  for (const b of blocks.filter(isFree)) { const s = win(toMin(b.start_time), toMin(b.end_time), tasks); if (s >= 0) return s; }
+  const s = win(7 * 60, 22 * 60 + 30, busy); return s >= 0 ? s : Math.max(earliest, 20 * 60);
+}
+const hm = m => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+
+// Что переносится на следующий день, если не сделано: задания, привязанные к дате
+const CARRY_KINDS = new Set(['ielts1', 'ielts2', 'mock', 'mistakes', 'uni']);
+const CARRY_DAYS = 7;
+const shortDay = d => { const x = parseD(d); return `${x.getUTCDate()} ${['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'][x.getUTCMonth()]}`; };
 function dayPlan(date) {
   if (planCache.has(date)) return planCache.get(date);
   const ctx = { skills: store.data.skills.filter(s => s.active), firstDay: date === PLAN_START, own: !isIelts() };
-  const items = blocksFor(date).map(b => ({ block: b, ...blockContent(b, date, ctx) }));
+  const off = overrideFor(date)?.mode === 'off';
+  const light = !!profile().settings?.light?.[date];
+  let items = blocksFor(date).map(b => {
+    const c = { block: b, ...blockContent(b, date, ctx) };
+    if (b.task) { const min = Math.max(5, toMin(b.end_time) - toMin(b.start_time)); Object.assign(c, { title: b.title, note: b.task.note || null, url: b.task.url || null, area: b.area, steps: [{ t: b.title, min, m: null, area: b.area, key: `${b.id}:0` }] }); }
+    return c;
+  });
+  if (light) { // минимум: только самое важное и по 2 первых шага
+    if (!ctx.own) items = items.filter(i => ['ielts', 'sport'].includes(i.area) || i.block.task);
+    items = items.map(i => ({ ...i, steps: i.steps.filter(st => st.min > 0 || !i.steps.some(x => x.min > 0)).slice(0, 2) }));
+  }
   const prev = store.data.journal.find(j => j.date === addDays(date, -1));
   const top = (prev?.tomorrow || []).filter(Boolean).map((t, i) => ({ t, min: 0, m: null, area: 'mind', key: `top:${i}` }));
   const rems = remindersFor(date).map(r => ({ t: `${r.time} · ${r.title}`, min: 0, m: null, area: 'mind', key: `rem:${r.id}`, rem: r }));
+  // перенесённое со вчерашнего дня (цепочкой, но не старше CARRY_DAYS)
+  let carried = [];
+  if (date > firstDay() && date <= addDays(today(), 1)) {
+    const seen = new Set();
+    carried = dayPlan(addDays(date, -1)).carryOut.filter(c => c.origDate >= addDays(date, -CARRY_DAYS) && !seen.has(c.key) && seen.add(c.key));
+  }
+  // что уйдёт на завтра, если не сделать сегодня
+  const own = [
+    ...top.map(s => ({ s, from: '3 задачи' })),
+    ...items.filter(i => CARRY_KINDS.has(i.block.kind) && !ctx.own || String(i.block.id).startsWith('ov-') || i.block.task)
+      .flatMap(i => i.steps.filter(st => st.min > 0).map(st => ({ s: st, from: i.title }))),
+  ];
+  const carryOut = [
+    ...carried.filter(c => !isDone(date, c.key)),
+    ...own.filter(o => !isDone(date, o.s.key)).map(o => ({ t: o.s.t, min: o.s.min, m: o.s.m, area: o.s.area, key: `carry:${date}:${o.s.key}`, origDate: date, from: `${o.from} · ${shortDay(date)}` })),
+  ];
+  let shownCarried = off ? [] : carried;
+  let catchup = null;
+  if (!off && date >= today() && carried.length) {
+    const quota = light ? 1 : 2;
+    const prio = c => (c.area === 'ielts' ? 0 : c.area === 'mind' ? 2 : 1);
+    const doneHere = carried.filter(c => isDone(date, c.key));
+    const undone = carried.filter(c => !isDone(date, c.key)).sort((a, b) => prio(a) - prio(b) || b.origDate.localeCompare(a.origDate) || b.min - a.min);
+    const pick = [...doneHere, ...undone].slice(0, quota);
+    if (pick.length) {
+      const mins = Math.min(60, Math.max(15, pick.reduce((t, c) => t + (c.min || 15), 0)));
+      const st = freeSlot(date, mins);
+      catchup = { block: { id: 'catchup', start_time: hm(st), end_time: hm(Math.min(st + mins, 23 * 60 + 55)), title: 'Догоняем', kind: 'catchup', area: 'ielts' },
+        title: 'Догоняем пропущенное', area: pick[0].area || 'ielts', note: `${quota === 1 ? 'Одно самое важное дело' : 'Два самых важных дела'} из прошлых дней. Сделаешь — пропущенный день будет отработан, серия сохранится.`, steps: pick };
+      items = [...items, catchup].sort((a, b) => a.block.start_time.localeCompare(b.block.start_time));
+      const picked = new Set(pick.map(c => c.key));
+      shownCarried = shownCarried.filter(c => !picked.has(c.key));
+    }
+  }
   const all = [...top, ...rems, ...items.flatMap(i => i.steps)];
   const done = all.filter(s => isDone(date, s.key)).length;
-  const res = { items, top, rems, all, total: all.length, done, ratio: all.length ? done / all.length : 0 };
+  const res = { items, top, rems, carried: shownCarried, catchup, carryOut, off, light, all, total: all.length, done, ratio: all.length ? done / all.length : 0 };
   planCache.set(date, res);
   return res;
 }
 store.onChange(() => { checkIdx = null; planCache.clear(); });
 
-function dayCounts(date) { if (overrideFor(date)?.mode === 'off') return true; const p = dayPlan(date); return p.total > 0 && p.ratio >= 0.5; }
+function dayCounts(date) { const p = dayPlan(date); return !p.off && p.total > 0 && p.ratio >= 0.5; }
+// Пропущенный день считается ОТРАБОТАННЫМ, если потом сделаны 2 дела из него (или все, если их меньше),
+// либо следующий день закрыт на 80%+. Отработанный день не рвёт серию.
+function repairInfo(date) {
+  const from = dayPlan(date).carryOut.filter(c => c.origDate === date).length;
+  const need = Math.min(2, from);
+  const done = store.data.checks.filter(c => c.done && c.date > date && c.step_key.startsWith(`carry:${date}:`)).length;
+  const next = addDays(date, 1);
+  const strongNext = next <= today() && dayCounts(next) && dayPlan(next).ratio >= 0.8;
+  return { need, done: Math.min(done, need), repaired: (need > 0 && done >= need) || strongNext };
+}
+function dayOk(date) { return dayCounts(date) || (date < today() && repairInfo(date).repaired); }
 function firstDay() {
   const dates = store.data.checks.filter(c => c.done).map(c => c.date).sort();
   const f = dates[0] && dates[0] < PLAN_START ? dates[0] : PLAN_START;
@@ -109,11 +185,11 @@ function streakInfo() {
   d = addDays(t, -1);
   let missedYesterday = false, broken = false;
   while (d >= start) {
-    if (dayCounts(d)) { streak++; misses = 0; }
+    if (dayOk(d)) { streak++; misses = 0; }
     else { misses++; if (d === addDays(t, -1)) missedYesterday = true; if (misses >= 2) { broken = streak === 0 || misses >= 2; break; } }
     d = addDays(d, -1);
   }
-  const brokenNow = !dayCounts(addDays(t, -1)) && !dayCounts(addDays(t, -2)) && addDays(t, -2) >= start;
+  const brokenNow = !dayOk(addDays(t, -1)) && !dayOk(addDays(t, -2)) && addDays(t, -2) >= start;
   return { streak, missedYesterday: missedYesterday && !todayDone, broken: brokenNow && !todayDone };
 }
 function rangeRatio(from, to) {
@@ -127,7 +203,7 @@ function rangeRatio(from, to) {
 const timer = {
   get s() { return lsGet('myday:timer', null); },
   set s(v) { lsSet('myday:timer', v); },
-  start(area, label) { this.s = { mode: 'work', endsAt: Date.now() + 25 * 60000, area: area || 'ielts', label: label || '', count: (this.s?.count || 0), paused: null }; tick(); },
+  start(area, label, mins = 25) { this.s = { mode: 'work', mins, endsAt: Date.now() + mins * 60000, area: area || 'ielts', label: label || '', count: (this.s?.count || 0), paused: null }; tick(); },
   stop() { this.s = null; tick(); },
   pause() { const s = this.s; if (!s) return; if (s.paused) { s.endsAt = Date.now() + s.paused; s.paused = null; } else s.paused = s.endsAt - Date.now(); this.s = s; tick(); },
 };
@@ -147,11 +223,15 @@ function tick() {
     beep();
     if (s.mode === 'work') {
       const n = s.count + 1;
-      if (store.user) save('pomodoros', { date: today(), area: s.area, minutes: 25 });
+      if (store.user) save('pomodoros', { date: today(), area: s.area, minutes: s.mins || 25 });
+      if ((s.mins || 25) < 25) { // разгон 5 минут закончен — предлагаем продолжить полноценной помидоркой
+        timer.s = { ...s, mode: 'work', mins: 20, count: n, endsAt: Date.now() + 20 * 60000 };
+        toast('5 минут позади — ты уже в процессе! Продолжаем ещё 20 минут 💪'); return tick();
+      }
       const long = n % 4 === 0;
       timer.s = { ...s, mode: 'break', count: n, endsAt: Date.now() + (long ? 20 : 5) * 60000 };
       toast(long ? '4 помидорки! Длинный перерыв 20 минут 🎉' : 'Помидорка готова. Перерыв 5 минут');
-    } else { timer.s = { ...s, mode: 'work', endsAt: Date.now() + 25 * 60000 }; toast('Перерыв окончен. Следующая помидорка'); }
+    } else { timer.s = { ...s, mode: 'work', mins: 25, endsAt: Date.now() + 25 * 60000 }; toast('Перерыв окончен. Следующая помидорка'); }
     return tick();
   }
   const mm = String(Math.floor(left / 60000)).padStart(2, '0'), ss = String(Math.floor((left % 60000) / 1000)).padStart(2, '0');
@@ -216,6 +296,12 @@ function showInstall() {
 }
 
 function render() {
+  try { renderInner(); } catch (e) {
+    console.error(e);
+    $('#app').innerHTML = `<div class="card center" style="margin-top:20vh"><h3>Что-то пошло не так</h3><p class="small muted">Данные в безопасности. Обнови страницу.</p><button class="btn primary" onclick="location.reload()">Обновить</button></div>`;
+  }
+}
+function renderInner() {
   const app = $('#app');
   const viewKey = store.user ? ui.tab : 'auth';
   if (viewKey !== lastView) { lastView = viewKey; app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter'); clearTimeout(enterT); enterT = setTimeout(() => app.classList.remove('enter'), 1200); }
@@ -317,9 +403,17 @@ function todayView() {
   }
 
   let banner = '';
-  if (isToday && st.broken) banner = `<div class="banner warm">Два дня пропуска — это не провал. Провал — бросить на неделю. <b>Начни сегодня с 5 минут.</b></div>`;
-  else if (isToday && st.missedYesterday) banner = `<div class="banner warm">Вчера пропуск — ничего страшного. Главное правило: не два дня подряд. <b>Вернись сегодня 💪</b></div>`;
+  const y = addDays(date, -1); const ri = isToday && !dayCounts(y) && y >= firstDay() ? repairInfo(y) : null;
+  if (isToday && st.broken) banner = `<div class="banner warm"><b>Перезапуск.</b> Два дня пропуска — это не провал, провал — бросить на неделю. Сегодня только минимум: нажми «Тяжёлый день?» и сделай 2 шага. Серия начнётся заново — с сегодняшнего дня.</div>`;
+  else if (ri && ri.repaired) banner = `<div class="banner ok-banner">${icon('check')} <b>Вчерашний день отработан!</b> Серия сохранена. Вот это характер 💪</div>`;
+  else if (ri) banner = `<div class="banner warm"><b>Вчера пропуск — это нормально.</b> Отработай его: ${ri.need ? `сделай ${ri.need === 1 ? 'дело' : '2 дела'} в блоке «Догоняем» <span class="pill">${ri.done}/${ri.need}</span> или ` : ''}закрой сегодняшний день на 80%. Тогда серия сохранится.</div>`;
 
+  const carryLeft = plan.carried.filter(c => !isDone(date, c.key));
+  const carryShown = ui.carryAll ? plan.carried : [...carryLeft.slice(0, 3), ...plan.carried.filter(c => isDone(date, c.key))];
+  const carryCard = plan.carried.length ? `<div class="card carry-card"><h3 class="h-ic">${icon('refresh')} Перенесено <span class="pill">${carryLeft.length}</span></h3>
+    <p class="small muted">Бонус, а не долг: не влияет на процент дня. Закрой, что успеешь, — остальное перенесётся ещё (до ${CARRY_DAYS} дней).</p>
+    ${carryShown.map(s => stepRow(date, s)).join('')}
+    ${!ui.carryAll && carryLeft.length > 3 ? `<button class="link small" data-act="carry-all">Показать все (${carryLeft.length})</button>` : ''}</div>` : '';
   const topCard = plan.top.length ? `<div class="card"><h3 class="h-ic">${icon('target')} 3 задачи на сегодня</h3>${plan.top.map(s => stepRow(date, s)).join('')}</div>` : '';
 
   const timeline = plan.items.map((it, i) => {
@@ -334,13 +428,16 @@ function todayView() {
       <div class="blk-card">
         <button class="blk-head" data-act="toggle-block" data-key="${esc(`${date}|${it.block.id}`)}" data-cur="${isCur ? 1 : ''}" aria-expanded="${open}">
           <span class="blk-title">${esc(it.title)}</span>
+          ${it.steps.length && isToday ? `<span class="env-mini" role="button" tabindex="0" data-act="letter-blk" data-date="${date}" data-id="${esc(it.block.id)}" title="Письмо к этому блоку">${icon('mail', 'sm')}</span>` : ''}
           ${it.steps.length ? `<span class="pill ${allDone ? 'ok' : ''}">${doneN}/${it.steps.length}</span>` : ''}
           ${it.steps.length ? `<span class="chev ${open ? 'open' : ''}">${icon('chevD')}</span>` : ''}
         </button>
         ${isCur ? `<div class="blk-progress"><i style="width:${progress}%"></i></div>` : ''}
         ${it.note ? `<div class="blk-note">${esc(it.note)}</div>` : ''}
+        ${it.block.task ? `<div class="task-actions">${it.url && /^https?:\/\//i.test(it.url) ? `<a class="btn small" href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">${icon('send', 'sm')} Открыть ссылку</a>` : ''}<button class="btn small ghost" data-act="task-edit" data-id="${it.block.task.id}">${icon('edit', 'sm')} Изменить</button></div>` : ''}
         ${open && it.steps.length ? `<div class="steps">${it.steps.map(st2 => stepRow(date, st2)).join('')}
-          ${['ielts', 'code', 'mind', 'uni', 'books'].includes(it.area) ? `<button class="btn small ghost" data-act="timer-start" data-area="${it.area}" data-label="${esc(it.title)}">${icon('timer')} Помидорка 25/5</button>` : ''}
+          <div class="row gap wrap"><button class="btn small primary" data-act="timer-start" data-min="5" data-area="${it.area}" data-label="${esc(it.title)}">${icon('play', 'sm')} Начать с 5 минут</button>
+          ${['ielts', 'code', 'mind', 'uni', 'books', 'other'].includes(it.area) ? `<button class="btn small ghost" data-act="timer-start" data-area="${it.area}" data-label="${esc(it.title)}">${icon('timer')} Помидорка 25/5</button>` : ''}</div>
         </div>` : ''}
       </div></div>`;
   }).join('');
@@ -351,7 +448,7 @@ function todayView() {
       <div class="row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">${icon('chevL')}</button>
       <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div>${isIelts() ? `<div class="muted small">${esc(PHASE_LABEL(date))}</div>` : ''}</div>
       <button class="icon-btn" data-act="day-next" aria-label="Следующий день">${icon('chevR')}</button></div>
-      ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : ''}
+      ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : `<div class="row gap wrap head-actions"><button class="letter-btn" data-act="letter-day">${icon('mail')} Письмо на сегодня</button><button class="letter-btn" data-act="task-new">${icon('plus')} Дело</button><button class="letter-btn ${plan.light ? 'on' : ''}" data-act="light-day">${icon('auto')} ${plan.light ? 'Минимум включён' : 'Тяжёлый день?'}</button></div>`}
     </header>
     <div class="tgrid"><div class="tmain">
     <div class="o1">${isToday && name ? `<p class="hello">Привет, ${esc(name)}! ${plan.ratio >= 1 ? 'День закрыт полностью — ты молодец 🌟' : plan.ratio >= 0.5 ? 'Половина дня уже сделана 👏' : 'Шаг за шагом — начни с 5 минут.'}</p>` : ''}</div>
@@ -361,22 +458,27 @@ function todayView() {
       ${isIelts() ? `<div class="stat"><div class="big">${examLeft > 0 ? examLeft : '✓'}</div><div class="muted small">${examLeft > 0 ? 'дн. до 10 января' : 'цель 10 января'}</div></div>`
     : `<div class="stat"><div class="big">${plan.done}/${plan.total}</div><div class="muted small">шагов сделано</div></div>`}
     </div></div>
-    <div class="o3">${overrideBanner(date)}</div><div class="o4">${banner}</div>
+    <div class="o3">${overrideBanner(date)}${plan.light ? `<div class="card light-card"><b class="h-ic">${icon('auto')} Тяжёлый день — режим минимума</b><div class="small muted">Только самое важное и по 2 первых шага. Не идеально — зато не ноль. Завтра вернёмся к полному плану.</div></div>` : ''}</div><div class="o4">${banner}</div>
     <div class="o9">${nowLine}</div>
     <section class="timeline o10">${timeline || emptyDay(date)}</section>
     </div><aside class="tside">
-    <div class="o5">${nowCard}</div><div class="o6">${topCard}</div><div class="o7">${remCard(date, plan)}</div>
+    <div class="o5">${whyCard()}${nowCard}</div><div class="o6">${topCard}${carryCard}</div><div class="o7">${remCard(date, plan)}</div>
     <div class="o8">${isIelts() && date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}</div>
     <div class="o11">${journalCard(date, now)}</div>
     <div class="muted small center pad o12">${syncBadge()}</div>
     </aside></div>`;
 }
 
+function whyCard() {
+  const w = (profile().settings?.why || '').trim();
+  if (!w) return `<button class="card why-card empty-why" data-act="why-edit">${icon('target')} <span><b>Зачем тебе это?</b><br><span class="small muted">Запиши свою цель и причину — это главный источник мотивации.</span></span></button>`;
+  return `<button class="card why-card" data-act="why-edit" title="Изменить">${icon('target')} <span><span class="small muted">Моё «зачем»</span><br><b>${esc(w)}</b></span></button>`;
+}
 function overrideBanner(date) {
   const ov = overrideFor(date); if (!ov) return '';
   return `<div class="card ov-card ${ov.mode}"><div class="row gap"><span class="ov-ico">${icon(ov.mode === 'off' ? 'palm' : 'pencilLine')}</span>
     <div class="grow"><b>${ov.mode === 'off' ? 'День отдыха' : 'Особое расписание на этот день'}</b>${ov.note ? `<div class="small">${esc(ov.note)}</div>` : ''}
-    ${ov.mode === 'off' ? '<div class="small muted">Серия дней не прервётся. Отдохни и возвращайся завтра 💙</div>' : ''}</div></div>
+    ${ov.mode === 'off' ? '<div class="small muted">Этот день не засчитывается как выполненный. Невыполненные дела перенесутся на завтра. Отдохни и возвращайся 💙</div>' : ''}</div></div>
     <button class="btn small" data-act="ov-clear" data-date="${date}">Вернуть обычный распорядок</button></div>`;
 }
 
@@ -403,7 +505,7 @@ function stepRow(date, s, extra = '') {
   return `<label class="step ${done ? 'done' : ''}">
     <input type="checkbox" data-act="check" data-date="${date}" data-key="${esc(s.key)}" data-area="${esc(s.area || '')}" data-min="${s.min || 0}" data-m="${esc(s.m || '')}" ${done ? 'checked' : ''}>
     <span class="box" aria-hidden="true"></span>
-    <span class="step-t">${esc(s.t)}</span>
+    <span class="step-t">${esc(s.t)}${s.from ? `<small class="step-from">${esc(s.from)}</small>` : ''}</span>
     ${s.min ? `<span class="step-min">${s.min} мин</span>` : ''}
     ${extra ? `<button class="icon-btn sm" data-act="rem-edit" ${extra.replace('data-rem', 'data-id')} aria-label="Изменить">${icon('edit')}</button>` : ''}
   </label>`;
@@ -443,7 +545,8 @@ function progressView() {
 
   // последние 14 дней
   const days14 = Array.from({ length: 14 }, (_, i) => addDays(t, i - 13));
-  const strip = days14.map(d => { const p = d >= firstDay() ? dayPlan(d) : null; const r = p ? p.ratio : 0; return `<div class="dayc" title="${humanDate(d)}: ${pct(r)}" style="--r:${r}"><span>${parseD(d).getUTCDate()}</span></div>`; }).join('');
+  const strip = days14.map(d => { const p = d >= firstDay() ? dayPlan(d) : null; const r = p ? p.ratio : 0; const rep = p && d < today() && !dayCounts(d) && repairInfo(d).repaired; const off = p?.off;
+    return `<div class="dayc ${rep ? 'rep' : ''} ${off ? 'offd' : ''}" title="${humanDate(d)}: ${pct(r)}${rep ? ' · отработан' : ''}${off ? ' · отдых' : ''}" style="--r:${r}"><span>${parseD(d).getUTCDate()}</span></div>`; }).join('');
 
   // обзор недели
   const rv = store.data.weekly_reviews.find(r => r.week_start === mon) || {};
@@ -457,8 +560,8 @@ function progressView() {
       <div class="tile"><div class="big">${pct(monthR)}</div><div class="muted small">месяц</div></div>
       <div class="tile"><div class="big fl">${icon('flame')} ${st.streak}</div><div class="muted small">серия</div></div>
     </div>
-    <p class="muted small">День засчитывается, если сделано ≥ 50% шагов. Пропустить 1 день можно — серия не обнулится. 2 подряд нельзя.</p>
-    <div class="card"><h3>Последние 14 дней</h3><div class="strip">${strip}</div></div>
+    <p class="muted small">День засчитан — сделано ≥ 50% шагов. Пропустил — <b>отработай</b>: 2 дела из блока «Догоняем» или следующий день на 80%. Один пропуск серию не рвёт, два подряд — да. День отдыха не засчитывается.</p>
+    <div class="card"><h3>Последние 14 дней</h3><div class="strip">${strip}</div><div class="legend2 small muted"><span><i class="lg"></i>сделано</span><span><i class="lg rep"></i>отработан</span><span><i class="lg offd"></i>отдых</span></div></div>
     <div class="card"><h3>Часы за неделю</h3>${bars}<p class="muted small">Помидорок за неделю: ${poms.length} (${(poms.reduce((s, p) => s + p.minutes, 0) / 60).toFixed(1)} ч)</p></div>
     ${isIelts() ? `<div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">${icon('plus')} Балл</button></div>
       ${mockChart()}
@@ -611,6 +714,10 @@ function settingsView() {
       <select id="settings-model" class="mt6">${['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))].map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
       <div class="row gap wrap mt10"><button class="btn small" data-act="go-ai" data-v="chat">${icon('sparkles')} Открыть чат</button><button class="btn small" data-act="go-ai" data-v="chats">${icon('chats')} Мои чаты</button><button class="btn small" data-act="go-ai" data-v="memory">${icon('brain')} Память</button></div>
     </div>
+    <div class="card"><h3 class="h-ic">${icon('mail')} Мотивационные письма</h3>
+      <p class="small muted">Каждое утро и к началу каждого блока — письмо от помощника (пишет ИИ, один раз в день). За каждый выполненный шаг — маленький конверт с похвалой.</p>
+      <div class="row gap wrap">${[['morning', 'Утром'], ['blocks', 'К началу блока'], ['steps', 'За каждый шаг']].map(([k, v]) => `<label class="chk"><input type="checkbox" data-pref="${k}" ${lettersPrefs()[k] ? 'checked' : ''}> ${v}</label>`).join('')}</div>
+    </div>
     <div class="card"><h3>Тема</h3><div class="seg">${[['light', 'sunSmall', 'Светлая'], ['dark', 'moon', 'Тёмная'], ['system', 'auto', 'Авто']].map(([k, ic, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></div>
     <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">${icon('plus')} Блок</button></div>
       <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
@@ -668,7 +775,7 @@ document.addEventListener('click', async e => {
     case 'day-next': ui.date = addDays(ui.date || today(), 1); render(); break;
     case 'day-today': ui.date = null; render(); break;
     case 'journal-toggle': ui.journalOpen = !ui.journalOpen; render(); break;
-    case 'timer-start': timer.start(el.dataset.area, el.dataset.label); toast('🍅 25 минут фокуса. Телефон — в другую комнату'); break;
+    case 'timer-start': { const m = Number(el.dataset.min) || 25; timer.start(el.dataset.area, el.dataset.label, m); toast(m < 25 ? 'Всего 5 минут — просто начни. Телефон в сторону 🙂' : '🍅 25 минут фокуса. Телефон — в другую комнату'); break; }
     case 'timer-pause': timer.pause(); break;
     case 'timer-stop': timer.stop(); break;
     case 'modal-close': closeModal(); break;
@@ -772,6 +879,46 @@ document.addEventListener('click', async e => {
     case 'ai-pin': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; c.pinned = !c.pinned; await sb.from('ai_chats').update({ pinned: c.pinned }).eq('id', c.id); await loadChats(); renderAI(); toast(c.pinned ? 'Чат закреплён' : 'Чат откреплён'); break; }
     case 'ai-rename': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; const t = prompt('Название чата', c.title); if (t && t.trim()) { await sb.from('ai_chats').update({ title: t.trim().slice(0, 80) }).eq('id', c.id); await loadChats(); renderAI(); } break; }
     case 'ai-del-chat': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c || !confirm(`Удалить чат «${c.title}»? Память помощника останется.`)) break; await sb.from('ai_chats').delete().eq('id', c.id); if (ai.chatId === c.id) { setChat(null); ai.msgs = []; } await loadChats(); renderAI(); break; }
+    case 'why-edit': {
+      const st = profile().settings || {};
+      modal('Моё «зачем»', `<p class="small muted">Психологи советуют держать перед глазами не только цель, но и причину. В трудный момент именно «зачем» помогает не бросить.</p>
+        <label>Цель и почему она важна<textarea name="why" rows="3" maxlength="300" placeholder="Сдать IELTS на 6.5, чтобы бесплатно учиться Computer Science за рубежом и помочь родителям">${esc(st.why || (isIelts() ? 'IELTS 6.5 к 10 января — чтобы бесплатно учиться Computer Science за рубежом' : ''))}</textarea></label>`,
+        fd => { save('profiles', { ...profile(), id: store.user.id, settings: { ...st, why: String(fd.get('why') || '').trim().slice(0, 300) } }); closeModal(); toast('Сохранено. Помощник будет напоминать об этом 💙'); });
+      break;
+    }
+    case 'carry-all': ui.carryAll = true; render(); break;
+    case 'light-day': {
+      const d = ui.date || today(); const st = { ...(profile().settings || {}) }; const light = { ...(st.light || {}) };
+      if (light[d]) delete light[d]; else light[d] = true;
+      for (const k of Object.keys(light)) if (k < addDays(today(), -30)) delete light[k];
+      save('profiles', { ...profile(), id: store.user.id, settings: { ...st, light } });
+      toast(light[d] ? 'Минимум на сегодня: только самое важное и по 2 шага. Маленький шаг лучше нуля 💙' : 'Обычный план вернулся');
+      break;
+    }
+    case 'task-new': case 'task-edit': {
+      const t = store.data.day_tasks.find(x => x.id === el.dataset.id) || { date: ui.date || today() };
+      const dur = t.id ? toMin(t.end_time) - toMin(t.start_time) : 30;
+      modal(t.id ? 'Дело' : 'Новое дело', `<label>Что сделать<input name="title" required maxlength="120" value="${esc(t.title)}" placeholder="Попробовать программу Notion"></label>
+        <label>Пояснение (что это и зачем)<textarea name="note" rows="2" maxlength="600">${esc(t.note)}</textarea></label>
+        <label>Ссылка<input name="url" type="url" inputmode="url" value="${esc(t.url)}" placeholder="https://…"></label>
+        <div class="row gap"><label class="grow">Дата<input type="date" name="date" required value="${esc(t.date)}"></label>
+        <label class="grow">Минут<select name="min">${[15, 30, 45, 60, 90, 120].map(m => `<option ${m === dur ? 'selected' : ''}>${m}</option>`).join('')}</select></label></div>
+        <label>Время начала (пусто — само встанет в свободное время)<input type="time" name="start" value="${esc(t.start_time || '')}"></label>
+        <p class="small muted">Совет: можно просто сказать помощнику: «добавь дело — попробовать эту программу, вот ссылка».</p>`,
+      fd => {
+        const title = String(fd.get('title') || '').trim(); if (!title) return;
+        const url = String(fd.get('url') || '').trim(); if (url && !/^https?:\/\//i.test(url)) return toast('Ссылка должна начинаться с http:// или https://');
+        const date = fd.get('date'); const min = Number(fd.get('min')) || 30;
+        const startM = fd.get('start') ? toMin(fd.get('start')) : (t.id && t.date === date ? toMin(t.start_time) : freeSlot(date, min));
+        save('day_tasks', { ...t, date, title, note: String(fd.get('note') || '').trim() || null, url: url || null, start_time: hm(startM), end_time: hm(Math.min(startM + min, 23 * 60 + 55)), area: t.area || 'other' });
+        closeModal(); toast(`Дело поставлено на ${hm(startM)}`);
+      }, 'Сохранить', t.id ? `<button type="button" class="btn danger small" data-act="task-del" data-id="${t.id}">Удалить</button>` : '');
+      break;
+    }
+    case 'task-del': { const t = store.data.day_tasks.find(x => x.id === el.dataset.id); if (t && confirm(`Удалить дело «${t.title}»?`)) { remove('day_tasks', t); closeModal(); } break; }
+    case 'letter-close': closeLetter(); break;
+    case 'letter-day': queueLetter({ title: 'Письмо на сегодня', sub: humanDate(today()), text: morningText(today()), icon: 'sunSmall' }); break;
+    case 'letter-blk': { const it = dayPlan(el.dataset.date).items.find(i => i.block.id === el.dataset.id); if (it) queueLetter({ title: it.title, sub: `${it.block.start_time}–${it.block.end_time}`, text: blockText(el.dataset.date, it), icon: 'timer' }); break; }
     case 'ai-distill': {
       if (ai.busy) break; ai.busy = true; renderAI();
       const r = await aiCall({ action: 'distill' }); ai.busy = false;
@@ -793,12 +940,23 @@ document.addEventListener('click', async e => {
 
 document.addEventListener('change', async e => {
   const el = e.target;
+  if (el.dataset.pref) { const st = { ...(profile().settings || {}) }; st.letters = { ...lettersPrefs(), [el.dataset.pref]: el.checked }; save('profiles', { ...profile(), id: store.user.id, settings: st }); toast('Сохранено'); return; }
   if (el.id === 'settings-model') { ai.model = el.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); return; }
   if (el.id === 'rem-repeat') { $('#rem-days').hidden = el.value === 'once'; $('#rem-date').hidden = el.value !== 'once'; return; }
   if (el.dataset.act === 'check') {
     const { date, key, area, min, m } = el.dataset;
     save('checks', { date, step_key: key, done: el.checked, area: area || null, minutes: Number(min) || 0, mandala: m || null });
-    if (el.checked) { navigator.vibrate?.(15); const p = dayPlan(date); if (p.total && p.done === p.total) toast('День закрыт полностью! 🌟'); }
+    if (el.checked) {
+      navigator.vibrate?.(15); const p = dayPlan(date);
+      if (p.total && p.done === p.total) queueLetter({ title: 'День закрыт полностью! 🌟', sub: humanDate(date), icon: 'star', text: 'Ты сделал всё, что запланировал. Это и есть настоящая дисциплина: не ждать настроения, а просто делать. Отдохни сегодня вечером с чистой совестью — ты это заслужил.' });
+      else showCheer(area);
+      // серия: особое письмо на 3, 7, 14, 21, 30 дней
+      if (date === today() && dayCounts(date)) {
+        const st = streakInfo().streak; const k = `myday:ms:${store.user.id}:${st}`;
+        if ([3, 7, 14, 21, 30, 50, 100].includes(st) && !lsGet(k, false)) { lsSet(k, true);
+          queueLetter({ title: `${st} дней подряд! 🔥`, icon: 'flame', text: `Ты держишь ритм уже ${st} ${st < 5 ? 'дня' : 'дней'} подряд. Это уже не случайность — это привычка, и она делает тебя другим человеком. Мозг привыкает к успеху: каждый такой день делает следующий легче. Гордись собой — и продолжай.` }); }
+      }
+    }
   }
   if (el.id === 'import-file' && el.files[0]) {
     try { const n = await importJSON(el.files[0]); toast(`Импортировано записей: ${n}`); } catch (err) { toast('Не удалось прочитать файл: ' + err.message); }
@@ -841,6 +999,7 @@ document.addEventListener('pointerdown', e => {
   btn.appendChild(sp); setTimeout(() => sp.remove(), 600);
 }, { passive: true });
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+document.addEventListener('click', e => { if (e.target.id === 'letter' && e.target.classList.contains('s3')) closeLetter(); });
 document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (!$('#modal').hidden) closeModal(); });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; if (installShown && !$('#modal').hidden && $('.install')) { installShown = false; closeModal(); maybeInstall(); } });
 
@@ -874,6 +1033,7 @@ function aiContext() {
     const p = dayPlan(d); const ov = overrideFor(d);
     out.push(`${d === t ? 'СЕГОДНЯ' : 'ЗАВТРА'} ${humanDate(d)}${ov ? (ov.mode === 'off' ? ' — день отдыха' : ' — особое расписание') : ''}:`);
     if (p.top.length) out.push('  Главные задачи: ' + p.top.map(x => x.t).join('; '));
+    if (p.carried.length) out.push('  Перенесено с прошлых дней (не сделано): ' + p.carried.filter(x => !isDone(d, x.key)).map(x => x.t.slice(0, 80)).join('; '));
     p.rems.forEach(r => out.push(`  Напоминание ${r.t}`));
     p.items.forEach(i => { const done = i.steps.filter(x => isDone(d, x.key)).length; out.push(`  ${i.block.start_time}–${i.block.end_time} ${i.title} [id ${i.block.id}] (${done}/${i.steps.length})${i.steps.length ? ': ' + i.steps.slice(0, 6).map(x => x.t.slice(0, 90)).join('; ') : ''}`); });
     out.push(`  Выполнено: ${Math.round(p.ratio * 100)}%`);
@@ -1005,6 +1165,122 @@ function toggleMic() {
   ai.rec = rec; rec.start(); $('.mic')?.classList.add('on');
 }
 
+// ---------- Мотивационные письма ----------
+const LOCAL_MORNING = [
+  'Новый день — новая страница. Не нужно делать всё идеально: просто начни с первого маленького шага, а дальше пойдёт само. Я в тебя верю.',
+  'Доброе утро! Сегодня ты на шаг ближе к своей цели, чем вчера. Выбери одно главное дело и сделай его первым, пока есть силы.',
+  'Помни: дисциплина — это не настроение, а решение. Решение уже принято, осталось выполнить. Начни с 5 минут — и ты удивишься, как легко пойдёт.',
+  'Сегодня отличный день, чтобы стать немного лучше. Не сравнивай себя с другими — только со вчерашним собой. Вперёд!',
+  'Каждый отмеченный шаг — это кирпичик в твоём будущем. Сегодня построим ещё немного. Спокойно, без спешки, по плану.',
+];
+const LOCAL_BLOCK = {
+  ielts: ['Время английского. Телефон в другую комнату, таймер на 25 минут — и только ты и задание. Каждая такая помидорка приближает 6.5.', 'Сейчас твой главный блок. Начни всего на 5 минут — дальше втянешься. Ошибки — это не провал, это подсказки.'],
+  sport: ['Тело ждёт движения! 30 минут — и голова станет яснее, а учёба пойдёт легче. Поехали.', 'Спорт — это зарядка для мозга. Сделай хотя бы первый подход, остальное приложится.'],
+  books: ['Время книги. 20 минут чтения — и ты умнее, чем был утром. Закрой книгу и запиши 3 мысли своими словами.', 'Книга — лучший способ отдохнуть с пользой. Прочитай немного и найди одну идею для себя.'],
+  code: ['Код ждёт тебя! Одна задача за раз. Не понимаешь — объясни себе вслух, и решение придёт.', 'Программирование — это навык упорства. Сделай одну маленькую задачу прямо сейчас.'],
+  uni: ['Шаг к поступлению. Сегодня — одно маленькое действие по вузам, без стресса. Будущее строится постепенно.'],
+  mind: ['Небольшая пауза для себя. Сделай этот блок спокойно — это тоже часть роста.', 'Ты держишь ритм — это и есть сила. Отметь этот блок, и день станет ещё лучше.'],
+  rest: ['Время восстановиться. Отдых — часть плана, а не слабость. Наберись сил.'],
+  other: ['Новый блок дня начался. Сделай первый шаг — и всё получится.'],
+};
+const LOCAL_CHEERS = ['Отлично! Так держать 💪', 'Ещё один шаг ближе к цели!', 'Супер, ты молодец!', 'Вот это дисциплина 🔥', 'Шаг за шагом — и всё получится', 'Красота! Продолжай в том же духе', 'Сделано! Горжусь тобой', 'Мозг сказал спасибо 🧠', 'Маленькая победа — большой путь', 'Так и становятся сильнее', 'Ещё галочка — ещё чуть-чуть до мечты', 'Ты сильнее, чем думаешь'];
+const hashStr = t => [...String(t)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+const lettersPrefs = () => ({ morning: true, blocks: true, steps: true, ...(profile().settings?.letters || {}) });
+const letters = { data: {}, loading: {}, queue: [], showing: false };
+const lKey = d => `myday:letters:${store.user?.id}:${d}`;
+function lettersFor(date) { return letters.data[date] || lsGet(lKey(date), null); }
+function lettersPlanText(date) {
+  const p = dayPlan(date);
+  return p.items.filter(i => i.steps.length).map(i => `${i.block.id} | ${i.block.start_time}–${i.block.end_time} | ${i.title} | ${i.steps.slice(0, 3).map(x => x.t.slice(0, 70)).join('; ')}`).join('\n');
+}
+async function ensureLetters(date = today()) {
+  if (!store.user || lettersFor(date) || letters.loading[date]) return lettersFor(date);
+  letters.loading[date] = true;
+  try {
+    const r = await sb.from('ai_letters').select('data').eq('date', date).maybeSingle();
+    if (r.data?.data?.morning) { letters.data[date] = r.data.data; lsSet(lKey(date), r.data.data); return r.data.data; }
+    const tryKey = `myday:letters-try:${date}`;
+    if (!navigator.onLine || Date.now() - lsGet(tryKey, 0) < 20 * 60000) return null;
+    lsSet(tryKey, Date.now());
+    const res = await aiCall({ action: 'letters', date, plan: lettersPlanText(date) });
+    if (res.letters?.morning) { letters.data[date] = res.letters; lsSet(lKey(date), res.letters); return res.letters; }
+  } catch { /* письма не обязательны */ } finally { letters.loading[date] = false; }
+  return null;
+}
+function morningText(date) { return lettersFor(date)?.morning || LOCAL_MORNING[hashStr(date) % LOCAL_MORNING.length]; }
+function blockText(date, it) {
+  const ai = lettersFor(date)?.blocks?.[it.block.id];
+  if (ai) return ai;
+  const arr = LOCAL_BLOCK[it.area] || LOCAL_BLOCK.other;
+  return arr[hashStr(date + it.block.id) % arr.length];
+}
+function cheerText(area) {
+  const arr = lettersFor(today())?.cheers?.length ? lettersFor(today()).cheers : LOCAL_CHEERS;
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+// Большой конверт: письмо открывается
+function queueLetter(l) { letters.queue.push(l); if (!letters.showing) nextLetter(); }
+function nextLetter() {
+  const l = letters.queue.shift(); if (!l) { letters.showing = false; return; }
+  if (!$('#modal').hidden || document.getElementById('splash')) { letters.queue.unshift(l); setTimeout(nextLetter, 1200); return; }
+  letters.showing = true;
+  const name = profile().name;
+  const ov = document.createElement('div'); ov.className = 'letter-ov'; ov.id = 'letter';
+  ov.innerHTML = `<div class="env" role="dialog" aria-label="${esc(l.title)}">
+      <div class="env-back"></div>
+      <div class="paper"><div class="paper-in">
+        <div class="l-head">${icon(l.icon || 'sparkles')}<div><b>${esc(l.title)}</b>${l.sub ? `<div class="small muted">${esc(l.sub)}</div>` : ''}</div></div>
+        <div class="l-text">${name ? `<p class="l-hi">${esc(name)},</p>` : ''}${esc(l.text).replace(/\n/g, '<br>')}</div>
+        <div class="l-sign">— твой помощник ✨</div>
+        <button class="btn primary wide" data-act="letter-close">Спасибо!</button>
+      </div></div>
+      <div class="env-front"><div class="seal">${icon('sparkles')}</div></div>
+      <div class="env-flap"></div>
+    </div>`;
+  document.body.appendChild(ov);
+  requestAnimationFrame(() => ov.classList.add('s1'));
+  setTimeout(() => ov.classList.add('s2'), 650);
+  setTimeout(() => ov.classList.add('s3'), 1150);
+  navigator.vibrate?.(30);
+}
+function closeLetter() {
+  const ov = $('#letter'); if (!ov) return;
+  ov.classList.add('out'); setTimeout(() => { ov.remove(); letters.showing = false; nextLetter(); }, 280);
+}
+
+// Маленький конверт за выполненный шаг
+function showCheer(area) {
+  if (!lettersPrefs().steps) return;
+  document.querySelectorAll('.cheer').forEach(e => e.remove());
+  const el = document.createElement('div'); el.className = 'cheer';
+  el.innerHTML = `<div class="m-env"><div class="m-paper">${esc(cheerText(area))}</div><div class="m-front"></div><div class="m-flap"></div></div>`;
+  document.body.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('in'));
+  setTimeout(() => el.classList.add('open'), 380);
+  setTimeout(() => el.classList.add('out'), 3300);
+  setTimeout(() => el.remove(), 3800);
+}
+
+// Утреннее письмо и письма к началу блоков
+function checkLetters() {
+  if (!store.user || document.visibilityState !== 'visible') return;
+  const now = nowInTZ(); const d = now.date; const prefs = lettersPrefs();
+  const seen = lsGet(`myday:seen:${store.user.id}:${d}`, {});
+  const mark = k => { seen[k] = 1; lsSet(`myday:seen:${store.user.id}:${d}`, seen); };
+  if (prefs.morning && !seen.morning && now.minutes >= 4 * 60) { mark('morning'); queueLetter({ title: 'Письмо на сегодня', sub: humanDate(d), text: morningText(d), icon: 'sunSmall' }); }
+  if (prefs.blocks) {
+    const p = dayPlan(d);
+    const cur = p.items.find(i => toMin(i.block.start_time) <= now.minutes && now.minutes < toMin(i.block.end_time));
+    if (cur && cur.steps.length && !seen['b:' + cur.block.id] && now.minutes - toMin(cur.block.start_time) <= 30) {
+      mark('b:' + cur.block.id);
+      queueLetter({ title: cur.title, sub: `${cur.block.start_time}–${cur.block.end_time}`, text: blockText(d, cur), icon: 'timer' });
+    }
+  }
+}
+setInterval(checkLetters, 30000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(checkLetters, 800); });
+
 // ---------- Уведомления ----------
 async function askNotify(force) {
   if (!('Notification' in window)) { if (force) toast('Этот браузер не поддерживает уведомления'); return; }
@@ -1074,6 +1350,7 @@ async function onAuth(event, session) {
   if (user && store.user?.id !== user.id) {
     await initUser(user);
     const th = profile().theme; if (th) applyTheme(th);
+    ensureLetters().finally(() => setTimeout(checkLetters, 3600));
   } else if (!user && store.user) { clearUser(); Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false, fresh: false, open: false }); setChat(null); ui.tab = 'today'; }
   render();
 }
