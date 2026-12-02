@@ -160,7 +160,7 @@ setInterval(tick, 1000);
 function toast(msg) {
   const el = document.createElement('div'); el.className = 'toast'; el.textContent = msg;
   document.body.appendChild(el); setTimeout(() => el.classList.add('show'), 10);
-  setTimeout(() => { el.classList.remove('show'); setTimeout(() => el.remove(), 300); }, 2800);
+  setTimeout(() => { el.classList.add('hide'); setTimeout(() => el.remove(), 260); }, 2800);
 }
 let modalSubmit = null;
 function modal(title, body, onSubmit, submitText = 'Сохранить', extra = '') {
@@ -174,7 +174,12 @@ function modal(title, body, onSubmit, submitText = 'Сохранить', extra =
   m.hidden = false;
   m.querySelector('input,textarea,select')?.focus({ preventScroll: true });
 }
-function closeModal() { $('#modal').classList.remove('center-sheet'); $('#modal').hidden = true; $('#modal').innerHTML = ''; modalSubmit = null; }
+function closeModal() {
+  const m = $('#modal'); modalSubmit = null;
+  if (m.hidden) return;
+  m.classList.add('closing');
+  setTimeout(() => { m.classList.remove('closing', 'center-sheet'); m.hidden = true; m.innerHTML = ''; }, 190);
+}
 
 // ---------- Рендер ----------
 let seeded = false, lastView = null, enterT = null;
@@ -730,7 +735,7 @@ document.addEventListener('click', async e => {
     case 'export': exportJSON(); break;
     case 'install': if (window.__installPrompt) window.__installPrompt.prompt(); else showInstall(); break;
     case 'install-later': lsSet('myday:install-later', Date.now()); closeModal(); break;
-    case 'logout': if (confirm('Выйти из аккаунта?')) { await sb.auth.signOut(); } break;
+    case 'logout': if (confirm('Выйти из аккаунта?')) { $('#app').classList.add('leave'); setTimeout(() => sb.auth.signOut(), 160); } break;
   }
 });
 
@@ -764,7 +769,20 @@ document.addEventListener('submit', e => {
   if (f.id === 'profile-form') { save('profiles', { ...profile(), id: store.user.id, name: fd.get('name') }); toast('Сохранено'); }
 });
 
-document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => { ui.tab = b.dataset.tab; lsSet('myday:tab', ui.tab); if (ui.tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }));
+document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => {
+  if (ui.tab === b.dataset.tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  const app = $('#app'); app.classList.add('leave');
+  setTimeout(() => { app.classList.remove('leave'); ui.tab = b.dataset.tab; lsSet('myday:tab', ui.tab); if (ui.tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }, 150);
+}));
+
+// Волна (ripple) на всех кнопках
+document.addEventListener('pointerdown', e => {
+  const btn = e.target.closest('button, .btn, .link'); if (!btn || btn.disabled) return;
+  const r = btn.getBoundingClientRect(); const size = Math.max(r.width, r.height) * 2.2;
+  const sp = document.createElement('span'); sp.className = 'ripple';
+  sp.style.cssText = `width:${size}px;height:${size}px;left:${e.clientX - r.left - size / 2}px;top:${e.clientY - r.top - size / 2}px`;
+  btn.appendChild(sp); setTimeout(() => sp.remove(), 600);
+}, { passive: true });
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; if (installShown && !$('#modal').hidden && $('.install')) { installShown = false; closeModal(); maybeInstall(); } });
@@ -841,4 +859,20 @@ async function onAuth(event, session) {
   if (!data.session) render();
 })();
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => { /* без офлайна */ });
+// ---------- Автообновление ----------
+// Новый service worker сразу активируется (skipWaiting) — тогда перезагружаем страницу один раз,
+// чтобы показать новую версию без очистки кэша. Проверяем обновления при каждом открытии/возврате.
+if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    reloading = true; location.reload();
+  });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(reg => {
+    const check = () => reg.update().catch(() => {});
+    check();
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+    setInterval(check, 30 * 60000);
+  }).catch(() => { /* без офлайна */ });
+}

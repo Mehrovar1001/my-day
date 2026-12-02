@@ -342,3 +342,77 @@ body::after { animation: ss-drift 12s ease-in-out -4s infinite alternate-reverse
 .modal.center-sheet .sheet-head { justify-content: flex-end; margin-bottom: 0; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ================= Заставка: тетради и ручка (≈3 с) ================= */
+.splash { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+  background: radial-gradient(120% 80% at 50% 30%, var(--bg) 0%, var(--bg-2) 100%); }
+.splash.sp-out { animation: sp-out .38s var(--ease, ease) forwards; }
+@keyframes sp-out { to { opacity: 0; transform: scale(1.08); filter: blur(4px); } }
+.sp-tile { width: 210px; height: 210px; border-radius: 48px; display: grid; place-items: center;
+  background: linear-gradient(180deg, #ffffff, #eef1f6); box-shadow: 0 30px 60px -24px rgba(30, 60, 140, .45), inset 0 1px 0 #fff;
+  animation: sp-tile-in .5s cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes sp-tile-in { from { opacity: 0; transform: scale(.55) translateY(20px); } to { opacity: 1; transform: none; } }
+.sp-art { width: 176px; height: 176px; overflow: visible; }
+.sp-name { font-weight: 800; font-size: 26px; letter-spacing: -.01em; color: var(--text); animation: sp-name 3s ease both; }
+@keyframes sp-name { 0%, 55% { opacity: 0; transform: translateY(10px); } 75%, to { opacity: 1; transform: none; } }
+
+/* Тетради: стопка → три ряда → снова стопка */
+.nb { transform-box: view-box; }
+.nb.o { animation: nb-o 1.2s cubic-bezier(.45, 0, .2, 1) .45s both; }
+.nb.t { transform: translateY(18px); animation: nb-t 1.2s cubic-bezier(.45, 0, .2, 1) .45s both; }
+.nb.y { transform: translateY(36px); animation: nb-y 1.2s cubic-bezier(.45, 0, .2, 1) .45s both; }
+@keyframes nb-o { 0% { transform: translateY(0); } 45%, 55% { transform: translate(-6px, -40px) rotate(-3deg); } 85% { transform: translateY(2px); } to { transform: translateY(0); } }
+@keyframes nb-t { 0% { transform: translateY(18px); } 45%, 55% { transform: translate(4px, 18px) rotate(2deg); } to { transform: translateY(18px); } }
+@keyframes nb-y { 0% { transform: translateY(36px); } 45%, 55% { transform: translate(-3px, 76px) rotate(-2deg); } 85% { transform: translateY(34px); } to { transform: translateY(36px); } }
+.nb .nb-in { transform-origin: 100px 80px; }
+
+/* Ручка въезжает и пишет */
+.pen { transform-box: view-box; animation: pen-write 1.35s cubic-bezier(.4, 0, .3, 1) 1.5s both; }
+@keyframes pen-write {
+  0%   { transform: translate(196px, 10px); opacity: 0; }
+  14%  { transform: translate(55px, 92px); opacity: 1; }
+  22%  { transform: translate(64px, 100.5px); }
+  36%  { transform: translate(80px, 81px); }
+  40%  { transform: translate(88px, 82px); }
+  54%  { transform: translate(118px, 65px); }
+  58%  { transform: translate(94px, 90.5px); }
+  72%  { transform: translate(123px, 74px); }
+  76%  { transform: translate(80px, 106px); }
+  90%  { transform: translate(108px, 90px); }
+  to   { transform: translate(140px, 58px) rotate(8deg); opacity: 1; }
+}
+.w { fill: none; stroke: #fff; stroke-width: 5.5; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 1; stroke-dashoffset: 1; opacity: .95; }
+.w1 { animation: draw .32s ease-out 1.69s forwards; }
+.w2 { stroke-width: 4.5; animation: draw .19s linear 2.04s forwards; }
+.w3 { stroke-width: 4.5; animation: draw .19s linear 2.29s forwards; }
+.w4 { stroke-width: 4.5; opacity: .75; animation: draw .19s linear 2.53s forwards; }
+.wd { fill: #fff; opacity: 0; transform-box: fill-box; transform-origin: center; animation: pop-dot .3s cubic-bezier(.34, 1.56, .64, 1) 2.5s forwards; }
+.wd2 { animation-delay: 2.58s; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+@keyframes pop-dot { from { opacity: 0; transform: scale(0); } to { opacity: .85; transform: none; } }
+
+/* ================= Кнопки: наведение, нажатие, волна ================= */
+button, .btn, .link, label.btn { position: relative; overflow: hidden; -webkit-tap-highlight-color: transparent; }
+.nav button, .chk { overflow: hidden; }
+.btn, .icon-btn, .link, .seg button, .nav button, .sched-row, .uni, .mock-row, .blk-head, .feats span, .chk {
+  transition: transform .18s cubic-bezier(.34, 1.56, .64, 1), box-shadow .2s, background-color .2s, color .2s, opacity .2s; }
+@media (hover: hover) {
+  .btn:hover, .sched-row:hover, .uni:hover { transform: translateY(-2px); box-shadow: 0 14px 26px -14px rgba(30, 60, 140, .45); }
+  .icon-btn:hover { transform: scale(1.08); }
+  .nav button:hover:not(.active) { color: var(--text); }
+}
+.btn:active, .icon-btn:active, .seg button:active, .nav button:active, .sched-row:active, .uni:active, .mock-row:active, .blk-head:active, .chk:active, .link:active { transform: scale(.94); transition-duration: .08s; }
+.ripple { position: absolute; border-radius: 50%; pointer-events: none; background: currentColor; opacity: .22; transform: scale(0); animation: ripple .55s ease-out forwards; }
+.btn.primary .ripple, .seg button.on .ripple, .nav button.active .ripple { background: #fff; opacity: .35; }
+@keyframes ripple { to { transform: scale(1); opacity: 0; } }
+/* кнопки появляются с лёгким «пружинящим» поп-эффектом */
+.enter .btn, .enter .seg button { animation: pop .45s cubic-bezier(.34, 1.56, .64, 1) .18s both; }
+
+/* Уход экрана при смене вкладки, закрытие окон, выход */
+#app.leave > * { animation: leave .16s ease-in forwards; }
+@keyframes leave { to { opacity: 0; transform: translateY(-8px) scale(.99); } }
+.modal.closing { animation: fade-out .2s ease forwards; }
+.modal.closing .sheet { animation: sheet-out .2s ease-in forwards; }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes sheet-out { to { transform: translateY(40px) scale(.97); opacity: 0; } }
+.toast.hide { animation: fade-out .25s ease forwards; }

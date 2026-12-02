@@ -1,13 +1,13 @@
 // Service worker: приложение открывается и без интернета.
 // При каждом обновлении приложения увеличивай VERSION — тогда телефоны скачают новую версию.
-const VERSION = 'my-day-v1.4.0';
+const VERSION = 'my-day-v1.5.0';
 const SHELL = [
   './', './index.html', './css/style.css', './js/app.js', './js/store.js', './js/content.js', './js/config.js',
   './vendor/supabase.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/logo-256.png', './icons/favicon-64.png', './icons/apple-touch-icon.png',
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -19,7 +19,8 @@ self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || url.origin !== location.origin) return; // Supabase — всегда через сеть
   // Сначала сеть (чтобы получать обновления), при отсутствии сети — кэш
   e.respondWith(
-    fetch(e.request).then(res => {
+    // no-cache: всегда сверяемся с сервером (если файл не менялся — сервер ответит быстро «304»)
+    fetch(e.request, { cache: 'no-cache' }).then(res => {
       if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(e.request, copy)); }
       return res;
     }).catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('./index.html')))
