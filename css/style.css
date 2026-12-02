@@ -661,3 +661,15 @@ body:has(#app[data-tab="ai"]) { padding-bottom: calc(var(--nav-h) + env(safe-are
 .nav button.active .ic-sparkles .s2 { animation: ic-pop 2.4s ease-in-out .9s infinite; }
 @media (max-width: 420px) { .nav button { font-size: 10px; } .nav .ni .ic { width: 22px; height: 22px; } }
 @media (min-width: 1024px) { .ai-panel.in-page { height: calc(100vh - 56px); max-width: 980px; } }
+
+/* вкладки помощника */
+.ai-tabs { display: flex; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.ai-tabs button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; background: transparent; color: var(--muted);
+  padding: 9px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.ai-tabs button.on { background: var(--grad); color: #fff; box-shadow: 0 6px 16px -8px #2f6bf0aa; }
+.ai-tabs button i { font-style: normal; font-size: 11px; min-width: 18px; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text); }
+.ai-tabs button.on i { background: #ffffff33; color: #fff; }
+.ai-head .btn.small .lbl { margin-left: 2px; }
+@media (max-width: 420px) { .ai-head .btn.small .lbl { display: none; } .ai-head .btn.small { padding: 6px 10px; } }
+.ai-knows { margin-top: 6px; padding: 12px 14px; border-radius: 16px; background: var(--surface-2); border: 1px dashed var(--edge); font-size: 14px; }
+.ai-knows ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); } .ai-knows li { margin: 2px 0; }

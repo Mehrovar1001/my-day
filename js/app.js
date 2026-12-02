@@ -772,6 +772,14 @@ document.addEventListener('click', async e => {
     case 'ai-pin': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; c.pinned = !c.pinned; await sb.from('ai_chats').update({ pinned: c.pinned }).eq('id', c.id); await loadChats(); renderAI(); toast(c.pinned ? 'Чат закреплён' : 'Чат откреплён'); break; }
     case 'ai-rename': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; const t = prompt('Название чата', c.title); if (t && t.trim()) { await sb.from('ai_chats').update({ title: t.trim().slice(0, 80) }).eq('id', c.id); await loadChats(); renderAI(); } break; }
     case 'ai-del-chat': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c || !confirm(`Удалить чат «${c.title}»? Память помощника останется.`)) break; await sb.from('ai_chats').delete().eq('id', c.id); if (ai.chatId === c.id) { setChat(null); ai.msgs = []; } await loadChats(); renderAI(); break; }
+    case 'ai-distill': {
+      if (ai.busy) break; ai.busy = true; renderAI();
+      const r = await aiCall({ action: 'distill' }); ai.busy = false;
+      if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, used: r.used, limit: r.limit };
+      await loadMemory(); renderAI();
+      toast(r.error ? (r.error === 'limit' ? 'Лимит на сегодня исчерпан' : r.error === 'busy' ? 'Gemini сейчас занят — попробуй через минуту' : 'Не получилось, попробуй ещё раз') : (r.actions?.length ? `Запомнил фактов: ${r.actions.filter(a => a === 'запомнил').length || r.actions.length}` : (r.reply || 'Новых фактов не нашёл')));
+      break;
+    }
     case 'ai-del-mem': await sb.from('ai_memory').delete().eq('id', el.dataset.id); await loadMemory(); renderAI(); break;
     case 'block-del': { const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id); if (b && confirm(`Удалить блок «${b.title}»?`)) { remove('schedule_blocks', b); closeModal(); } break; }
     case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) resetSchedule(); break;
@@ -894,7 +902,7 @@ async function openAI(view) {
     ai.status = st;
     // открываем последний разговор, если пользователь сам не начал новый чат
     if (!ai.chatId && !ai.fresh && ai.chats.length) setChat([...ai.chats].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0].id);
-    await loadMessages(); if (ai.view === 'memory') await loadMemory();
+    await Promise.all([loadMessages(), loadMemory()]);
     ai.loaded = true; if (ai.open) renderAI();
   }
 }
@@ -915,12 +923,14 @@ function renderAI() {
   const chat = ai.chats.find(c => c.id === ai.chatId);
   const models = ['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))];
   const head = `<div class="ai-head">
-      ${ai.view === 'chat' ? `<button class="icon-btn" data-act="ai-view" data-v="chats" aria-label="Все чаты" title="Все чаты">${icon('chats')}</button>`
-        : `<button class="icon-btn" data-act="ai-view" data-v="chat" aria-label="Назад" title="Назад">${icon('back')}</button>`}
-      <div class="grow ai-title"><b>${esc(ai.view === 'chats' ? 'Мои чаты' : ai.view === 'memory' ? 'Память помощника' : (chat?.title || 'Новый чат'))}</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
-      <button class="icon-btn" data-act="ai-new" aria-label="Новый чат" title="Новый чат">${icon('newChat')}</button>
-      <button class="icon-btn" data-act="ai-view" data-v="memory" aria-label="Память" title="Память">${icon('brain')}</button>
-</div>`;
+      <div class="ai-av">${icon('sparkles')}</div>
+      <div class="grow ai-title"><b>${esc(ai.view === 'chat' ? (chat?.title || 'Новый чат') : 'Помощник')}</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
+      <button class="btn small" data-act="ai-new" title="Новый чат">${icon('newChat')}<span class="lbl">Новый чат</span></button></div>
+    <div class="ai-tabs" role="tablist">
+      <button role="tab" class="${ai.view === 'chat' ? 'on' : ''}" data-act="ai-view" data-v="chat">${icon('sparkles', 'sm')} Чат</button>
+      <button role="tab" class="${ai.view === 'chats' ? 'on' : ''}" data-act="ai-view" data-v="chats">${icon('chats', 'sm')} Мои чаты${ai.chats.length ? ` <i>${ai.chats.length}</i>` : ''}</button>
+      <button role="tab" class="${ai.view === 'memory' ? 'on' : ''}" data-act="ai-view" data-v="memory">${icon('brain', 'sm')} Память${ai.memory.length ? ` <i>${ai.memory.length}</i>` : ''}</button>
+    </div>`;
 
   if (ai.view === 'chats') {
     const q = ai.q.trim().toLowerCase();
@@ -940,10 +950,14 @@ function renderAI() {
   }
   if (ai.view === 'memory') {
     el.innerHTML = `${head}<div class="ai-side">
-      <p class="small muted">Это общая память для всех чатов: помощник сам запоминает важное о тебе и использует это в любом разговоре. Можно дописать или удалить.</p>
+      <p class="small muted">Здесь не переписка, а <b>факты о тебе</b>, которые помощник помнит во всех чатах. Переписка — во вкладке «Мои чаты».</p>
+      <button class="btn primary wide" data-act="ai-distill" ${ai.busy ? 'disabled' : ''}>${icon('brain')} ${ai.busy ? 'Читаю твои чаты…' : 'Собрать память из моих чатов'}</button>
       <form id="mem-form" class="row gap"><input name="fact" placeholder="Например: «Работаю в субботу с 9 до 14»" maxlength="300" required><button class="btn primary" type="submit" aria-label="Добавить">${icon('plus')}</button></form>
       <div class="chat-list">${ai.memory.map(m => `<div class="chat-item mem"><span class="grow">${esc(m.fact)}</span><span class="small muted">${shortDate(m.created_at)}</span>
-        <button class="icon-btn sm" data-act="ai-del-mem" data-id="${m.id}" aria-label="Удалить" title="Забыть">${icon('trash')}</button></div>`).join('') || '<p class="muted small center">Пока пусто. Скажи помощнику, например: «Запомни, что я встаю в 6:30».</p>'}</div>
+        <button class="icon-btn sm" data-act="ai-del-mem" data-id="${m.id}" aria-label="Удалить" title="Забыть">${icon('trash')}</button></div>`).join('') || '<p class="muted small center">Пока пусто. Нажми «Собрать память из моих чатов» или скажи помощнику: «Запомни, что я встаю в 6:30».</p>'}</div>
+      <div class="ai-knows"><b>Что помощник видит всегда, без памяти</b>
+        <ul class="small"><li>Распорядок: ${store.data.schedule_blocks.filter(b => !b.deleted).length} блоков</li><li>Напоминания: ${store.data.reminders.length}</li>
+        <li>Дневник и задачи за последнюю неделю</li><li>Выполненные шаги и прогресс</li>${isIelts() ? `<li>Пробники IELTS: ${store.data.mock_tests.length}, вузы: ${store.data.universities.length}</li>` : ''}<li>План на сегодня и завтра</li></ul></div>
     </div>`;
     return;
   }

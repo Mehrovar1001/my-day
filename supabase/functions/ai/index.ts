@@ -333,9 +333,35 @@ Deno.serve(async req => {
 
   if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY, email: user.email, models: CHOOSABLE, default: MODEL });
   if (!GEMINI_KEY) return json({ error: 'no_key', owner, used, limit }, 503);
+  if (!owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
+
+  // ---- «Собрать память из чатов»: ИИ перечитывает переписку и записывает важные факты ----
+  if (body.action === 'distill') {
+    const [msgs, mem0, prof0] = await Promise.all([
+      db.from('ai_messages').select('role,content,created_at').order('created_at', { ascending: false }).limit(120),
+      db.from('ai_memory').select('id,fact').order('created_at'),
+      db.from('profiles').select('name').maybeSingle(),
+    ]);
+    const talk = (msgs.data || []).reverse().map((m: { role: string; content: string }) => `${m.role === 'user' ? 'Пользователь' : 'Помощник'}: ${m.content.slice(0, 400)}`).join('\n');
+    if (!talk.trim()) return json({ reply: 'Пока нечего запоминать — поговори со мной в чате, и я всё учту.', actions: [], changed: false, owner, used, limit });
+    const sys = `Ты — память помощника «Мой день». Пользователь: ${prof0.data?.name || 'без имени'}. Сегодня ${now.date}.
+Прочитай переписку и вызови remember для КАЖДОГО устойчивого и полезного на будущее факта о пользователе: цели, учёба, работа, расписание, привычки, предпочтения, трудности, важные люди и даты.
+Не запоминай разовые просьбы, приветствия и сами вопросы. Не повторяй уже записанное. Максимум 10 фактов, каждый — одно короткое предложение в третьем лице.
+Уже записано:
+${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(пусто)'}
+После записи ответь одним предложением, сколько фактов добавил.`;
+    try {
+      const rr = await converse(sys, [{ role: 'user', parts: [{ text: `Переписка:\n${talk.slice(-14000)}` }] }], db, user.id);
+      if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
+      return json({ reply: rr.reply, actions: rr.actions, changed: false, owner, used: owner ? used : used + 1, limit, model: rr.model });
+    } catch (e) {
+      const msg = String((e as Error).message || e);
+      return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, used, limit }, 502);
+    }
+  }
+
   const message = String(body.message || '').trim().slice(0, 2000);
   if (!message) return json({ error: 'empty' }, 400);
-  if (!owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
 
   // ---- чат ----
   let chatId: string | null = typeof body.chat_id === 'string' ? body.chat_id : null;
