@@ -593,7 +593,7 @@ function settingsView() {
   const dts = { weekday: 'Будни', saturday: 'Суббота', sunday: 'Воскресенье' };
   const blocks = store.data.schedule_blocks.filter(b => b.day_type === ui.dayTypeEdit && !b.deleted).sort((a, b) => a.start_time.localeCompare(b.start_time));
   return `<header class="top"><h1>Настройки</h1></header>
-    <div class="card"><form id="profile-form" class="form"><label>Как тебя зовут?<input name="name" value="${esc(p.name)}" placeholder="Мехровар"></label><button class="btn small" type="submit">Сохранить</button></form>
+    <div class="card"><form id="profile-form" class="form"><label>Name<input name="name" value="${esc(p.name)}" placeholder="Name" autocomplete="nickname"></label><button class="btn small" type="submit">Сохранить</button></form>
       <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
     <div class="card"><h3>Тема</h3><div class="seg">${[['light', '☀️ Светлая'], ['dark', '🌙 Тёмная'], ['system', 'Авто']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
     <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">+ Блок</button></div>

@@ -79,4 +79,4 @@ python3 -m http.server 8080
 **Как подключить ключ:**
 1. https://aistudio.google.com/apikey → **Create API key** → скопируй ключ.
 2. Supabase → проект → **Edge Functions → Secrets** (или Project Settings → Edge Functions) → **Add new secret**: имя `GEMINI_API_KEY`, значение — ключ → **Save**.
-3. Необязательно: `GEMINI_MODEL` (по умолчанию `gemini-2.5-flash`) и `AI_DAILY_LIMIT` (по умолчанию `10`).
+3. Необязательно: `GEMINI_MODEL` (по умолчанию `gemini-4-hydrogen`) и `AI_DAILY_LIMIT` (по умолчанию `10`).
