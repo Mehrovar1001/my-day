@@ -1,3 +1,4 @@
+import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 import { sb, store, initUser, clearUser, save, remove, pull, flush, exportJSON, importJSON, resetSchedule, seedSchedule } from './store.js';
 import {
   PLAN_START, EXAM_DAY, DEFAULT_SCHEDULE, KINDS, AREAS, MANDALA, MANDALA_GOAL, mandalaLabel, WEEKS, SIX_MONTHS,
@@ -29,7 +30,7 @@ function applyTheme(theme) {
   else document.documentElement.setAttribute('data-theme', t);
   lsSet('myday:theme', t);
   const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#091326' : '#e3edf9');
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#091326' : t === 'white' ? '#ffffff' : '#e3edf9');
 }
 applyTheme();
 
@@ -39,7 +40,12 @@ function profile() { return store.data.profiles[0] || {}; }
 // IELTS-план видит только владелец (profiles.settings.plan = 'ielts'); остальные строят свой день сами
 function isIelts() { return profile().settings?.plan === 'ielts'; }
 
+const overrideFor = date => store.data.day_overrides.find(o => o.date === date);
 function blocksFor(date) {
+  const ov = overrideFor(date);
+  if (ov?.mode === 'off') return [];
+  if (ov?.mode === 'custom') return (ov.blocks || []).map((b, i) => ({ id: `ov-${date}-${i}`, day_type: dayType(date), kind: 'custom', area: b.area || 'other', ...b }))
+    .sort((a, b) => a.start_time.localeCompare(b.start_time));
   const dt = dayType(date);
   let blocks = store.data.schedule_blocks.filter(b => b.day_type === dt && !b.deleted);
   if (isIelts() && !blocks.length && !store.data.schedule_blocks.length) {
@@ -86,7 +92,7 @@ function dayPlan(date) {
 }
 store.onChange(() => { checkIdx = null; planCache.clear(); });
 
-function dayCounts(date) { const p = dayPlan(date); return p.total > 0 && p.ratio >= 0.5; }
+function dayCounts(date) { if (overrideFor(date)?.mode === 'off') return true; const p = dayPlan(date); return p.total > 0 && p.ratio >= 0.5; }
 function firstDay() {
   const dates = store.data.checks.filter(c => c.done).map(c => c.date).sort();
   const f = dates[0] && dates[0] < PLAN_START ? dates[0] : PLAN_START;
@@ -212,7 +218,8 @@ function render() {
   const viewKey = store.user ? ui.tab : 'auth';
   if (viewKey !== lastView) { lastView = viewKey; app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter'); clearTimeout(enterT); enterT = setTimeout(() => app.classList.remove('enter'), 1200); }
   setTimeout(maybeInstall, 1500);
-  if (!store.user) { app.innerHTML = authView(); $('#nav').hidden = true; return; }
+  $('#ai-fab').hidden = !store.user;
+  if (!store.user) { app.innerHTML = authView(); $('#nav').hidden = true; closeAI(); return; }
   $('#nav').hidden = false;
   const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
   if (ui.tab === 'unis' && !isIelts()) ui.tab = 'today';
@@ -344,7 +351,7 @@ function todayView() {
       ${isIelts() ? `<div class="stat"><div class="big">${examLeft > 0 ? examLeft : '✓'}</div><div class="muted small">${examLeft > 0 ? 'дн. до 10 января' : 'цель 10 января'}</div></div>`
     : `<div class="stat"><div class="big">${plan.done}/${plan.total}</div><div class="muted small">шагов сделано</div></div>`}
     </div>
-    ${banner}${nowCard}${topCard}
+    ${overrideBanner(date)}${banner}${nowCard}${topCard}
     ${remCard(date, plan)}
     ${isIelts() && date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}
     ${nowLine}
@@ -353,7 +360,16 @@ function todayView() {
     <div class="muted small center pad">${syncBadge()}</div>`;
 }
 
+function overrideBanner(date) {
+  const ov = overrideFor(date); if (!ov) return '';
+  return `<div class="card ov-card ${ov.mode}"><div class="row gap"><span class="ov-ico">${ov.mode === 'off' ? '🌴' : '✏️'}</span>
+    <div class="grow"><b>${ov.mode === 'off' ? 'День отдыха' : 'Особое расписание на этот день'}</b>${ov.note ? `<div class="small">${esc(ov.note)}</div>` : ''}
+    ${ov.mode === 'off' ? '<div class="small muted">Серия дней не прервётся. Отдохни и возвращайся завтра 💙</div>' : ''}</div></div>
+    <button class="btn small" data-act="ov-clear" data-date="${date}">Вернуть обычный распорядок</button></div>`;
+}
+
 function emptyDay(date) {
+  if (overrideFor(date)?.mode === 'off') return '';
   const dt = { weekday: 'будни', saturday: 'субботу', sunday: 'воскресенье' }[dayType(date)];
   return `<div class="card center empty">
     <div class="empty-ico">🗓️</div>
@@ -578,7 +594,7 @@ function settingsView() {
   return `<header class="top"><h1>Настройки</h1></header>
     <div class="card"><form id="profile-form" class="form"><label>Как тебя зовут?<input name="name" value="${esc(p.name)}" placeholder="Мехровар"></label><button class="btn small" type="submit">Сохранить</button></form>
       <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
-    <div class="card"><h3>Тема</h3><div class="seg">${[['system', 'Как в системе'], ['light', '☀️ Светлая'], ['dark', '🌙 Тёмная']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
+    <div class="card"><h3>Тема</h3><div class="seg">${[['white', '☀️ Светлая'], ['light', '⛅ Средняя'], ['dark', '🌙 Тёмная'], ['system', 'Авто']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
     <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">+ Блок</button></div>
       <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
       ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(isIelts() ? (KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : '')) : (b.kind?.startsWith('skill:') ? 'Навык' : `${(b.steps_text || '').split('\n').filter(Boolean).length} шаг.`))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
@@ -729,6 +745,12 @@ document.addEventListener('click', async e => {
     case 'rem-del': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r && confirm(`Удалить «${r.title}»?`)) { remove('reminders', r); closeModal(); } break; }
     case 'rem-ics': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r) downloadICS(r); break; }
     case 'notif-allow': askNotify(true); break;
+    case 'ov-clear': { const o = overrideFor(el.dataset.date); if (o) { remove('day_overrides', o); toast('Обычный распорядок вернулся'); } break; }
+    case 'ai-open': openAI(); break;
+    case 'ai-close': closeAI(); break;
+    case 'ai-chip': sendAI(el.dataset.q); break;
+    case 'ai-mic': toggleMic(); break;
+    case 'ai-clear': if (confirm('Очистить переписку и память ИИ? Твои данные (распорядок и т. д.) не пострадают.')) { await sb.from('ai_messages').delete().eq('user_id', store.user.id); await sb.from('ai_memory').delete().eq('user_id', store.user.id); ai.msgs = []; renderAI(); } break;
     case 'block-del': { const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id); if (b && confirm(`Удалить блок «${b.title}»?`)) { remove('schedule_blocks', b); closeModal(); } break; }
     case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) resetSchedule(); break;
     case 'sync-now': await flush(); await pull(); toast(store.queue.length ? 'Часть данных ждёт сети' : 'Всё синхронизировано'); break;
@@ -758,6 +780,7 @@ document.addEventListener('submit', e => {
   const fd = new FormData(f);
   if (f.id === 'auth-form') return onAuthSubmit(f);
   if (f.id === 'modal-form') return modalSubmit?.(fd);
+  if (f.id === 'ai-form') { const t = fd.get('q'); f.reset(); return sendAI(t); }
   if (f.id === 'journal-form') {
     save('journal', { date: f.dataset.date, went_well: fd.get('went_well'), went_bad: fd.get('went_bad'), gratitude: [0, 1, 2].map(i => fd.get('g' + i) || ''), tomorrow: [0, 1, 2].map(i => fd.get('t' + i) || '') });
     ui.journalOpen = false; toast('Дневник сохранён. Спокойной ночи 🌙');
@@ -784,8 +807,93 @@ document.addEventListener('pointerdown', e => {
   btn.appendChild(sp); setTimeout(() => sp.remove(), 600);
 }, { passive: true });
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
+document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (!$('#modal').hidden) closeModal(); else if (ai.open) closeAI(); });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; if (installShown && !$('#modal').hidden && $('.install')) { installShown = false; closeModal(); maybeInstall(); } });
+
+// ---------- ИИ-помощник (Gemini через Edge Function) ----------
+const ai = { open: false, msgs: [], status: null, busy: false, rec: null, loaded: false };
+const AI_CHIPS = ['Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Добавь напоминание пить воду каждые 2 часа днём', 'Как прошла моя неделя?'];
+async function aiCall(body) {
+  const { data } = await sb.auth.getSession();
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/ai`, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY, Authorization: `Bearer ${data.session?.access_token}` }, body: JSON.stringify(body) });
+  const j = await res.json().catch(() => ({ error: 'bad' }));
+  return { ok: res.ok, ...j };
+}
+function aiContext() {
+  const t = today(); const out = [];
+  for (const d of [t, addDays(t, 1)]) {
+    const p = dayPlan(d); const ov = overrideFor(d);
+    out.push(`${d === t ? 'СЕГОДНЯ' : 'ЗАВТРА'} ${humanDate(d)}${ov ? (ov.mode === 'off' ? ' — день отдыха' : ' — особое расписание') : ''}:`);
+    if (p.top.length) out.push('  Главные задачи: ' + p.top.map(x => x.t).join('; '));
+    p.rems.forEach(r => out.push(`  ⏰ ${r.t}`));
+    p.items.forEach(i => { const done = i.steps.filter(x => isDone(d, x.key)).length; out.push(`  ${i.block.start_time}–${i.block.end_time} ${i.title} [id ${i.block.id}] (${done}/${i.steps.length})${i.steps.length ? ': ' + i.steps.slice(0, 6).map(x => x.t.slice(0, 90)).join('; ') : ''}`); });
+    out.push(`  Выполнено: ${Math.round(p.ratio * 100)}%`);
+  }
+  return out.join('\n');
+}
+async function openAI() {
+  ai.open = true; $('#ai').hidden = false; document.body.classList.add('ai-on'); renderAI();
+  if (!ai.loaded && navigator.onLine) {
+    const [h, st] = await Promise.all([sb.from('ai_messages').select('role,content,created_at').order('created_at', { ascending: false }).limit(40), aiCall({ action: 'status' })]);
+    ai.msgs = (h.data || []).reverse(); ai.status = st; ai.loaded = true; renderAI();
+  }
+  setTimeout(() => $('#ai-q')?.focus({ preventScroll: true }), 300);
+}
+function closeAI() {
+  const el = $('#ai'); if (!el || el.hidden) return;
+  ai.open = false; el.classList.add('closing'); document.body.classList.remove('ai-on');
+  setTimeout(() => { el.hidden = true; el.classList.remove('closing'); }, 220);
+  if (ai.rec) { try { ai.rec.stop(); } catch { /* */ } }
+}
+function aiLimitText() {
+  const s = ai.status; if (!s) return '';
+  if (s.owner) return '∞ без лимита';
+  if (s.limit != null) return `осталось ${Math.max(0, s.limit - (s.used || 0))} из ${s.limit} сегодня`;
+  return '';
+}
+function renderAI() {
+  const el = $('#ai'); if (!el || el.hidden) return;
+  const md = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
+  el.innerHTML = `<div class="ai-head"><div class="ai-av">✨</div><div class="grow"><b>Помощник</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
+      <button class="icon-btn" data-act="ai-clear" aria-label="Очистить память" title="Очистить память">🧹</button>
+      <button class="icon-btn" data-act="ai-close" aria-label="Закрыть">✕</button></div>
+    <div class="ai-list" id="ai-list">
+      ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">✨</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания и прогресс и могу их менять. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
+      ${ai.msgs.map(m => `<div class="msg ${m.role}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>✓ ${esc(a)}</li>`).join('')}</ul>` : ''}</div>`).join('')}
+      ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
+    </div>
+    ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
+    <form id="ai-form" class="ai-form"><textarea id="ai-q" name="q" rows="1" placeholder="${navigator.onLine ? 'Напиши или скажи…' : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
+      ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">🎤</button>` : ''}
+      <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">➤</button></form>`;
+  const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
+  const ta = $('#ai-q');
+  ta?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
+  ta?.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; });
+}
+async function sendAI(text) {
+  text = String(text || '').trim(); if (!text || ai.busy) return;
+  if (!navigator.onLine) return toast('Для помощника нужен интернет');
+  ai.msgs.push({ role: 'user', content: text }); ai.busy = true; renderAI();
+  let r;
+  try { r = await aiCall({ message: text, context: aiContext() }); } catch { r = { error: 'net' }; }
+  ai.busy = false;
+  if (r.owner !== undefined) ai.status = { owner: r.owner, used: r.used, limit: r.limit };
+  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, gemini: `Gemini сейчас не ответил: ${r.detail || ''}. Попробуй ещё раз чуть позже.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Нужно заново войти в аккаунт.' }[r.error];
+  ai.msgs.push(err ? { role: 'model', content: '⚠️ ' + (err || r.error) } : { role: 'model', content: r.reply, actions: r.actions });
+  renderAI();
+  if (r.changed) { planCache.clear(); await pull(); toast('Помощник обновил твои данные ✨'); }
+}
+function toggleMic() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition; if (!SR) return;
+  if (ai.rec) { ai.rec.stop(); return; }
+  const rec = new SR(); rec.lang = 'ru-RU'; rec.interimResults = true; rec.continuous = false;
+  const ta = $('#ai-q'); const base = ta.value ? ta.value + ' ' : '';
+  rec.onresult = e => { ta.value = base + [...e.results].map(x => x[0].transcript).join(''); };
+  rec.onend = () => { ai.rec = null; $('.mic')?.classList.remove('on'); const v = $('#ai-q')?.value.trim(); if (v) sendAI(v), ($('#ai-q').value = ''); };
+  rec.onerror = ev => { ai.rec = null; $('.mic')?.classList.remove('on'); if (ev.error === 'not-allowed') toast('Разреши доступ к микрофону'); };
+  ai.rec = rec; rec.start(); $('.mic')?.classList.add('on');
+}
 
 // ---------- Уведомления ----------
 async function askNotify(force) {

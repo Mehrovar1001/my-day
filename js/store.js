@@ -9,7 +9,7 @@ export const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
 // Первичные ключи для upsert
 const PK = {
   profiles: 'id', schedule_blocks: 'id', checks: 'user_id,date,step_key', journal: 'user_id,date',
-  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id', reminders: 'id',
+  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id', reminders: 'id', day_overrides: 'user_id,date',
 };
 export const TABLES = Object.keys(PK);
 
@@ -29,7 +29,7 @@ export const store = {
   emit() { this.listeners.forEach(fn => fn()); },
 };
 
-function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [] }; }
+function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [], day_overrides: [] }; }
 const cacheKey = () => `myday:cache:${store.user.id}`;
 const queueKey = () => `myday:queue:${store.user.id}`;
 const keyOf = (table, row) => PK[table].split(',').map(k => row[k]).join('|');
@@ -91,7 +91,8 @@ export function save(table, row) {
 }
 
 export function remove(table, row) {
-  const op = { table, op: 'delete', row: { id: row.id }, key: keyOf(table, row) };
+  const pkRow = Object.fromEntries(PK[table].split(',').map(k => [k, k === 'user_id' ? store.user.id : row[k]]));
+  const op = { table, op: 'delete', row: pkRow, key: keyOf(table, pkRow) };
   applyLocal(store.data, op);
   store.queue = store.queue.filter(q => !(q.table === table && q.key === op.key));
   store.queue.push(op); persist(); store.emit(); flush();
@@ -110,7 +111,7 @@ export function flush(inner) {
       const op = store.queue[0];
       const q = sb.from(op.table);
       const { error } = op.op === 'delete'
-        ? await q.delete().eq('id', op.row.id)
+        ? await Object.entries(op.row).reduce((qq, [k, v]) => qq.eq(k, v), q.delete())
         : await q.upsert(op.row, { onConflict: PK[op.table] });
       if (error) {
         console.warn('sync error', op, error);
