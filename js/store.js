@@ -9,7 +9,7 @@ export const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
 // Первичные ключи для upsert
 const PK = {
   profiles: 'id', schedule_blocks: 'id', checks: 'user_id,date,step_key', journal: 'user_id,date',
-  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id',
+  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id', reminders: 'id',
 };
 export const TABLES = Object.keys(PK);
 
@@ -29,7 +29,7 @@ export const store = {
   emit() { this.listeners.forEach(fn => fn()); },
 };
 
-function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [] }; }
+function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [] }; }
 const cacheKey = () => `myday:cache:${store.user.id}`;
 const queueKey = () => `myday:queue:${store.user.id}`;
 const keyOf = (table, row) => PK[table].split(',').map(k => row[k]).join('|');
@@ -42,8 +42,9 @@ export async function initUser(user) {
   store.queue = ls.get(queueKey(), []);
   store.emit();
   const ok = await pull();
-  // создаём распорядок и профиль только если точно знаем, что на сервере их нет
-  if (ok && !store.data.schedule_blocks.length) seedSchedule();
+  store.loaded = ok;
+  // профиль создаём только если точно знаем, что на сервере его нет.
+  // Распорядок по умолчанию (IELTS-план) получает только владелец — см. app.js.
   if (ok && !store.data.profiles.length) save('profiles', { id: user.id, name: '', theme: 'system', settings: {} });
   flush();
 }

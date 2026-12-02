@@ -1,4 +1,4 @@
-import { sb, store, initUser, clearUser, save, remove, pull, flush, exportJSON, importJSON, resetSchedule } from './store.js';
+import { sb, store, initUser, clearUser, save, remove, pull, flush, exportJSON, importJSON, resetSchedule, seedSchedule } from './store.js';
 import {
   PLAN_START, EXAM_DAY, DEFAULT_SCHEDULE, KINDS, AREAS, MANDALA, MANDALA_GOAL, mandalaLabel, WEEKS, SIX_MONTHS,
   LEARN_METHOD, blockContent, buildSkillPlan, nowInTZ, humanDate, addDays, diffDays, dayType, mondayOf, weekIdx,
@@ -36,14 +36,31 @@ applyTheme();
 // ---------- Модель дня ----------
 function today() { return nowInTZ().date; }
 function profile() { return store.data.profiles[0] || {}; }
+// IELTS-план видит только владелец (profiles.settings.plan = 'ielts'); остальные строят свой день сами
+function isIelts() { return profile().settings?.plan === 'ielts'; }
 
 function blocksFor(date) {
   const dt = dayType(date);
   let blocks = store.data.schedule_blocks.filter(b => b.day_type === dt && !b.deleted);
-  if (!blocks.length && !store.data.schedule_blocks.length) {
+  if (isIelts() && !blocks.length && !store.data.schedule_blocks.length) {
     blocks = DEFAULT_SCHEDULE[dt].map(([start_time, end_time, title, kind, area], i) => ({ id: `def-${dt}-${i}`, day_type: dt, start_time, end_time, title, kind, area }));
   }
   return blocks.slice().sort((a, b) => a.start_time.localeCompare(b.start_time));
+}
+
+const DOW_SHORT = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+function remindersFor(date) {
+  const wd = parseD(date).getUTCDay();
+  return store.data.reminders.filter(r => r.active !== false && (r.date ? r.date === date : (r.days || []).includes(wd)))
+    .sort((a, b) => a.time.localeCompare(b.time));
+}
+function repeatLabel(r) {
+  if (r.date) return `один раз, ${humanDate(r.date).split(',')[0]}`;
+  const d = (r.days || []).slice().sort();
+  if (d.length === 7) return 'каждый день';
+  if (d.join() === '1,2,3,4,5') return 'по будням';
+  if (d.join() === '0,6') return 'по выходным';
+  return [1, 2, 3, 4, 5, 6, 0].filter(x => d.includes(x)).map(x => DOW_SHORT[x]).join(', ');
 }
 
 let checkIdx = null;
@@ -56,13 +73,14 @@ const isDone = (date, key) => !!checks().get(`${date}|${key}`)?.done;
 const planCache = new Map();
 function dayPlan(date) {
   if (planCache.has(date)) return planCache.get(date);
-  const ctx = { skills: store.data.skills.filter(s => s.active), firstDay: date === PLAN_START };
+  const ctx = { skills: store.data.skills.filter(s => s.active), firstDay: date === PLAN_START, own: !isIelts() };
   const items = blocksFor(date).map(b => ({ block: b, ...blockContent(b, date, ctx) }));
   const prev = store.data.journal.find(j => j.date === addDays(date, -1));
   const top = (prev?.tomorrow || []).filter(Boolean).map((t, i) => ({ t, min: 0, m: null, area: 'mind', key: `top:${i}` }));
-  const all = [...top, ...items.flatMap(i => i.steps)];
+  const rems = remindersFor(date).map(r => ({ t: `${r.time} · ${r.title}`, min: 0, m: null, area: 'mind', key: `rem:${r.id}`, rem: r }));
+  const all = [...top, ...rems, ...items.flatMap(i => i.steps)];
   const done = all.filter(s => isDone(date, s.key)).length;
-  const res = { items, top, all, total: all.length, done, ratio: all.length ? done / all.length : 0 };
+  const res = { items, top, rems, all, total: all.length, done, ratio: all.length ? done / all.length : 0 };
   planCache.set(date, res);
   return res;
 }
@@ -159,10 +177,14 @@ function modal(title, body, onSubmit, submitText = 'Сохранить', extra =
 function closeModal() { $('#modal').hidden = true; $('#modal').innerHTML = ''; modalSubmit = null; }
 
 // ---------- Рендер ----------
+let seeded = false;
 function render() {
   const app = $('#app');
   if (!store.user) { app.innerHTML = authView(); $('#nav').hidden = true; return; }
   $('#nav').hidden = false;
+  const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
+  if (ui.tab === 'unis' && !isIelts()) ui.tab = 'today';
+  if (isIelts() && store.loaded && !store.data.schedule_blocks.length && !seeded) { seeded = true; seedSchedule(); return; }
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === ui.tab));
   const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
   const y = window.scrollY;
@@ -278,7 +300,7 @@ function todayView() {
 
   return `<header class="top">
       <div class="row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">‹</button>
-      <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div><div class="muted small">${esc(PHASE_LABEL(date))}</div></div>
+      <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div>${isIelts() ? `<div class="muted small">${esc(PHASE_LABEL(date))}</div>` : ''}</div>
       <button class="icon-btn" data-act="day-next" aria-label="Следующий день">›</button></div>
       ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : ''}
     </header>
@@ -286,23 +308,43 @@ function todayView() {
     <div class="stats3">
       <div class="stat"><div class="ring" style="--p:${plan.ratio}"><span>${pct(plan.ratio)}</span></div><div class="muted small">день</div></div>
       <div class="stat"><div class="big">🔥 ${st.streak}</div><div class="muted small">дней подряд</div></div>
-      <div class="stat"><div class="big">${examLeft > 0 ? examLeft : '✓'}</div><div class="muted small">${examLeft > 0 ? 'дн. до 10 января' : 'цель 10 января'}</div></div>
+      ${isIelts() ? `<div class="stat"><div class="big">${examLeft > 0 ? examLeft : '✓'}</div><div class="muted small">${examLeft > 0 ? 'дн. до 10 января' : 'цель 10 января'}</div></div>`
+    : `<div class="stat"><div class="big">${plan.done}/${plan.total}</div><div class="muted small">шагов сделано</div></div>`}
     </div>
     ${banner}${nowCard}${topCard}
-    ${date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}
+    ${remCard(date, plan)}
+    ${isIelts() && date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}
     ${nowLine}
-    <section class="timeline">${timeline || '<p class="muted center">На этот день нет блоков. Добавь их в «Настройках».</p>'}</section>
+    <section class="timeline">${timeline || emptyDay(date)}</section>
     ${journalCard(date, now)}
     <div class="muted small center pad">${syncBadge()}</div>`;
 }
 
-function stepRow(date, s) {
+function emptyDay(date) {
+  const dt = { weekday: 'будни', saturday: 'субботу', sunday: 'воскресенье' }[dayType(date)];
+  return `<div class="card center empty">
+    <div class="empty-ico">🗓️</div>
+    <h3>Создай свой день</h3>
+    <p class="muted small">Добавь блоки распорядка на ${dt}: время, название и шаги с галочками. Например: «07:00–07:30 Зарядка», «16:00–17:30 Учёба».</p>
+    <div class="row gap wrap" style="justify-content:center"><button class="btn primary" data-act="block-new" data-dt="${dayType(date)}">+ Добавить блок</button>
+    <button class="btn" data-act="rem-new">⏰ Напоминание</button></div>
+  </div>`;
+}
+
+function remCard(date, plan) {
+  const head = `<div class="row"><h3 class="grow">⏰ Напоминания</h3><button class="btn small" data-act="rem-new">+ Добавить</button></div>`;
+  if (!plan.rems.length) return isIelts() ? '' : `<div class="card slim">${head}<p class="muted small">Напоминаний на этот день нет.</p></div>`;
+  return `<div class="card">${head}${plan.rems.map(s => stepRow(date, s, `data-rem="${s.rem.id}"`)).join('')}</div>`;
+}
+
+function stepRow(date, s, extra = '') {
   const done = isDone(date, s.key);
   return `<label class="step ${done ? 'done' : ''}">
     <input type="checkbox" data-act="check" data-date="${date}" data-key="${esc(s.key)}" data-area="${esc(s.area || '')}" data-min="${s.min || 0}" data-m="${esc(s.m || '')}" ${done ? 'checked' : ''}>
     <span class="box" aria-hidden="true"></span>
     <span class="step-t">${esc(s.t)}</span>
     ${s.min ? `<span class="step-min">${s.min} мин</span>` : ''}
+    ${extra ? `<button class="icon-btn sm" data-act="rem-edit" ${extra.replace('data-rem', 'data-id')} aria-label="Изменить">✎</button>` : ''}
   </label>`;
 }
 
@@ -316,7 +358,7 @@ function journalCard(date, now) {
       <label>Что получилось сегодня?<textarea name="went_well" rows="2">${esc(j.went_well)}</textarea></label>
       <label>Что не получилось и почему?<textarea name="went_bad" rows="2">${esc(j.went_bad)}</textarea></label>
       <fieldset><legend>3 благодарности</legend>${[0, 1, 2].map(i => `<input name="g${i}" value="${esc(g[i])}" placeholder="${i + 1}. Я благодарен за…">`).join('')}</fieldset>
-      <fieldset><legend>3 задачи на завтра (первая — про IELTS)</legend>${[0, 1, 2].map(i => `<input name="t${i}" value="${esc(t[i])}" placeholder="${i + 1}.">`).join('')}</fieldset>
+      <fieldset><legend>3 задачи на завтра${isIelts() ? ' (первая — про IELTS)' : ''}</legend>${[0, 1, 2].map(i => `<input name="t${i}" value="${esc(t[i])}" placeholder="${i + 1}.">`).join('')}</fieldset>
       <button class="btn primary wide" type="submit">Сохранить</button>
       <p class="muted small center">Строгость к плану, мягкость к себе после ошибки.</p>
     </form>` : ''}
@@ -333,10 +375,10 @@ function progressView() {
   // часы по направлениям
   const hours = {}; const poms = store.data.pomodoros.filter(p => p.date >= mon && p.date <= sun);
   store.data.checks.filter(c => c.done && c.date >= mon && c.date <= sun).forEach(c => { const a = c.area || 'other'; hours[a] = (hours[a] || 0) + (c.minutes || 0); });
-  const areas = ['ielts', 'sport', 'books', 'code'];
+  const areas = isIelts() ? ['ielts', 'sport', 'books', 'code'] : Object.keys(AREAS).filter(k => k !== 'ielts' && (hours[k] || 0) > 0);
   const maxH = Math.max(60, ...areas.map(a => hours[a] || 0));
-  const short = { ielts: 'IELTS', sport: 'Спорт', books: 'Книги', code: 'Код' };
-  const bars = areas.map(a => `<div class="hbar"><span class="hb-l">${short[a]}</span><span class="hb-track"><i style="width:${((hours[a] || 0) / maxH) * 100}%;background:${AREAS[a].color}"></i></span><span class="hb-v">${((hours[a] || 0) / 60).toFixed(1)} ч</span></div>`).join('');
+  const short = { ielts: 'IELTS', sport: 'Спорт', books: 'Книги', code: 'Код', mind: 'Ум', uni: 'Вузы', rest: 'Отдых', other: 'Другое' };
+  const bars = !areas.length ? '<p class="muted small">Отмечай шаги в своих блоках — здесь появятся часы по направлениям.</p>' : areas.map(a => `<div class="hbar"><span class="hb-l">${short[a]}</span><span class="hb-track"><i style="width:${((hours[a] || 0) / maxH) * 100}%;background:${AREAS[a].color}"></i></span><span class="hb-v">${((hours[a] || 0) / 60).toFixed(1)} ч</span></div>`).join('');
 
   // последние 14 дней
   const days14 = Array.from({ length: 14 }, (_, i) => addDays(t, i - 13));
@@ -357,14 +399,14 @@ function progressView() {
     <p class="muted small">День засчитывается, если сделано ≥ 50% шагов. Пропустить 1 день можно — серия не обнулится. 2 подряд нельзя.</p>
     <div class="card"><h3>Последние 14 дней</h3><div class="strip">${strip}</div></div>
     <div class="card"><h3>Часы за неделю</h3>${bars}<p class="muted small">Помидорок за неделю: ${poms.length} (${(poms.reduce((s, p) => s + p.minutes, 0) / 60).toFixed(1)} ч)</p></div>
-    <div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">+ Балл</button></div>
+    ${isIelts() ? `<div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">+ Балл</button></div>
       ${mockChart()}
       <div class="mock-list">${store.data.mock_tests.slice().sort((a, b) => b.date.localeCompare(a.date)).map(m => `<button class="mock-row" data-act="mock-edit" data-id="${m.id}"><span>${humanDate(m.date).split(',')[0]}</span><span>L ${m.listening ?? '–'} · R ${m.reading ?? '–'} · W ${m.writing ?? '–'} · S ${m.speaking ?? '–'}</span><b>${overall(m) ?? '–'}</b></button>`).join('') || '<p class="muted small">Внеси баллы после субботнего теста — тут появится график.</p>'}</div>
     </div>
-    <div class="card"><h3>Мандала 9×9</h3><p class="muted small">Клетки закрашиваются, когда делаешь связанные шаги. Нажми на клетку, чтобы увидеть её и отметить вручную.</p>${mandalaGrid()}</div>
+    <div class="card"><h3>Мандала 9×9</h3><p class="muted small">Клетки закрашиваются, когда делаешь связанные шаги. Нажми на клетку, чтобы увидеть её и отметить вручную.</p>${mandalaGrid()}</div>` : ''}
     <div class="card"><h3>Обзор недели</h3>
       <form id="review-form" class="form" data-week="${mon}">
-        <div class="row gap"><div class="tile grow"><div class="big">${daysDone}/5</div><div class="muted small">будних дней</div></div><div class="tile grow"><div class="big">${lastMock ?? '–'}</div><div class="muted small">пробник</div></div></div>
+        <div class="row gap"><div class="tile grow"><div class="big">${daysDone}/5</div><div class="muted small">будних дней</div></div>${isIelts() ? `<div class="tile grow"><div class="big">${lastMock ?? '–'}</div><div class="muted small">пробник</div></div>` : ''}</div>
         <label>Что мешало?<textarea name="obstacles" rows="2">${esc(rv.obstacles)}</textarea></label>
         <label>Что меняю на следующей неделе?<textarea name="changes" rows="2">${esc(rv.changes)}</textarea></label>
         <input type="hidden" name="days_done" value="${daysDone}"><input type="hidden" name="mock_score" value="${lastMock ?? ''}">
@@ -428,7 +470,7 @@ function planView() {
   const t = today(); const w = weekIdx(t); const mi = parseD(t).getUTCMonth(); const curMonth = mi === 11 ? 0 : mi + 1;
   const skills = store.data.skills;
   return `<header class="top"><h1>План</h1></header>
-    <div class="card"><h3>IELTS по неделям</h3>
+    ${isIelts() ? `<div class="card"><h3>IELTS по неделям</h3>
       ${WEEKS.map(x => `<div class="wk ${x.n === w && t <= EXAM_DAY ? 'cur' : ''}"><div class="wk-n">${x.n}</div><div><div class="small muted">${esc(x.dates)}</div><div>${esc(x.focus)}</div><div class="small"><b>Цель:</b> ${esc(x.goal)}</div></div></div>`).join('')}
       <p class="muted small">Каждый день без исключений: Anki 20 слов + повтор, 10 минут Speaking с записью, 1 секция Listening или 1 текст Reading.</p>
     </div>
@@ -436,7 +478,7 @@ function planView() {
       ${SIX_MONTHS.map((m, i) => `<details class="month ${i === curMonth ? 'cur' : ''}" ${i === curMonth ? 'open' : ''}><summary><b>${m.m}</b> — ${esc(m.main)}</summary>
         <div class="kv"><span>💻 Программирование</span><span>${esc(m.code)}</span><span>🎓 Университеты</span><span>${esc(m.uni)}</span><span>📚 Книги</span><span>${esc(m.books)}</span></div></details>`).join('')}
       <p class="muted small">Если 10 января будет ниже 6.5 — это не конец: в феврале ещё одна попытка, а часть вузов принимает и 6.0.</p>
-    </div>
+    </div>` : ''}
     <div class="card"><div class="row"><h3 class="grow">Мои навыки</h3><button class="btn small primary" data-act="skill-new">+ Новый навык</button></div>
       ${skills.length ? skills.map(s => { const d = diffDays(t, s.start_date); const total = (s.plan?.days || s.months * 30); const h = Math.max(0, Math.min(d, total)) * s.daily_minutes / 60;
     return `<div class="skill"><div class="grow"><b>${esc(s.name)}</b><div class="muted small">${s.months} мес · ${s.daily_minutes} мин/день · ~${h.toFixed(1)} ч практики${h < 20 ? ` (до 20 ч осталось ${(20 - h).toFixed(1)})` : ' ✓ 20 часов пройдено'}</div>
@@ -506,8 +548,13 @@ function settingsView() {
     <div class="card"><h3>Тема</h3><div class="seg">${[['system', 'Как в системе'], ['light', '☀️ Светлая'], ['dark', '🌙 Тёмная']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
     <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">+ Блок</button></div>
       <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
-      ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : ''))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
-      <button class="link small" data-act="schedule-reset">Вернуть распорядок по умолчанию</button>
+      ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(isIelts() ? (KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : '')) : (b.kind?.startsWith('skill:') ? 'Навык' : `${(b.steps_text || '').split('\n').filter(Boolean).length} шаг.`))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
+      ${isIelts() ? '<button class="link small" data-act="schedule-reset">Вернуть распорядок по умолчанию</button>' : ''}
+    </div>
+    <div class="card"><div class="row"><h3 class="grow">⏰ Напоминания</h3><button class="btn small primary" data-act="rem-new">+ Добавить</button></div>
+      ${store.data.reminders.slice().sort((a, b) => a.time.localeCompare(b.time)).map(r => `<button class="sched-row" data-act="rem-edit" data-id="${r.id}" style="--ac:var(--accent)"><span class="mono">${esc(r.time)}</span><span class="grow">${esc(r.title)}</span><span class="muted small">${esc(repeatLabel(r))}</span></button>`).join('') || '<p class="muted small">Пока нет. Добавь, например: «07:00 Выпить воду» каждый день.</p>'}
+      <p class="muted small">Уведомление придёт, когда приложение открыто или свёрнуто. Чтобы напоминание сработало даже при закрытом приложении, нажми в нём «📅 В календарь телефона».</p>
+      ${'Notification' in window && Notification.permission !== 'granted' ? '<button class="btn small" data-act="notif-allow">🔔 Разрешить уведомления</button>' : ''}
     </div>
     <div class="card"><h3>Данные</h3>
       <p class="small">Всё хранится в Supabase и доступно с любого телефона после входа. ${syncBadge()}</p>
@@ -521,7 +568,17 @@ function settingsView() {
 }
 
 function blockForm(b = {}) {
-  return `<label>Название<input name="title" required value="${esc(b.title)}"></label>
+  const dts = { weekday: 'Будни', saturday: 'Суббота', sunday: 'Воскресенье' };
+  const daysPick = !b.id ? `<fieldset><legend>Для каких дней</legend><div class="row gap wrap">${Object.entries(dts).map(([k, v]) => `<label class="chk"><input type="checkbox" name="dt_${k}" ${b.day_type === k ? 'checked' : ''}> ${v}</label>`).join('')}</div></fieldset>` : '';
+  if (!isIelts() && !b.kind?.startsWith('skill:')) {
+    return `<label>Название<input name="title" required value="${esc(b.title)}" placeholder="Зарядка, Учёба, Чтение…"></label>
+    <div class="row gap"><label class="grow">Начало<input type="time" name="start_time" required value="${esc(b.start_time || '16:00')}"></label><label class="grow">Конец<input type="time" name="end_time" required value="${esc(b.end_time || '16:30')}"></label></div>
+    ${daysPick}
+    <label>Направление (цвет)<select name="area">${Object.entries(AREAS).map(([k, v]) => `<option value="${k}" ${b.area === k ? 'selected' : ''}>${v.name}</option>`).join('')}</select></label>
+    <label>Шаги с галочками (по одному на строку)<textarea name="steps_text" rows="4" placeholder="Отжимания 3×10&#10;Приседания 3×15&#10;Растяжка 5 минут">${esc(b.steps_text)}</textarea></label>
+    <input type="hidden" name="kind" value="custom">`;
+  }
+  return `${daysPick}<label>Название<input name="title" required value="${esc(b.title)}"></label>
     <div class="row gap"><label class="grow">Начало<input type="time" name="start_time" required value="${esc(b.start_time || '16:00')}"></label><label class="grow">Конец<input type="time" name="end_time" required value="${esc(b.end_time || '16:30')}"></label></div>
     <label>Тип блока (от него зависят шаги)<select name="kind">${Object.entries(KINDS).map(([k, v]) => `<option value="${k}" ${b.kind === k ? 'selected' : ''}>${v}</option>`).join('')}${b.kind?.startsWith('skill:') ? `<option value="${b.kind}" selected>Навык</option>` : ''}</select></label>
     <label>Направление<select name="area">${Object.entries(AREAS).map(([k, v]) => `<option value="${k}" ${b.area === k ? 'selected' : ''}>${v.name}</option>`).join('')}</select></label>
@@ -605,14 +662,40 @@ document.addEventListener('click', async e => {
     case 'theme': { applyTheme(el.dataset.t); if (store.user) save('profiles', { ...profile(), id: store.user.id, theme: el.dataset.t }); render(); break; }
     case 'dt-edit': ui.dayTypeEdit = el.dataset.dt; render(); break;
     case 'block-new': case 'block-edit': {
-      const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id) || { day_type: ui.dayTypeEdit, kind: 'custom', area: 'other' };
+      const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id) || { day_type: el.dataset.dt || ui.dayTypeEdit, kind: 'custom', area: 'other' };
       modal(b.id ? 'Блок распорядка' : 'Новый блок', blockForm(b), fd => {
-        const row = { ...b, title: fd.get('title'), start_time: fd.get('start_time'), end_time: fd.get('end_time'), kind: fd.get('kind'), area: fd.get('area'), steps_text: fd.get('steps_text') || null, deleted: false };
+        const row = { ...b, title: fd.get('title'), start_time: fd.get('start_time'), end_time: fd.get('end_time'), kind: fd.get('kind') || 'custom', area: fd.get('area'), steps_text: fd.get('steps_text') || null, deleted: false };
         if (row.end_time <= row.start_time) return toast('Конец должен быть позже начала');
-        save('schedule_blocks', row); closeModal();
+        if (b.id) { save('schedule_blocks', row); closeModal(); return; }
+        const types = ['weekday', 'saturday', 'sunday'].filter(k => fd.get('dt_' + k));
+        if (!types.length) return toast('Выбери хотя бы один тип дня');
+        types.forEach(dt => save('schedule_blocks', { ...row, id: undefined, day_type: dt }));
+        closeModal(); toast('Блок добавлен');
       }, 'Сохранить', b.id ? `<button type="button" class="btn danger small" data-act="block-del" data-id="${b.id}">Удалить</button>` : '');
       break;
     }
+    case 'rem-new': case 'rem-edit': {
+      e.preventDefault();
+      const r = store.data.reminders.find(x => x.id === el.dataset.id) || { time: '08:00', days: [0, 1, 2, 3, 4, 5, 6], active: true };
+      const once = !!r.date;
+      modal(r.id ? 'Напоминание' : 'Новое напоминание', `<label>Что напомнить<input name="title" required value="${esc(r.title)}" placeholder="Выпить воду, позвонить маме…"></label>
+        <label>Время<input type="time" name="time" required value="${esc(r.time)}"></label>
+        <label>Повтор<select name="repeat" id="rem-repeat"><option value="days" ${!once ? 'selected' : ''}>По дням недели</option><option value="once" ${once ? 'selected' : ''}>Один раз</option></select></label>
+        <div id="rem-days" ${once ? 'hidden' : ''}><div class="row gap wrap">${[1, 2, 3, 4, 5, 6, 0].map(d => `<label class="chk"><input type="checkbox" name="d${d}" ${(r.days || []).includes(d) ? 'checked' : ''}> ${DOW_SHORT[d]}</label>`).join('')}</div></div>
+        <label id="rem-date" ${once ? '' : 'hidden'}>Дата<input type="date" name="date" value="${esc(r.date || ui.date || today())}"></label>
+        <label class="chk"><input type="checkbox" name="active" ${r.active !== false ? 'checked' : ''}> Включено</label>`,
+      fd => {
+        const row = { ...r, title: fd.get('title').trim(), time: fd.get('time'), active: !!fd.get('active') };
+        if (fd.get('repeat') === 'once') { row.date = fd.get('date'); row.days = []; }
+        else { row.date = null; row.days = [0, 1, 2, 3, 4, 5, 6].filter(d => fd.get('d' + d)); if (!row.days.length) return toast('Выбери дни'); }
+        if (!row.title) return;
+        save('reminders', row); closeModal(); askNotify(); toast('Напоминание сохранено');
+      }, 'Сохранить', `${r.id ? `<button type="button" class="btn danger small" data-act="rem-del" data-id="${r.id}">Удалить</button><button type="button" class="btn small" data-act="rem-ics" data-id="${r.id}">📅 В календарь телефона</button>` : ''}`);
+      break;
+    }
+    case 'rem-del': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r && confirm(`Удалить «${r.title}»?`)) { remove('reminders', r); closeModal(); } break; }
+    case 'rem-ics': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r) downloadICS(r); break; }
+    case 'notif-allow': askNotify(true); break;
     case 'block-del': { const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id); if (b && confirm(`Удалить блок «${b.title}»?`)) { remove('schedule_blocks', b); closeModal(); } break; }
     case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) resetSchedule(); break;
     case 'sync-now': await flush(); await pull(); toast(store.queue.length ? 'Часть данных ждёт сети' : 'Всё синхронизировано'); break;
@@ -624,6 +707,7 @@ document.addEventListener('click', async e => {
 
 document.addEventListener('change', async e => {
   const el = e.target;
+  if (el.id === 'rem-repeat') { $('#rem-days').hidden = el.value === 'once'; $('#rem-date').hidden = el.value !== 'once'; return; }
   if (el.dataset.act === 'check') {
     const { date, key, area, min, m } = el.dataset;
     save('checks', { date, step_key: key, done: el.checked, area: area || null, minutes: Number(min) || 0, mandala: m || null });
@@ -655,6 +739,51 @@ document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click'
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; });
+
+// ---------- Уведомления ----------
+async function askNotify(force) {
+  if (!('Notification' in window)) { if (force) toast('Этот браузер не поддерживает уведомления'); return; }
+  if (Notification.permission === 'default' || force) {
+    const p = await Notification.requestPermission();
+    if (p !== 'granted' && force) toast('Уведомления запрещены — разреши их в настройках браузера');
+    render();
+  }
+}
+async function notify(title, body) {
+  beep(); toast(`⏰ ${title}`);
+  try {
+    if (Notification.permission !== 'granted') return;
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg) reg.showNotification(title, { body, icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', tag: title + body, vibrate: [200, 100, 200] });
+    else new Notification(title, { body, icon: 'icons/icon-192.png' });
+  } catch { /* уведомление недоступно */ }
+}
+function checkReminders() {
+  if (!store.user) return;
+  const now = nowInTZ();
+  const fired = lsGet('myday:fired', {});
+  for (const r of remindersFor(now.date)) {
+    const k = `${now.date}|${r.id}`; const m = toMin(r.time);
+    if (!fired[k] && now.minutes >= m && now.minutes - m <= 10) { fired[k] = 1; notify(r.title, `Напоминание · ${r.time}`); }
+  }
+  for (const k of Object.keys(fired)) if (k.slice(0, 10) < addDays(now.date, -2)) delete fired[k];
+  lsSet('myday:fired', fired);
+}
+setInterval(checkReminders, 20000);
+
+function downloadICS(r) {
+  const BY = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+  const start = (r.date || today()).replace(/-/g, '') + 'T' + r.time.replace(':', '') + '00';
+  const esc2 = t => String(t).replace(/([,;\\])/g, '\\$1');
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Moy den//RU', 'BEGIN:VEVENT', `UID:${r.id}@my-day`,
+    `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}Z`, `DTSTART;TZID=Asia/Dushanbe:${start}`, 'DURATION:PT15M',
+    `SUMMARY:${esc2(r.title)}`, ...(r.date ? [] : [`RRULE:FREQ=WEEKLY;BYDAY=${(r.days || []).map(d => BY[d]).join(',')}`]),
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${esc2(r.title)}`, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'];
+  const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `napominanie-${r.time.replace(':', '')}.ics`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  toast('Открой скачанный файл — напоминание добавится в календарь');
+}
 
 // Обновляем «Сегодня» раз в минуту (текущий блок и минуты)
 setInterval(() => { if (store.user && ui.tab === 'today' && !document.querySelector('#app :focus') && $('#modal').hidden) { planCache.clear(); render(); } }, 60000);

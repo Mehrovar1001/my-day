@@ -347,7 +347,8 @@ const SPORT_RUN = () => [S('Бег или быстрая ходьба 20–25 м
 
 // Главная функция: шаги для блока в конкретный день
 export function blockContent(block, date, ctx = {}) {
-  const kind = block.kind || 'custom';
+  // Обычные пользователи (не владелец IELTS-плана): только свои шаги из блока
+  const kind = ctx.own && !String(block.kind || '').startsWith('skill:') ? 'custom' : (block.kind || 'custom');
   const w = weekIdx(date); const wd = dow(date);
   const ielts = date <= EXAM_DAY; const rest = REST_DAYS[date];
   const out = { title: block.title, steps: [], note: null, area: block.area || 'other' };

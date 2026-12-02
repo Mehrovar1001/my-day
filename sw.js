@@ -1,6 +1,6 @@
 // Service worker: приложение открывается и без интернета.
 // При каждом обновлении приложения увеличивай VERSION — тогда телефоны скачают новую версию.
-const VERSION = 'my-day-v1.2.0';
+const VERSION = 'my-day-v1.3.0';
 const SHELL = [
   './', './index.html', './css/style.css', './js/app.js', './js/store.js', './js/content.js', './js/config.js',
   './vendor/supabase.js', './manifest.webmanifest', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png',
@@ -24,4 +24,13 @@ self.addEventListener('fetch', e => {
       return res;
     }).catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('./index.html')))
   );
+});
+
+// Нажатие на уведомление-напоминание открывает приложение
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(list => {
+    for (const c of list) if ('focus' in c) return c.focus();
+    return self.clients.openWindow('./');
+  }));
 });

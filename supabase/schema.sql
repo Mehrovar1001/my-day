@@ -122,12 +122,25 @@ create table if not exists public.skills (
   updated_at timestamptz default now()
 );
 
+-- Напоминания
+create table if not exists public.reminders (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  title text not null,
+  time text not null,                -- 'HH:MM'
+  days int[] default '{}',           -- дни недели: 0 = вс … 6 = сб
+  date date,                         -- для разового напоминания
+  active boolean not null default true,
+  updated_at timestamptz default now()
+);
+
 -- Индексы
 create index if not exists schedule_blocks_user_idx on public.schedule_blocks(user_id);
 create index if not exists mock_tests_user_idx on public.mock_tests(user_id);
 create index if not exists pomodoros_user_date_idx on public.pomodoros(user_id, date);
 create index if not exists universities_user_idx on public.universities(user_id);
 create index if not exists skills_user_idx on public.skills(user_id);
+create index if not exists reminders_user_idx on public.reminders(user_id);
 
 -- Row Level Security
 alter table public.profiles        enable row level security;
@@ -139,6 +152,7 @@ alter table public.pomodoros       enable row level security;
 alter table public.weekly_reviews  enable row level security;
 alter table public.universities    enable row level security;
 alter table public.skills          enable row level security;
+alter table public.reminders       enable row level security;
 
 drop policy if exists "own profile" on public.profiles;
 create policy "own profile" on public.profiles for all to authenticated
@@ -147,7 +161,7 @@ create policy "own profile" on public.profiles for all to authenticated
 do $$
 declare t text;
 begin
-  foreach t in array array['schedule_blocks','checks','journal','mock_tests','pomodoros','weekly_reviews','universities','skills'] loop
+  foreach t in array array['schedule_blocks','checks','journal','mock_tests','pomodoros','weekly_reviews','universities','skills','reminders'] loop
     execute format('drop policy if exists "own rows" on public.%I', t);
     execute format('create policy "own rows" on public.%I for all to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id)', t);
   end loop;
@@ -155,6 +169,11 @@ end $$;
 
 -- Доступ: анонимным ничего, вошедшим — только через политики выше
 revoke all on public.profiles, public.schedule_blocks, public.checks, public.journal, public.mock_tests,
-  public.pomodoros, public.weekly_reviews, public.universities, public.skills from anon;
+  public.pomodoros, public.weekly_reviews, public.universities, public.skills, public.reminders from anon;
 grant select, insert, update, delete on public.profiles, public.schedule_blocks, public.checks, public.journal,
-  public.mock_tests, public.pomodoros, public.weekly_reviews, public.universities, public.skills to authenticated;
+  public.mock_tests, public.pomodoros, public.weekly_reviews, public.universities, public.skills, public.reminders to authenticated;
+
+-- IELTS-план видит только владелец: у его профиля settings.plan = 'ielts'.
+-- Пример (подставь свою почту):
+-- update public.profiles set settings = coalesce(settings,'{}'::jsonb) || '{"plan":"ielts"}'
+--   where id = (select id from auth.users where email = 'твоя@почта');

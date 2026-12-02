@@ -263,3 +263,10 @@ body { padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 90px); 
 .uni { border-radius: var(--r); }
 
 [hidden], .nav[hidden], .timerbar[hidden] { display: none !important; }
+
+/* Свой день и напоминания */
+.empty { padding: 24px 16px; }
+.empty-ico { font-size: 40px; margin-bottom: 4px; }
+.chk { flex-direction: row !important; align-items: center; gap: 6px !important; font-weight: 600; color: var(--text) !important; background: var(--surface-2); border: 1px solid var(--edge); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
+.chk input { width: auto; margin: 0; accent-color: var(--accent); }
+.icon-btn.sm { width: 30px; height: 30px; font-size: 15px; flex: none; margin-top: -4px; }
