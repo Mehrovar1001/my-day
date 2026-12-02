@@ -169,17 +169,44 @@ function modal(title, body, onSubmit, submitText = 'Сохранить', extra =
   m.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
     <div class="sheet-head"><h2>${esc(title)}</h2><button class="icon-btn" data-act="modal-close" aria-label="Закрыть">✕</button></div>
     <form id="modal-form" class="form">${body}
-      <div class="row gap">${extra}<span class="grow"></span>${onSubmit ? `<button class="btn primary" type="submit">${esc(submitText)}</button>` : ''}</div>
+      <div class="row gap wrap">${extra}<span class="grow"></span>${onSubmit ? `<button class="btn primary" type="submit">${esc(submitText)}</button>` : ''}</div>
     </form></div>`;
   m.hidden = false;
   m.querySelector('input,textarea,select')?.focus({ preventScroll: true });
 }
-function closeModal() { $('#modal').hidden = true; $('#modal').innerHTML = ''; modalSubmit = null; }
+function closeModal() { $('#modal').classList.remove('center-sheet'); $('#modal').hidden = true; $('#modal').innerHTML = ''; modalSubmit = null; }
 
 // ---------- Рендер ----------
-let seeded = false;
+let seeded = false, lastView = null, enterT = null;
+
+// ---------- Установка приложения (PWA) ----------
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let installShown = false;
+function maybeInstall() {
+  if (installShown || isStandalone() || !$('#modal').hidden) return;
+  const last = lsGet('myday:install-later', 0);
+  if (Date.now() - last < 3 * 86400000) return;
+  installShown = true; showInstall();
+}
+function showInstall() {
+  const ios = isIOS(); const can = !!window.__installPrompt;
+  modal('', `<div class="install">
+      <img class="install-ico" src="icons/logo-256.png" alt="" width="96" height="96">
+      <h2>Установи «Мой день»</h2>
+      <p class="muted">Приложение откроется с главного экрана как обычное — быстро, на весь экран и даже без интернета.</p>
+      ${ios ? `<ol class="install-steps"><li>Нажми <b>«Поделиться»</b> <span class="ios-share" aria-hidden="true">⬆︎</span> внизу Safari</li><li>Выбери <b>«На экран Домой»</b></li><li>Нажми <b>«Добавить»</b></li></ol>`
+      : can ? '' : `<ol class="install-steps"><li>Открой меню браузера <b>⋮</b></li><li>Выбери <b>«Установить приложение»</b> или <b>«Добавить на главный экран»</b></li></ol>`}
+    </div>`, can ? async () => { closeModal(); window.__installPrompt.prompt(); const r = await window.__installPrompt.userChoice; window.__installPrompt = null; if (r.outcome === 'accepted') toast('Готово! Ищи «Мой день» на главном экране'); } : null,
+  '⬇ Установить', `<button type="button" class="btn" data-act="install-later">Позже</button>`);
+  $('#modal').classList.add('center-sheet');
+}
+
 function render() {
   const app = $('#app');
+  const viewKey = store.user ? ui.tab : 'auth';
+  if (viewKey !== lastView) { lastView = viewKey; app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter'); clearTimeout(enterT); enterT = setTimeout(() => app.classList.remove('enter'), 1200); }
+  setTimeout(maybeInstall, 1500);
   if (!store.user) { app.innerHTML = authView(); $('#nav').hidden = true; return; }
   $('#nav').hidden = false;
   const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
@@ -205,9 +232,10 @@ function syncBadge() {
 function authView() {
   const m = ui.authMode;
   return `<div class="auth">
-    <div class="auth-logo">☀️</div>
+    <div class="auth-logo"><img src="icons/logo-256.png" alt="" width="112" height="112"></div>
     <h1>Мой день</h1>
-    <p class="muted center">План IELTS 6.5 и нового меня — шаг за шагом, каждый день.</p>
+    <p class="muted center auth-sub">Развивайся каждый день — маленькими шагами к большим целям.</p>
+    <div class="feats"><span>📋 План дня</span><span>⏰ Напоминания</span><span>📈 Прогресс</span></div>
     ${m !== 'reset' ? `<div class="seg" role="tablist">
       <button class="${m === 'login' ? 'on' : ''}" data-act="auth-mode" data-mode="login">Вход</button>
       <button class="${m === 'signup' ? 'on' : ''}" data-act="auth-mode" data-mode="signup">Регистрация</button></div>` : ''}
@@ -562,7 +590,7 @@ function settingsView() {
     </div>
     <div class="card"><h3>Установить на телефон</h3>
       <p class="small"><b>Android (Chrome):</b> меню ⋮ → «Добавить на главный экран».<br><b>iPhone (Safari):</b> кнопка «Поделиться» → «На экран Домой».</p>
-      <button class="btn small" data-act="install" ${window.__installPrompt ? '' : 'hidden'}>Установить приложение</button></div>
+      ${isStandalone() ? '<p class="small">✓ Приложение уже установлено.</p>' : '<button class="btn small primary" data-act="install">⬇ Установить приложение</button>'}</div>
     <button class="btn wide danger" data-act="logout">Выйти из аккаунта</button>
     <p class="muted small center pad">Мой день · v${window.APP_VERSION || ''}</p>`;
 }
@@ -700,7 +728,8 @@ document.addEventListener('click', async e => {
     case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) resetSchedule(); break;
     case 'sync-now': await flush(); await pull(); toast(store.queue.length ? 'Часть данных ждёт сети' : 'Всё синхронизировано'); break;
     case 'export': exportJSON(); break;
-    case 'install': window.__installPrompt?.prompt(); break;
+    case 'install': if (window.__installPrompt) window.__installPrompt.prompt(); else showInstall(); break;
+    case 'install-later': lsSet('myday:install-later', Date.now()); closeModal(); break;
     case 'logout': if (confirm('Выйти из аккаунта?')) { await sb.auth.signOut(); } break;
   }
 });
@@ -738,7 +767,7 @@ document.addEventListener('submit', e => {
 document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => { ui.tab = b.dataset.tab; lsSet('myday:tab', ui.tab); if (ui.tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }));
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
-window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; });
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; if (installShown && !$('#modal').hidden && $('.install')) { installShown = false; closeModal(); maybeInstall(); } });
 
 // ---------- Уведомления ----------
 async function askNotify(force) {
@@ -754,7 +783,7 @@ async function notify(title, body) {
   try {
     if (Notification.permission !== 'granted') return;
     const reg = await navigator.serviceWorker?.getRegistration();
-    if (reg) reg.showNotification(title, { body, icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', tag: title + body, vibrate: [200, 100, 200] });
+    if (reg) reg.showNotification(title, { body, icon: 'icons/icon-192.png', badge: 'icons/favicon-64.png', tag: title + body, vibrate: [200, 100, 200] });
     else new Notification(title, { body, icon: 'icons/icon-192.png' });
   } catch { /* уведомление недоступно */ }
 }

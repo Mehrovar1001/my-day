@@ -46,7 +46,7 @@ button { font: inherit; color: inherit; }
 .muted { color: var(--muted); } .small { font-size: 13px; } .center { text-align: center; } .pad { padding: 12px 0; }
 .mono { font-variant-numeric: tabular-nums; }
 .row { display: flex; align-items: center; } .gap { gap: 8px; } .wrap { flex-wrap: wrap; } .grow { flex: 1; min-width: 0; }
-.loading { font-size: 48px; text-align: center; padding-top: 30vh; animation: pulse 1.2s infinite alternate; }
+.loading { text-align: center; padding-top: 30vh; } .loading img { animation: ss-float 1.6s ease-in-out infinite alternate; filter: drop-shadow(0 14px 22px rgba(30,60,140,.25)); }
 @keyframes pulse { to { opacity: .4; } }
 
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 14px; margin: 12px 0; box-shadow: var(--shadow); display: block; width: 100%; text-align: left; }
@@ -79,7 +79,7 @@ legend { font-size: 13px; color: var(--muted); font-weight: 600; margin-bottom: 
 /* Вход */
 .auth { max-width: 380px; margin: 8vh auto 0; display: flex; flex-direction: column; align-items: stretch; }
 .auth h1 { text-align: center; font-size: 30px; }
-.auth-logo { font-size: 56px; text-align: center; }
+
 
 /* Шапка */
 .top { margin-bottom: 4px; }
@@ -250,7 +250,8 @@ body { padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 90px); 
 .sheet { background: var(--surface-solid); border-radius: 28px 28px 0 0; }
 .modal { background: rgba(9, 19, 38, .45); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
 .auth { margin-top: 6vh; }
-.auth-logo { width: 96px; height: 96px; margin: 0 auto 8px; display: grid; place-items: center; border-radius: 30px; background: var(--grad); font-size: 52px; box-shadow: 0 18px 36px -14px #2f6bf0cc; }
+.auth-logo { width: 112px; height: 112px; margin: 0 auto 10px; }
+.auth-logo img { width: 100%; height: 100%; display: block; filter: drop-shadow(0 18px 26px rgba(30, 60, 140, .28)); }
 .auth h1 { font-size: 32px; }
 .wk.cur { background: var(--surface-2); outline: 1px solid var(--edge); }
 .wk.cur .wk-n, .mc.goal { background: var(--grad); color: #fff; }
@@ -270,3 +271,74 @@ body { padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 90px); 
 .chk { flex-direction: row !important; align-items: center; gap: 6px !important; font-weight: 600; color: var(--text) !important; background: var(--surface-2); border: 1px solid var(--edge); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
 .chk input { width: auto; margin: 0; accent-color: var(--accent); }
 .icon-btn.sm { width: 30px; height: 30px; font-size: 15px; flex: none; margin-top: -4px; }
+
+/* ================= Анимации (в духе dono.study) ================= */
+:root { --ease: cubic-bezier(.2, .8, .2, 1); --spring: cubic-bezier(.34, 1.56, .64, 1); }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+@keyframes pop { 0% { transform: scale(.6); } 60% { transform: scale(1.18); } to { transform: none; } }
+@keyframes ss-come { 0% { opacity: 0; transform: scale(.55) translateY(8%); } 60% { opacity: 1; } to { opacity: 1; transform: none; } }
+@keyframes ss-float { from { transform: translateY(-6px) rotate(-3deg); } to { transform: translateY(6px) rotate(3deg); } }
+@keyframes ss-drift { from { transform: translate(-4%, -2%) rotate(-4deg) scale(1); } to { transform: translate(4%, 3%) rotate(5deg) scale(1.08); } }
+@keyframes bloom-in { from { opacity: 0; transform: translateY(18px) scale(.94); } to { opacity: 1; transform: none; } }
+@keyframes shimmer { from { background-position: 160% 0; } to { background-position: -60% 0; } }
+@keyframes ping { 0% { opacity: .9; transform: scale(.8); } to { opacity: 0; transform: scale(2.6); } }
+@keyframes cur-glow { 0%, to { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ac) 40%, transparent), var(--shadow); } 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--ac) 0%, transparent), var(--shadow); } }
+@keyframes wave-hop { 0% { transform: none; } 30% { transform: translateY(-5px) scale(1.12); } 60% { transform: translateY(1px); } to { transform: none; } }
+@keyframes genie { 0% { opacity: 0; transform: translateY(24%) scale(.6, .4); } 55% { opacity: 1; transform: translateY(2%) scale(1.02, .98); } to { opacity: 1; transform: none; } }
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, -14px) scale(.96); } to { opacity: 1; transform: translate(-50%, 0); } }
+@keyframes ring-fill { from { --p: 0; } }
+
+/* Пузыри плавают */
+body::before { animation: ss-drift 9s ease-in-out infinite alternate; }
+body::after { animation: ss-drift 12s ease-in-out -4s infinite alternate-reverse; }
+
+/* Вход: логотип всплывает и покачивается, всё остальное поднимается по очереди */
+.enter .auth-logo { animation: ss-come .7s var(--spring) both; }
+.auth-logo img { animation: ss-float 3.2s ease-in-out .7s infinite alternate; }
+.enter .auth > :not(.auth-logo) { animation: rise .6s var(--ease) both; }
+.enter .auth > :nth-child(2) { animation-delay: .12s; } .enter .auth > :nth-child(3) { animation-delay: .2s; }
+.enter .auth > :nth-child(4) { animation-delay: .28s; } .enter .auth > :nth-child(5) { animation-delay: .36s; }
+.enter .auth > :nth-child(6) { animation-delay: .44s; } .enter .auth > :nth-child(7) { animation-delay: .52s; }
+.enter .auth form.card { animation-name: bloom-in; }
+.auth-sub { margin: 4px 0 10px; font-size: 16px; }
+.feats { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-bottom: 6px; }
+.feats span { font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 999px; background: var(--surface); border: 1px solid var(--edge); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); }
+.enter .feats span { animation: pop .5s var(--spring) both; } .enter .feats span:nth-child(2) { animation-delay: .38s; } .enter .feats span:nth-child(3) { animation-delay: .46s; } .enter .feats span:nth-child(1) { animation-delay: .3s; }
+
+/* Смена вкладки: карточки и блоки поднимаются каскадом */
+.enter > *, .enter .timeline > .blk { animation: rise .5s var(--ease) both; }
+.enter > :nth-child(2) { animation-delay: .04s; } .enter > :nth-child(3) { animation-delay: .08s; } .enter > :nth-child(4) { animation-delay: .12s; }
+.enter > :nth-child(5) { animation-delay: .16s; } .enter > :nth-child(6) { animation-delay: .2s; } .enter > :nth-child(n+7) { animation-delay: .24s; }
+.enter .timeline > .blk:nth-child(1) { animation-delay: .18s; } .enter .timeline > .blk:nth-child(2) { animation-delay: .22s; } .enter .timeline > .blk:nth-child(3) { animation-delay: .26s; }
+.enter .timeline > .blk:nth-child(4) { animation-delay: .3s; } .enter .timeline > .blk:nth-child(5) { animation-delay: .34s; } .enter .timeline > .blk:nth-child(n+6) { animation-delay: .38s; }
+.enter .stat, .enter .tile { animation: pop .55s var(--spring) both; }
+
+/* Текущий блок мягко пульсирует, точка «сейчас» — пинг */
+.blk.cur .blk-card { animation: cur-glow 2.4s ease-in-out infinite; }
+.now-title .dot { position: relative; }
+.now-title .dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: #fff; animation: ping 1.6s ease-out infinite; }
+
+/* Галочки и кнопки */
+.step input:checked + .box { animation: pop .35s var(--spring); }
+.step .box, .btn, .icon-btn, .seg button, .nav button, .sched-row, .uni, .mc { transition: transform .18s var(--ease), background .2s, box-shadow .2s, color .2s; }
+.btn:active, .icon-btn:active, .sched-row:active, .uni:active, .mc:active { transform: scale(.96); }
+.btn.primary { background-image: linear-gradient(110deg, transparent 35%, #ffffff55 50%, transparent 65%), var(--grad); background-size: 250% 100%, 100% 100%; animation: shimmer 3.5s ease-in-out infinite; }
+.nav button.active span { animation: wave-hop .5s var(--spring); }
+.chev { transition: transform .2s var(--ease); }
+.steps { animation: rise .3s var(--ease) both; }
+
+/* Модалки и уведомления */
+.sheet { animation: genie .45s var(--ease) both; transform-origin: 50% 100%; }
+.modal { animation: rise .2s ease both; }
+.toast.show { animation: toast-in .35s var(--spring) both; }
+.modal.center-sheet { align-items: center; padding: 16px; }
+.modal.center-sheet .sheet { border-radius: 28px; max-width: 400px; }
+.install { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.install h2 { font-size: 22px; }
+.install-ico { animation: ss-come .6s var(--spring) both, ss-float 3s ease-in-out .6s infinite alternate; filter: drop-shadow(0 14px 22px rgba(30,60,140,.3)); }
+.install-steps { text-align: left; margin: 4px 0 0; padding-left: 22px; } .install-steps li { margin: 6px 0; }
+.ios-share { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--grad); color: #fff; font-size: 12px; }
+.modal.center-sheet .sheet-head h2:empty { display: none; }
+.modal.center-sheet .sheet-head { justify-content: flex-end; margin-bottom: 0; }
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

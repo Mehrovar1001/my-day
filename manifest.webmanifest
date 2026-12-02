@@ -1,7 +1,7 @@
 {
   "name": "Мой день",
   "short_name": "Мой день",
-  "description": "План IELTS 6.5 и нового меня — шаг за шагом, каждый день.",
+  "description": "Развивайся каждый день — план дня, напоминания и прогресс.",
   "lang": "ru",
   "start_url": "./",
   "scope": "./",
@@ -12,7 +12,6 @@
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
-    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
-    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

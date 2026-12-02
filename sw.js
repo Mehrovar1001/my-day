@@ -1,9 +1,9 @@
 // Service worker: приложение открывается и без интернета.
 // При каждом обновлении приложения увеличивай VERSION — тогда телефоны скачают новую версию.
-const VERSION = 'my-day-v1.3.0';
+const VERSION = 'my-day-v1.4.0';
 const SHELL = [
   './', './index.html', './css/style.css', './js/app.js', './js/store.js', './js/content.js', './js/config.js',
-  './vendor/supabase.js', './manifest.webmanifest', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png',
+  './vendor/supabase.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/logo-256.png', './icons/favicon-64.png', './icons/apple-touch-icon.png',
 ];
 
 self.addEventListener('install', e => {
