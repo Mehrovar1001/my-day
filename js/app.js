@@ -1,0 +1,686 @@
+import { sb, store, initUser, clearUser, save, remove, pull, flush, exportJSON, importJSON, resetSchedule } from './store.js';
+import {
+  PLAN_START, EXAM_DAY, DEFAULT_SCHEDULE, KINDS, AREAS, MANDALA, MANDALA_GOAL, mandalaLabel, WEEKS, SIX_MONTHS,
+  LEARN_METHOD, blockContent, buildSkillPlan, nowInTZ, humanDate, addDays, diffDays, dayType, mondayOf, weekIdx,
+  toMin, PHASE_LABEL, parseD,
+} from './content.js';
+
+// ---------- Утилиты ----------
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pct = x => `${Math.round(x * 100)}%`;
+const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ } };
+
+const ui = {
+  tab: lsGet('myday:tab', 'today'),
+  date: null,
+  open: new Set(),
+  dayTypeEdit: 'weekday',
+  uniFilter: 'all',
+  authMode: 'login',
+  journalOpen: false,
+};
+
+// ---------- Тема ----------
+function applyTheme(theme) {
+  const t = theme || lsGet('myday:theme', 'system');
+  if (t === 'system') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', t);
+  lsSet('myday:theme', t);
+  const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#14161c' : '#f6f4ef');
+}
+applyTheme();
+
+// ---------- Модель дня ----------
+function today() { return nowInTZ().date; }
+function profile() { return store.data.profiles[0] || {}; }
+
+function blocksFor(date) {
+  const dt = dayType(date);
+  let blocks = store.data.schedule_blocks.filter(b => b.day_type === dt && !b.deleted);
+  if (!blocks.length && !store.data.schedule_blocks.length) {
+    blocks = DEFAULT_SCHEDULE[dt].map(([start_time, end_time, title, kind, area], i) => ({ id: `def-${dt}-${i}`, day_type: dt, start_time, end_time, title, kind, area }));
+  }
+  return blocks.slice().sort((a, b) => a.start_time.localeCompare(b.start_time));
+}
+
+let checkIdx = null;
+function checks() {
+  if (!checkIdx) { checkIdx = new Map(); store.data.checks.forEach(c => checkIdx.set(`${c.date}|${c.step_key}`, c)); }
+  return checkIdx;
+}
+const isDone = (date, key) => !!checks().get(`${date}|${key}`)?.done;
+
+const planCache = new Map();
+function dayPlan(date) {
+  if (planCache.has(date)) return planCache.get(date);
+  const ctx = { skills: store.data.skills.filter(s => s.active), firstDay: date === PLAN_START };
+  const items = blocksFor(date).map(b => ({ block: b, ...blockContent(b, date, ctx) }));
+  const prev = store.data.journal.find(j => j.date === addDays(date, -1));
+  const top = (prev?.tomorrow || []).filter(Boolean).map((t, i) => ({ t, min: 0, m: null, area: 'mind', key: `top:${i}` }));
+  const all = [...top, ...items.flatMap(i => i.steps)];
+  const done = all.filter(s => isDone(date, s.key)).length;
+  const res = { items, top, all, total: all.length, done, ratio: all.length ? done / all.length : 0 };
+  planCache.set(date, res);
+  return res;
+}
+store.onChange(() => { checkIdx = null; planCache.clear(); });
+
+function dayCounts(date) { const p = dayPlan(date); return p.total > 0 && p.ratio >= 0.5; }
+function firstDay() {
+  const dates = store.data.checks.filter(c => c.done).map(c => c.date).sort();
+  const f = dates[0] && dates[0] < PLAN_START ? dates[0] : PLAN_START;
+  return f;
+}
+function streakInfo() {
+  const t = today(); const start = firstDay();
+  if (t < start) return { streak: 0, missedYesterday: false, broken: false };
+  let streak = 0, misses = 0, d = t;
+  const todayDone = dayCounts(t);
+  if (todayDone) streak++;
+  d = addDays(t, -1);
+  let missedYesterday = false, broken = false;
+  while (d >= start) {
+    if (dayCounts(d)) { streak++; misses = 0; }
+    else { misses++; if (d === addDays(t, -1)) missedYesterday = true; if (misses >= 2) { broken = streak === 0 || misses >= 2; break; } }
+    d = addDays(d, -1);
+  }
+  const brokenNow = !dayCounts(addDays(t, -1)) && !dayCounts(addDays(t, -2)) && addDays(t, -2) >= start;
+  return { streak, missedYesterday: missedYesterday && !todayDone, broken: brokenNow && !todayDone };
+}
+function rangeRatio(from, to) {
+  const t = today(); const end = to < t ? to : t;
+  let sum = 0, n = 0;
+  for (let d = from; d <= end; d = addDays(d, 1)) { if (d < firstDay()) continue; const p = dayPlan(d); if (p.total) { sum += p.ratio; n++; } }
+  return n ? sum / n : 0;
+}
+
+// ---------- Таймер помидорки ----------
+const timer = {
+  get s() { return lsGet('myday:timer', null); },
+  set s(v) { lsSet('myday:timer', v); },
+  start(area, label) { this.s = { mode: 'work', endsAt: Date.now() + 25 * 60000, area: area || 'ielts', label: label || '', count: (this.s?.count || 0), paused: null }; tick(); },
+  stop() { this.s = null; tick(); },
+  pause() { const s = this.s; if (!s) return; if (s.paused) { s.endsAt = Date.now() + s.paused; s.paused = null; } else s.paused = s.endsAt - Date.now(); this.s = s; tick(); },
+};
+function beep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.35, 0.7].forEach(t => { const o = ctx.createOscillator(); const g = ctx.createGain(); o.frequency.value = 880; o.connect(g); g.connect(ctx.destination); g.gain.setValueAtTime(0.2, ctx.currentTime + t); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.3); o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.3); });
+  } catch { /* звук недоступен */ }
+  navigator.vibrate?.([300, 150, 300]);
+}
+function tick() {
+  const bar = $('#timerbar'); const s = timer.s;
+  if (!bar) return;
+  if (!s) { bar.hidden = true; return; }
+  let left = s.paused ?? (s.endsAt - Date.now());
+  if (left <= 0 && !s.paused) {
+    beep();
+    if (s.mode === 'work') {
+      const n = s.count + 1;
+      if (store.user) save('pomodoros', { date: today(), area: s.area, minutes: 25 });
+      const long = n % 4 === 0;
+      timer.s = { ...s, mode: 'break', count: n, endsAt: Date.now() + (long ? 20 : 5) * 60000 };
+      toast(long ? '4 помидорки! Длинный перерыв 20 минут 🎉' : 'Помидорка готова. Перерыв 5 минут');
+    } else { timer.s = { ...s, mode: 'work', endsAt: Date.now() + 25 * 60000 }; toast('Перерыв окончен. Следующая помидорка'); }
+    return tick();
+  }
+  const mm = String(Math.floor(left / 60000)).padStart(2, '0'), ss = String(Math.floor((left % 60000) / 1000)).padStart(2, '0');
+  bar.hidden = false;
+  bar.className = `timerbar ${s.mode}`;
+  bar.innerHTML = `<div class="tb-info"><span class="tb-mode">${s.mode === 'work' ? '🍅 Работа' : '☕ Перерыв'}${s.label ? ' · ' + esc(s.label) : ''}</span><span class="tb-count">помидорок сегодня: ${s.count}</span></div>
+    <div class="tb-time">${mm}:${ss}</div>
+    <button class="icon-btn" data-act="timer-pause" aria-label="Пауза">${s.paused ? '▶' : '⏸'}</button>
+    <button class="icon-btn" data-act="timer-stop" aria-label="Стоп">■</button>`;
+}
+setInterval(tick, 1000);
+
+// ---------- Тосты и модалки ----------
+function toast(msg) {
+  const el = document.createElement('div'); el.className = 'toast'; el.textContent = msg;
+  document.body.appendChild(el); setTimeout(() => el.classList.add('show'), 10);
+  setTimeout(() => { el.classList.remove('show'); setTimeout(() => el.remove(), 300); }, 2800);
+}
+let modalSubmit = null;
+function modal(title, body, onSubmit, submitText = 'Сохранить', extra = '') {
+  modalSubmit = onSubmit;
+  const m = $('#modal');
+  m.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="sheet-head"><h2>${esc(title)}</h2><button class="icon-btn" data-act="modal-close" aria-label="Закрыть">✕</button></div>
+    <form id="modal-form" class="form">${body}
+      <div class="row gap">${extra}<span class="grow"></span>${onSubmit ? `<button class="btn primary" type="submit">${esc(submitText)}</button>` : ''}</div>
+    </form></div>`;
+  m.hidden = false;
+  m.querySelector('input,textarea,select')?.focus({ preventScroll: true });
+}
+function closeModal() { $('#modal').hidden = true; $('#modal').innerHTML = ''; modalSubmit = null; }
+
+// ---------- Рендер ----------
+function render() {
+  const app = $('#app');
+  if (!store.user) { app.innerHTML = authView(); $('#nav').hidden = true; return; }
+  $('#nav').hidden = false;
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === ui.tab));
+  const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
+  const y = window.scrollY;
+  app.innerHTML = (views[ui.tab] || todayView)();
+  window.scrollTo(0, y);
+  tick();
+}
+store.onChange(() => render());
+
+function syncBadge() {
+  const q = store.queue.length;
+  const map = { idle: q ? ['wait', `${q} в очереди`] : ['ok', 'Сохранено'], syncing: ['wait', 'Сохраняю…'], offline: ['off', q ? `Без сети · ${q} ждут` : 'Без сети'], error: ['err', q ? `Не отправлено: ${q}` : 'Ошибка связи'] };
+  const [cls, txt] = map[store.status] || map.idle;
+  return `<span class="sync ${cls}" title="Синхронизация с Supabase">${txt}</span>`;
+}
+
+// ---------- Вход ----------
+function authView() {
+  const m = ui.authMode;
+  return `<div class="auth">
+    <div class="auth-logo">☀️</div>
+    <h1>Мой день</h1>
+    <p class="muted center">План IELTS 6.5 и нового меня — шаг за шагом, каждый день.</p>
+    ${m !== 'reset' ? `<div class="seg" role="tablist">
+      <button class="${m === 'login' ? 'on' : ''}" data-act="auth-mode" data-mode="login">Вход</button>
+      <button class="${m === 'signup' ? 'on' : ''}" data-act="auth-mode" data-mode="signup">Регистрация</button></div>` : ''}
+    <form id="auth-form" class="form card">
+      <label>Email<input type="email" name="email" required autocomplete="email" inputmode="email"></label>
+      ${m !== 'reset' ? `<label>Пароль<input type="password" name="password" required minlength="6" autocomplete="${m === 'signup' ? 'new-password' : 'current-password'}"></label>` : ''}
+      <button class="btn primary wide" type="submit">${m === 'login' ? 'Войти' : m === 'signup' ? 'Создать аккаунт' : 'Прислать ссылку'}</button>
+      <p id="auth-msg" class="muted small center"></p>
+    </form>
+    <button class="link" data-act="auth-mode" data-mode="${m === 'reset' ? 'login' : 'reset'}">${m === 'reset' ? '← Назад ко входу' : 'Забыл пароль?'}</button>
+  </div>`;
+}
+
+async function onAuthSubmit(form) {
+  const f = new FormData(form); const msg = $('#auth-msg'); const email = f.get('email'), password = f.get('password');
+  const btn = form.querySelector('button'); btn.disabled = true; msg.textContent = '…';
+  try {
+    const redirect = location.origin + location.pathname;
+    if (ui.authMode === 'login') {
+      const { error } = await sb.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+    } else if (ui.authMode === 'signup') {
+      const { data, error } = await sb.auth.signUp({ email, password, options: { emailRedirectTo: redirect } });
+      if (error) throw error;
+      msg.textContent = data.session ? '' : '✉️ Готово! Открой письмо на почте и нажми ссылку подтверждения, потом войди.';
+    } else {
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: redirect });
+      if (error) throw error;
+      msg.textContent = '✉️ Ссылка для смены пароля отправлена на почту.';
+    }
+  } catch (e) {
+    const t = String(e.message || e);
+    msg.textContent = t.includes('Invalid login') ? 'Неверный email или пароль.' : t.includes('not confirmed') ? 'Почта не подтверждена — открой письмо и нажми ссылку.' : t.includes('fetch') ? 'Нет интернета. Для первого входа нужна сеть.' : 'Ошибка: ' + t;
+  }
+  btn.disabled = false;
+}
+
+// ---------- Сегодня ----------
+function todayView() {
+  const now = nowInTZ(); const date = ui.date || now.date; const isToday = date === now.date;
+  const plan = dayPlan(date); const st = streakInfo(); const w = weekIdx(date);
+  const name = profile().name;
+  let cur = -1, next = -1;
+  if (isToday) {
+    cur = plan.items.findIndex(i => toMin(i.block.start_time) <= now.minutes && now.minutes < toMin(i.block.end_time));
+    next = plan.items.findIndex(i => toMin(i.block.start_time) > now.minutes);
+  }
+  const curI = plan.items[cur], nextI = plan.items[next];
+  const examLeft = diffDays(EXAM_DAY, now.date);
+
+  let nowCard = '';
+  if (isToday && (curI || nextI)) {
+    nowCard = `<div class="card now-card">
+      ${curI ? `<div class="now-title"><span class="dot" style="background:${AREAS[curI.area]?.color}"></span>Сейчас: <b>${esc(curI.title)}</b></div>
+      <div class="now-left">осталось <b>${toMin(curI.block.end_time) - now.minutes} мин</b>${nextI ? ` · дальше: ${esc(nextI.title)} в ${nextI.block.start_time}` : ''}</div>`
+        : `<div class="now-title">Свободно</div><div class="now-left">дальше: <b>${esc(nextI.title)}</b> в ${nextI.block.start_time} (через ${toMin(nextI.block.start_time) - now.minutes} мин)</div>`}
+    </div>`;
+  }
+
+  let banner = '';
+  if (isToday && st.broken) banner = `<div class="banner warm">Два дня пропуска — это не провал. Провал — бросить на неделю. <b>Начни сегодня с 5 минут.</b></div>`;
+  else if (isToday && st.missedYesterday) banner = `<div class="banner warm">Вчера пропуск — ничего страшного. Главное правило: не два дня подряд. <b>Вернись сегодня 💪</b></div>`;
+
+  const topCard = plan.top.length ? `<div class="card"><h3>🎯 3 задачи на сегодня</h3>${plan.top.map(s => stepRow(date, s)).join('')}</div>` : '';
+
+  const timeline = plan.items.map((it, i) => {
+    const s = it.block.start_time, e = it.block.end_time;
+    const doneN = it.steps.filter(x => isDone(date, x.key)).length;
+    const isCur = i === cur, past = isToday && toMin(e) <= now.minutes;
+    const open = ui.open.has(`${date}|${it.block.id}`) || (isCur && !ui.open.has(`${date}|${it.block.id}|closed`));
+    const allDone = it.steps.length && doneN === it.steps.length;
+    const progress = isCur ? Math.min(100, Math.round(((now.minutes - toMin(s)) / Math.max(1, toMin(e) - toMin(s))) * 100)) : 0;
+    return `<div class="blk ${isCur ? 'cur' : ''} ${past ? 'past' : ''} ${allDone ? 'done' : ''}" style="--ac:${AREAS[it.area]?.color || 'var(--c-rest)'}">
+      <div class="blk-time"><span>${s}</span><span class="muted">${e}</span></div>
+      <div class="blk-card">
+        <button class="blk-head" data-act="toggle-block" data-key="${esc(`${date}|${it.block.id}`)}" data-cur="${isCur ? 1 : ''}" aria-expanded="${open}">
+          <span class="blk-title">${esc(it.title)}</span>
+          ${it.steps.length ? `<span class="pill ${allDone ? 'ok' : ''}">${doneN}/${it.steps.length}</span>` : ''}
+          ${it.steps.length ? `<span class="chev">${open ? '▾' : '▸'}</span>` : ''}
+        </button>
+        ${isCur ? `<div class="blk-progress"><i style="width:${progress}%"></i></div>` : ''}
+        ${it.note ? `<div class="blk-note">${esc(it.note)}</div>` : ''}
+        ${open && it.steps.length ? `<div class="steps">${it.steps.map(st2 => stepRow(date, st2)).join('')}
+          ${['ielts', 'code', 'mind', 'uni', 'books'].includes(it.area) ? `<button class="btn small ghost" data-act="timer-start" data-area="${it.area}" data-label="${esc(it.title)}">🍅 Помидорка 25/5</button>` : ''}
+        </div>` : ''}
+      </div></div>`;
+  }).join('');
+
+  const nowLine = isToday ? `<div class="muted small center">Сейчас ${String(Math.floor(now.minutes / 60)).padStart(2, '0')}:${String(now.minutes % 60).padStart(2, '0')} (Душанбе)</div>` : '';
+
+  return `<header class="top">
+      <div class="row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">‹</button>
+      <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div><div class="muted small">${esc(PHASE_LABEL(date))}</div></div>
+      <button class="icon-btn" data-act="day-next" aria-label="Следующий день">›</button></div>
+      ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : ''}
+    </header>
+    ${isToday && name ? `<p class="hello">Привет, ${esc(name)}! ${plan.ratio >= 1 ? 'День закрыт полностью — ты молодец 🌟' : plan.ratio >= 0.5 ? 'Половина дня уже сделана 👏' : 'Шаг за шагом — начни с 5 минут.'}</p>` : ''}
+    <div class="stats3">
+      <div class="stat"><div class="ring" style="--p:${plan.ratio}"><span>${pct(plan.ratio)}</span></div><div class="muted small">день</div></div>
+      <div class="stat"><div class="big">🔥 ${st.streak}</div><div class="muted small">дней подряд</div></div>
+      <div class="stat"><div class="big">${examLeft > 0 ? examLeft : '✓'}</div><div class="muted small">${examLeft > 0 ? 'дн. до 10 января' : 'цель 10 января'}</div></div>
+    </div>
+    ${banner}${nowCard}${topCard}
+    ${date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}
+    ${nowLine}
+    <section class="timeline">${timeline || '<p class="muted center">На этот день нет блоков. Добавь их в «Настройках».</p>'}</section>
+    ${journalCard(date, now)}
+    <div class="muted small center pad">${syncBadge()}</div>`;
+}
+
+function stepRow(date, s) {
+  const done = isDone(date, s.key);
+  return `<label class="step ${done ? 'done' : ''}">
+    <input type="checkbox" data-act="check" data-date="${date}" data-key="${esc(s.key)}" data-area="${esc(s.area || '')}" data-min="${s.min || 0}" data-m="${esc(s.m || '')}" ${done ? 'checked' : ''}>
+    <span class="box" aria-hidden="true"></span>
+    <span class="step-t">${esc(s.t)}</span>
+    ${s.min ? `<span class="step-min">${s.min} мин</span>` : ''}
+  </label>`;
+}
+
+function journalCard(date, now) {
+  const j = store.data.journal.find(x => x.date === date) || {};
+  const open = ui.journalOpen || (date === now.date && now.minutes >= 21 * 60) || date < now.date && !j.went_well;
+  const g = j.gratitude || [], t = j.tomorrow || [];
+  return `<div class="card">
+    <button class="blk-head" data-act="journal-toggle"><span class="blk-title">🌙 Вечер: дневник и 3 задачи на завтра</span>${j.updated_at ? '<span class="pill ok">✓</span>' : ''}<span class="chev">${open ? '▾' : '▸'}</span></button>
+    ${open ? `<form id="journal-form" class="form" data-date="${date}">
+      <label>Что получилось сегодня?<textarea name="went_well" rows="2">${esc(j.went_well)}</textarea></label>
+      <label>Что не получилось и почему?<textarea name="went_bad" rows="2">${esc(j.went_bad)}</textarea></label>
+      <fieldset><legend>3 благодарности</legend>${[0, 1, 2].map(i => `<input name="g${i}" value="${esc(g[i])}" placeholder="${i + 1}. Я благодарен за…">`).join('')}</fieldset>
+      <fieldset><legend>3 задачи на завтра (первая — про IELTS)</legend>${[0, 1, 2].map(i => `<input name="t${i}" value="${esc(t[i])}" placeholder="${i + 1}.">`).join('')}</fieldset>
+      <button class="btn primary wide" type="submit">Сохранить</button>
+      <p class="muted small center">Строгость к плану, мягкость к себе после ошибки.</p>
+    </form>` : ''}
+  </div>`;
+}
+
+// ---------- Прогресс ----------
+function progressView() {
+  const t = today(); const mon = mondayOf(t); const sun = addDays(mon, 6);
+  const month0 = t.slice(0, 8) + '01';
+  const st = streakInfo();
+  const weekR = rangeRatio(mon, sun), monthR = rangeRatio(month0 < PLAN_START ? PLAN_START : month0, t);
+
+  // часы по направлениям
+  const hours = {}; const poms = store.data.pomodoros.filter(p => p.date >= mon && p.date <= sun);
+  store.data.checks.filter(c => c.done && c.date >= mon && c.date <= sun).forEach(c => { const a = c.area || 'other'; hours[a] = (hours[a] || 0) + (c.minutes || 0); });
+  const areas = ['ielts', 'sport', 'books', 'code'];
+  const maxH = Math.max(60, ...areas.map(a => hours[a] || 0));
+  const short = { ielts: 'IELTS', sport: 'Спорт', books: 'Книги', code: 'Код' };
+  const bars = areas.map(a => `<div class="hbar"><span class="hb-l">${short[a]}</span><span class="hb-track"><i style="width:${((hours[a] || 0) / maxH) * 100}%;background:${AREAS[a].color}"></i></span><span class="hb-v">${((hours[a] || 0) / 60).toFixed(1)} ч</span></div>`).join('');
+
+  // последние 14 дней
+  const days14 = Array.from({ length: 14 }, (_, i) => addDays(t, i - 13));
+  const strip = days14.map(d => { const p = d >= firstDay() ? dayPlan(d) : null; const r = p ? p.ratio : 0; return `<div class="dayc" title="${humanDate(d)}: ${pct(r)}" style="--r:${r}"><span>${parseD(d).getUTCDate()}</span></div>`; }).join('');
+
+  // обзор недели
+  const rv = store.data.weekly_reviews.find(r => r.week_start === mon) || {};
+  const daysDone = Array.from({ length: 5 }, (_, i) => addDays(mon, i)).filter(d => d <= t && dayCounts(d)).length;
+  const lastMock = store.data.mock_tests.filter(m => m.date >= mon && m.date <= sun).map(overall).filter(Boolean)[0];
+
+  return `<header class="top"><h1>Прогресс</h1></header>
+    <div class="tiles">
+      <div class="tile"><div class="big">${pct(dayPlan(t).ratio)}</div><div class="muted small">сегодня</div></div>
+      <div class="tile"><div class="big">${pct(weekR)}</div><div class="muted small">неделя</div></div>
+      <div class="tile"><div class="big">${pct(monthR)}</div><div class="muted small">месяц</div></div>
+      <div class="tile"><div class="big">🔥 ${st.streak}</div><div class="muted small">серия</div></div>
+    </div>
+    <p class="muted small">День засчитывается, если сделано ≥ 50% шагов. Пропустить 1 день можно — серия не обнулится. 2 подряд нельзя.</p>
+    <div class="card"><h3>Последние 14 дней</h3><div class="strip">${strip}</div></div>
+    <div class="card"><h3>Часы за неделю</h3>${bars}<p class="muted small">Помидорок за неделю: ${poms.length} (${(poms.reduce((s, p) => s + p.minutes, 0) / 60).toFixed(1)} ч)</p></div>
+    <div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">+ Балл</button></div>
+      ${mockChart()}
+      <div class="mock-list">${store.data.mock_tests.slice().sort((a, b) => b.date.localeCompare(a.date)).map(m => `<button class="mock-row" data-act="mock-edit" data-id="${m.id}"><span>${humanDate(m.date).split(',')[0]}</span><span>L ${m.listening ?? '–'} · R ${m.reading ?? '–'} · W ${m.writing ?? '–'} · S ${m.speaking ?? '–'}</span><b>${overall(m) ?? '–'}</b></button>`).join('') || '<p class="muted small">Внеси баллы после субботнего теста — тут появится график.</p>'}</div>
+    </div>
+    <div class="card"><h3>Мандала 9×9</h3><p class="muted small">Клетки закрашиваются, когда делаешь связанные шаги. Нажми на клетку, чтобы увидеть её и отметить вручную.</p>${mandalaGrid()}</div>
+    <div class="card"><h3>Обзор недели</h3>
+      <form id="review-form" class="form" data-week="${mon}">
+        <div class="row gap"><div class="tile grow"><div class="big">${daysDone}/5</div><div class="muted small">будних дней</div></div><div class="tile grow"><div class="big">${lastMock ?? '–'}</div><div class="muted small">пробник</div></div></div>
+        <label>Что мешало?<textarea name="obstacles" rows="2">${esc(rv.obstacles)}</textarea></label>
+        <label>Что меняю на следующей неделе?<textarea name="changes" rows="2">${esc(rv.changes)}</textarea></label>
+        <input type="hidden" name="days_done" value="${daysDone}"><input type="hidden" name="mock_score" value="${lastMock ?? ''}">
+        <button class="btn primary wide" type="submit">Сохранить обзор</button>
+      </form>
+      ${store.data.weekly_reviews.filter(r => r.week_start !== mon).sort((a, b) => b.week_start.localeCompare(a.week_start)).map(r => `<details class="past-review"><summary>Неделя с ${humanDate(r.week_start).split(',')[0]} · ${r.days_done ?? '–'}/5 · пробник ${r.mock_score ?? '–'}</summary><p><b>Мешало:</b> ${esc(r.obstacles)}</p><p><b>Меняю:</b> ${esc(r.changes)}</p></details>`).join('')}
+    </div>`;
+}
+
+function roundBand(x) { return Math.round(x * 2) / 2; }
+function overall(m) { const v = [m.listening, m.reading, m.writing, m.speaking].map(Number).filter(x => !isNaN(x) && x > 0); return v.length === 4 ? roundBand(v.reduce((a, b) => a + b) / 4).toFixed(1) : null; }
+
+function mockChart() {
+  const ms = store.data.mock_tests.slice().sort((a, b) => a.date.localeCompare(b.date));
+  if (!ms.length) return '';
+  const W = 320, H = 170, pl = 28, pr = 8, pt = 10, pb = 22;
+  const y = v => pt + (H - pt - pb) * (1 - (v - 3) / (8 - 3));
+  const x = i => pl + (ms.length === 1 ? (W - pl - pr) / 2 : (i * (W - pl - pr)) / (ms.length - 1));
+  const series = [['listening', 'L', 'var(--c-ielts)'], ['reading', 'R', 'var(--c-books)'], ['writing', 'W', 'var(--c-code)'], ['speaking', 'S', 'var(--c-sport)']];
+  const grid = [4, 5, 6, 7].map(v => `<line x1="${pl}" x2="${W - pr}" y1="${y(v)}" y2="${y(v)}" class="gl"/><text x="${pl - 6}" y="${y(v) + 4}" class="tl" text-anchor="end">${v}</text>`).join('');
+  const goal = `<line x1="${pl}" x2="${W - pr}" y1="${y(6.5)}" y2="${y(6.5)}" class="goal"/><text x="${W - pr}" y="${y(6.5) - 4}" class="tl goal-t" text-anchor="end">цель 6.5</text>`;
+  const lines = series.map(([k, , c]) => {
+    const pts = ms.map((m, i) => m[k] ? [x(i), y(Number(m[k]))] : null).filter(Boolean);
+    return `<polyline points="${pts.map(p => p.join(',')).join(' ')}" fill="none" stroke="${c}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>${pts.map(p => `<circle cx="${p[0]}" cy="${p[1]}" r="3.5" fill="${c}"/>`).join('')}`;
+  }).join('');
+  const xl = ms.map((m, i) => `<text x="${x(i)}" y="${H - 6}" class="tl" text-anchor="middle">${parseD(m.date).getUTCDate()}.${parseD(m.date).getUTCMonth() + 1}</text>`).join('');
+  const legend = series.map(([, l, c]) => `<span><i style="background:${c}"></i>${l}</span>`).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="График баллов пробных тестов">${grid}${goal}${lines}${xl}</svg><div class="legend">${legend}</div>`;
+}
+
+function mandalaCounts() {
+  const c = {}; store.data.checks.forEach(k => { if (k.done && k.mandala) c[k.mandala] = (c[k.mandala] || 0) + 1; }); return c;
+}
+function mandalaGrid() {
+  const cnt = mandalaCounts();
+  const pos = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 2], [2, 0], [2, 1], [2, 2]]; // 8 мест вокруг центра
+  const level = n => n >= 15 ? 4 : n >= 7 ? 3 : n >= 3 ? 2 : n >= 1 ? 1 : 0;
+  const cells = [];
+  for (let R = 0; R < 9; R++) for (let C = 0; C < 9; C++) {
+    const br = Math.floor(R / 3), bc = Math.floor(C / 3), r = R % 3, c = C % 3;
+    const isCenterBlock = br === 1 && bc === 1, isCenter = r === 1 && c === 1;
+    let html;
+    if (isCenterBlock) {
+      if (isCenter) html = `<div class="mc goal">${esc(MANDALA_GOAL)}</div>`;
+      else { const d = MANDALA[pos.findIndex(p => p[0] === r && p[1] === c)]; html = `<div class="mc dir">${esc(d.name)}</div>`; }
+    } else {
+      const d = MANDALA[pos.findIndex(p => p[0] === br && p[1] === bc)];
+      if (isCenter) html = `<div class="mc dir">${esc(d.name)}</div>`;
+      else {
+        const idx = pos.findIndex(p => p[0] === r && p[1] === c) + 1; const id = d.id + idx; const n = cnt[id] || 0;
+        html = `<button class="mc l${level(n)}" data-act="mandala" data-cell="${id}" title="${esc(d.items[idx - 1])}: ${n}">${esc(d.items[idx - 1])}</button>`;
+      }
+    }
+    cells.push(html);
+  }
+  return `<div class="mandala">${cells.join('')}</div>`;
+}
+
+// ---------- План ----------
+function planView() {
+  const t = today(); const w = weekIdx(t); const mi = parseD(t).getUTCMonth(); const curMonth = mi === 11 ? 0 : mi + 1;
+  const skills = store.data.skills;
+  return `<header class="top"><h1>План</h1></header>
+    <div class="card"><h3>IELTS по неделям</h3>
+      ${WEEKS.map(x => `<div class="wk ${x.n === w && t <= EXAM_DAY ? 'cur' : ''}"><div class="wk-n">${x.n}</div><div><div class="small muted">${esc(x.dates)}</div><div>${esc(x.focus)}</div><div class="small"><b>Цель:</b> ${esc(x.goal)}</div></div></div>`).join('')}
+      <p class="muted small">Каждый день без исключений: Anki 20 слов + повтор, 10 минут Speaking с записью, 1 секция Listening или 1 текст Reading.</p>
+    </div>
+    <div class="card"><h3>6 месяцев</h3>
+      ${SIX_MONTHS.map((m, i) => `<details class="month ${i === curMonth ? 'cur' : ''}" ${i === curMonth ? 'open' : ''}><summary><b>${m.m}</b> — ${esc(m.main)}</summary>
+        <div class="kv"><span>💻 Программирование</span><span>${esc(m.code)}</span><span>🎓 Университеты</span><span>${esc(m.uni)}</span><span>📚 Книги</span><span>${esc(m.books)}</span></div></details>`).join('')}
+      <p class="muted small">Если 10 января будет ниже 6.5 — это не конец: в феврале ещё одна попытка, а часть вузов принимает и 6.0.</p>
+    </div>
+    <div class="card"><div class="row"><h3 class="grow">Мои навыки</h3><button class="btn small primary" data-act="skill-new">+ Новый навык</button></div>
+      ${skills.length ? skills.map(s => { const d = diffDays(t, s.start_date); const total = (s.plan?.days || s.months * 30); const h = Math.max(0, Math.min(d, total)) * s.daily_minutes / 60;
+    return `<div class="skill"><div class="grow"><b>${esc(s.name)}</b><div class="muted small">${s.months} мес · ${s.daily_minutes} мин/день · ~${h.toFixed(1)} ч практики${h < 20 ? ` (до 20 ч осталось ${(20 - h).toFixed(1)})` : ' ✓ 20 часов пройдено'}</div>
+      <div class="bar"><i style="width:${Math.min(100, (Math.max(0, d) / total) * 100)}%"></i></div></div>
+      <button class="icon-btn" data-act="skill-del" data-id="${s.id}" aria-label="Удалить навык">🗑</button></div>`; }).join('') : '<p class="muted small">Добавь навык (например, «рисование» или «публичные выступления») — приложение построит план и добавит блок в твой день.</p>'}
+    </div>
+    <div class="card"><h3>Как учиться чему угодно</h3>
+      <ol class="method">${LEARN_METHOD.map(x => `<li><b>${esc(x.t)}</b><p>${esc(x.d)}</p></li>`).join('')}</ol>
+      <p class="muted small">Каждый новый навык строится по этим 6 шагам.</p>
+    </div>
+    <div class="card"><h3>Как читать, чтобы понимать и помнить</h3>
+      <ol class="method small">
+        <li>До чтения 2 минуты: просмотри содержание, спроси себя «что я хочу узнать?»</li>
+        <li>Подчёркивай только главную мысль абзаца.</li>
+        <li>После главы закрой книгу и напиши 3 главные идеи своими словами.</li>
+        <li>Метод Фейнмана: объясни, как младшему брату.</li>
+        <li>Найди один пример идеи из своей жизни.</li>
+        <li>Через неделю перечитай свои заметки 5 минут.</li>
+        <li>Обсуди главу с Claude: попроси задать вопросы и найти ошибки.</li>
+      </ol></div>`;
+}
+
+// ---------- Вузы ----------
+const CAT = { dream: '🌟 Мечта', real: '🎯 Реально', safe: '🛟 Надёжно' };
+const STATUS = { not_started: 'Не начато', collecting: 'Собираю документы', submitted: 'Подано', answer: 'Есть ответ' };
+function unisView() {
+  const t = today();
+  const list = store.data.universities.filter(u => ui.uniFilter === 'all' || u.category === ui.uniFilter).sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
+  const counts = Object.fromEntries(Object.keys(CAT).map(k => [k, store.data.universities.filter(u => u.category === k).length]));
+  return `<header class="top"><div class="row"><h1 class="grow">Университеты</h1><button class="btn small primary" data-act="uni-new">+ Добавить</button></div></header>
+    <p class="muted small">Цель: 5–8 заявок — 2 «мечта», 3–4 «реально», 2 «надёжно». Подходит, если закрывает главные три: CS, бесплатно, на английском.</p>
+    <div class="seg">${[['all', 'Все'], ...Object.entries(CAT)].map(([k, v]) => `<button class="${ui.uniFilter === k ? 'on' : ''}" data-act="uni-filter" data-f="${k}">${v}${k !== 'all' ? ` ${counts[k]}` : ''}</button>`).join('')}</div>
+    ${list.map(u => { const left = u.deadline ? diffDays(u.deadline, t) : null;
+    return `<button class="card uni" data-act="uni-edit" data-id="${u.id}">
+      <div class="row"><b class="grow">${esc(u.name)}</b><span class="pill">${CAT[u.category] || ''}</span></div>
+      <div class="muted small">${esc([u.country, u.scholarship].filter(Boolean).join(' · '))}</div>
+      <div class="row gap small"><span class="pill st-${u.docs_status}">${STATUS[u.docs_status] || ''}</span>${u.deadline ? `<span class="${left !== null && left < 14 && left >= 0 ? 'hot' : 'muted'}">дедлайн ${humanDate(u.deadline).split(',')[0]}${left >= 0 ? ` · ${left} дн.` : ' · прошёл'}</span>` : '<span class="muted">дедлайн не указан</span>'}</div>
+    </button>`; }).join('') || '<div class="card"><p class="muted">Пока пусто. Добавь первые вузы в субботу, в блоке «Вузы и гранты».</p></div>'}
+    <div class="card"><h3>Где искать бесплатное обучение</h3><ul class="small">
+      <li><b>Государственные стипендии:</b> Stipendium Hungaricum (Венгрия), Türkiye Bursları (Турция), GKS (Корея), CSC (Китай), квота правительства России (education-in-russia.com).</li>
+      <li><b>Бесплатные государственные вузы:</b> Германия, Чехия (на чешском), Норвегия.</li>
+      <li><b>Стипендии вузов:</b> раздел «Scholarships for international students» на сайте вуза.</li>
+      <li><b>Поиск:</b> bachelorsportal.com (Computer Science + стоимость), стипендия Президента Таджикистана.</li>
+      <li>Дедлайны всегда проверяй на официальном сайте — они меняются каждый год.</li></ul></div>`;
+}
+
+function uniForm(u = {}) {
+  const inp = (n, l, type = 'text') => `<label>${l}<input type="${type}" name="${n}" value="${esc(u[n])}"></label>`;
+  const ta = (n, l) => `<label>${l}<textarea name="${n}" rows="2">${esc(u[n])}</textarea></label>`;
+  return `${inp('name', 'Вуз или стипендия *')}${inp('country', 'Страна')}${inp('scholarship', 'Стипендия / программа')}
+    <div class="row gap"><label class="grow">Категория<select name="category">${Object.entries(CAT).map(([k, v]) => `<option value="${k}" ${u.category === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    <label class="grow">Дедлайн<input type="date" name="deadline" value="${esc(u.deadline)}"></label></div>
+    <label>Статус документов<select name="docs_status">${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${u.docs_status === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    <h4>Что требует вуз</h4>${inp('req_language', 'Язык (минимальный IELTS)')}${inp('req_grades', 'Оценки, SAT, вступительный тест')}${inp('req_money', 'Нужно ли доказывать деньги')}${ta('req_docs', 'Документы (письмо, рекомендации, олимпиады)')}
+    <h4>Что важно мне</h4>${inp('my_cs', 'Сильная программа CS? На английском?')}${inp('my_money', 'Учёба 0, жильё, подработка')}${ta('my_life', 'Жизнь: климат, наши студенты, халяльная еда, безопасность')}${inp('my_future', 'Стажировки в IT, работа после учёбы')}
+    ${ta('notes', 'Заметки и ссылки')}`;
+}
+
+// ---------- Настройки ----------
+function settingsView() {
+  const p = profile(); const theme = lsGet('myday:theme', 'system');
+  const dts = { weekday: 'Будни', saturday: 'Суббота', sunday: 'Воскресенье' };
+  const blocks = store.data.schedule_blocks.filter(b => b.day_type === ui.dayTypeEdit && !b.deleted).sort((a, b) => a.start_time.localeCompare(b.start_time));
+  return `<header class="top"><h1>Настройки</h1></header>
+    <div class="card"><form id="profile-form" class="form"><label>Как тебя зовут?<input name="name" value="${esc(p.name)}" placeholder="Мехровар"></label><button class="btn small" type="submit">Сохранить</button></form>
+      <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
+    <div class="card"><h3>Тема</h3><div class="seg">${[['system', 'Как в системе'], ['light', '☀️ Светлая'], ['dark', '🌙 Тёмная']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
+    <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">+ Блок</button></div>
+      <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
+      ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : ''))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
+      <button class="link small" data-act="schedule-reset">Вернуть распорядок по умолчанию</button>
+    </div>
+    <div class="card"><h3>Данные</h3>
+      <p class="small">Всё хранится в Supabase и доступно с любого телефона после входа. ${syncBadge()}</p>
+      <div class="row gap wrap"><button class="btn small" data-act="sync-now">↻ Синхронизировать</button><button class="btn small" data-act="export">⬇ Экспорт JSON</button><label class="btn small">⬆ Импорт JSON<input type="file" accept="application/json,.json" id="import-file" hidden></label></div>
+    </div>
+    <div class="card"><h3>Установить на телефон</h3>
+      <p class="small"><b>Android (Chrome):</b> меню ⋮ → «Добавить на главный экран».<br><b>iPhone (Safari):</b> кнопка «Поделиться» → «На экран Домой».</p>
+      <button class="btn small" data-act="install" ${window.__installPrompt ? '' : 'hidden'}>Установить приложение</button></div>
+    <button class="btn wide danger" data-act="logout">Выйти из аккаунта</button>
+    <p class="muted small center pad">Мой день · v${window.APP_VERSION || ''}</p>`;
+}
+
+function blockForm(b = {}) {
+  return `<label>Название<input name="title" required value="${esc(b.title)}"></label>
+    <div class="row gap"><label class="grow">Начало<input type="time" name="start_time" required value="${esc(b.start_time || '16:00')}"></label><label class="grow">Конец<input type="time" name="end_time" required value="${esc(b.end_time || '16:30')}"></label></div>
+    <label>Тип блока (от него зависят шаги)<select name="kind">${Object.entries(KINDS).map(([k, v]) => `<option value="${k}" ${b.kind === k ? 'selected' : ''}>${v}</option>`).join('')}${b.kind?.startsWith('skill:') ? `<option value="${b.kind}" selected>Навык</option>` : ''}</select></label>
+    <label>Направление<select name="area">${Object.entries(AREAS).map(([k, v]) => `<option value="${k}" ${b.area === k ? 'selected' : ''}>${v.name}</option>`).join('')}</select></label>
+    <label>Свои шаги (для типа «Своё», по одному на строку)<textarea name="steps_text" rows="3">${esc(b.steps_text)}</textarea></label>`;
+}
+
+// ---------- Действия ----------
+document.addEventListener('click', async e => {
+  const el = e.target.closest('[data-act]'); if (!el) return;
+  const a = el.dataset.act;
+  if (el.tagName === 'INPUT') return; // чекбоксы — через change
+  switch (a) {
+    case 'auth-mode': ui.authMode = el.dataset.mode; render(); break;
+    case 'toggle-block': {
+      const k = el.dataset.key;
+      if (el.dataset.cur) { ui.open.has(k + '|closed') ? ui.open.delete(k + '|closed') : ui.open.add(k + '|closed'); }
+      else ui.open.has(k) ? ui.open.delete(k) : ui.open.add(k);
+      render(); break;
+    }
+    case 'day-prev': ui.date = addDays(ui.date || today(), -1); render(); break;
+    case 'day-next': ui.date = addDays(ui.date || today(), 1); render(); break;
+    case 'day-today': ui.date = null; render(); break;
+    case 'journal-toggle': ui.journalOpen = !ui.journalOpen; render(); break;
+    case 'timer-start': timer.start(el.dataset.area, el.dataset.label); toast('🍅 25 минут фокуса. Телефон — в другую комнату'); break;
+    case 'timer-pause': timer.pause(); break;
+    case 'timer-stop': timer.stop(); break;
+    case 'modal-close': closeModal(); break;
+    case 'mandala': {
+      const cell = el.dataset.cell; const d = today(); const key = `mandala:${cell}`; const done = isDone(d, key);
+      const n = mandalaCounts()[cell] || 0;
+      modal(mandalaLabel(cell), `<p>Выполнено раз: <b>${n}</b></p><p class="muted small">Клетка закрашивается сильнее с каждым выполнением: 1, 3, 7, 15 раз.</p>`,
+        () => { save('checks', { date: d, step_key: key, done: !done, area: 'mind', minutes: 0, mandala: cell }); closeModal(); }, done ? 'Снять отметку за сегодня' : 'Сделал сегодня ✓');
+      break;
+    }
+    case 'mock-add': case 'mock-edit': {
+      const m = store.data.mock_tests.find(x => x.id === el.dataset.id) || { date: today() };
+      const f = (n, l) => `<label class="grow">${l}<input type="number" name="${n}" min="0" max="9" step="0.5" value="${esc(m[n])}" inputmode="decimal"></label>`;
+      modal('Пробный тест', `<label>Дата<input type="date" name="date" required value="${esc(m.date)}"></label>
+        <div class="row gap">${f('listening', 'Listening')}${f('reading', 'Reading')}</div><div class="row gap">${f('writing', 'Writing')}${f('speaking', 'Speaking')}</div>
+        <label>Заметка<input name="note" value="${esc(m.note)}"></label>`,
+      fd => { const row = { ...m, date: fd.get('date'), note: fd.get('note') }; ['listening', 'reading', 'writing', 'speaking'].forEach(k => { const v = fd.get(k); row[k] = v === '' ? null : Number(v); }); save('mock_tests', row); closeModal(); toast('Балл сохранён'); },
+      'Сохранить', m.id ? `<button type="button" class="btn danger small" data-act="mock-del" data-id="${m.id}">Удалить</button>` : '');
+      break;
+    }
+    case 'mock-del': { const m = store.data.mock_tests.find(x => x.id === el.dataset.id); if (m && confirm('Удалить этот тест?')) { remove('mock_tests', m); closeModal(); } break; }
+    case 'uni-filter': ui.uniFilter = el.dataset.f; render(); break;
+    case 'uni-new': case 'uni-edit': {
+      const u = store.data.universities.find(x => x.id === el.dataset.id) || { category: 'real', docs_status: 'not_started' };
+      modal(u.id ? u.name : 'Новый вуз или стипендия', uniForm(u), fd => {
+        const row = { ...u }; for (const [k, v] of fd.entries()) row[k] = v === '' ? null : v;
+        if (!row.name) return toast('Укажи название'); save('universities', row); closeModal();
+      }, 'Сохранить', u.id ? `<button type="button" class="btn danger small" data-act="uni-del" data-id="${u.id}">Удалить</button>` : '');
+      break;
+    }
+    case 'uni-del': { const u = store.data.universities.find(x => x.id === el.dataset.id); if (u && confirm(`Удалить «${u.name}»?`)) { remove('universities', u); closeModal(); } break; }
+    case 'skill-new':
+      modal('Новый навык', `<p class="small muted">План строится по методу «Как учиться чему угодно»: разбор на части → 20 часов практики → вспоминание → Фейнман → обратная связь → проверка раз в неделю.</p>
+        <label>Навык<input name="name" required placeholder="рисование, публичные выступления…"></label>
+        <label>Срок<select name="months"><option value="1">1 месяц</option><option value="3" selected>3 месяца</option><option value="6">6 месяцев</option></select></label>
+        <label>Минут в день<select name="minutes"><option>20</option><option selected>30</option><option>45</option><option>60</option></select></label>
+        <label>Части навыка (необязательно, через запятую; первые 2 — самые важные)<textarea name="parts" rows="2" placeholder="например: линия, форма, свет и тень, перспектива"></textarea></label>
+        <div class="row gap"><label class="grow">Время в распорядке<input type="time" name="time" value="20:40"></label>
+        <label class="grow">Дни<select name="days"><option value="weekday">Будни</option><option value="all" selected>Каждый день</option><option value="weekend">Выходные</option></select></label></div>
+        <p class="muted small">Совет: в декабре главное — IELTS. Новый навык лучше начать с 11 января.</p>`,
+      fd => {
+        const months = Number(fd.get('months')), minutes = Number(fd.get('minutes')), name = fd.get('name').trim();
+        if (!name) return;
+        const start = today() < '2027-01-11' && months >= 3 ? today() : today();
+        const sk = save('skills', { name, months, daily_minutes: minutes, start_date: start, plan: buildSkillPlan(name, months, minutes, fd.get('parts')), active: true });
+        const time = fd.get('time'); const end = (() => { const m = toMin(time) + minutes; return `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; })();
+        const days = fd.get('days') === 'weekday' ? ['weekday'] : fd.get('days') === 'weekend' ? ['saturday', 'sunday'] : ['weekday', 'saturday', 'sunday'];
+        days.forEach(dt => save('schedule_blocks', { day_type: dt, start_time: time, end_time: end, title: `Навык: ${name}`, kind: `skill:${sk.id}`, area: 'mind', deleted: false }));
+        closeModal(); toast(`План для «${name}» построен и добавлен в твой день`);
+      }, 'Построить план');
+      break;
+    case 'skill-del': {
+      const s = store.data.skills.find(x => x.id === el.dataset.id);
+      if (s && confirm(`Удалить навык «${s.name}» и его блоки?`)) { store.data.schedule_blocks.filter(b => b.kind === `skill:${s.id}`).forEach(b => remove('schedule_blocks', b)); remove('skills', s); }
+      break;
+    }
+    case 'theme': { applyTheme(el.dataset.t); if (store.user) save('profiles', { ...profile(), id: store.user.id, theme: el.dataset.t }); render(); break; }
+    case 'dt-edit': ui.dayTypeEdit = el.dataset.dt; render(); break;
+    case 'block-new': case 'block-edit': {
+      const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id) || { day_type: ui.dayTypeEdit, kind: 'custom', area: 'other' };
+      modal(b.id ? 'Блок распорядка' : 'Новый блок', blockForm(b), fd => {
+        const row = { ...b, title: fd.get('title'), start_time: fd.get('start_time'), end_time: fd.get('end_time'), kind: fd.get('kind'), area: fd.get('area'), steps_text: fd.get('steps_text') || null, deleted: false };
+        if (row.end_time <= row.start_time) return toast('Конец должен быть позже начала');
+        save('schedule_blocks', row); closeModal();
+      }, 'Сохранить', b.id ? `<button type="button" class="btn danger small" data-act="block-del" data-id="${b.id}">Удалить</button>` : '');
+      break;
+    }
+    case 'block-del': { const b = store.data.schedule_blocks.find(x => x.id === el.dataset.id); if (b && confirm(`Удалить блок «${b.title}»?`)) { remove('schedule_blocks', b); closeModal(); } break; }
+    case 'schedule-reset': if (confirm('Вернуть распорядок по умолчанию? Твои изменения в распорядке пропадут (галочки останутся).')) resetSchedule(); break;
+    case 'sync-now': await flush(); await pull(); toast(store.queue.length ? 'Часть данных ждёт сети' : 'Всё синхронизировано'); break;
+    case 'export': exportJSON(); break;
+    case 'install': window.__installPrompt?.prompt(); break;
+    case 'logout': if (confirm('Выйти из аккаунта?')) { await sb.auth.signOut(); } break;
+  }
+});
+
+document.addEventListener('change', async e => {
+  const el = e.target;
+  if (el.dataset.act === 'check') {
+    const { date, key, area, min, m } = el.dataset;
+    save('checks', { date, step_key: key, done: el.checked, area: area || null, minutes: Number(min) || 0, mandala: m || null });
+    if (el.checked) { navigator.vibrate?.(15); const p = dayPlan(date); if (p.total && p.done === p.total) toast('День закрыт полностью! 🌟'); }
+  }
+  if (el.id === 'import-file' && el.files[0]) {
+    try { const n = await importJSON(el.files[0]); toast(`Импортировано записей: ${n}`); } catch (err) { toast('Не удалось прочитать файл: ' + err.message); }
+    el.value = '';
+  }
+});
+
+document.addEventListener('submit', e => {
+  const f = e.target; e.preventDefault();
+  const fd = new FormData(f);
+  if (f.id === 'auth-form') return onAuthSubmit(f);
+  if (f.id === 'modal-form') return modalSubmit?.(fd);
+  if (f.id === 'journal-form') {
+    save('journal', { date: f.dataset.date, went_well: fd.get('went_well'), went_bad: fd.get('went_bad'), gratitude: [0, 1, 2].map(i => fd.get('g' + i) || ''), tomorrow: [0, 1, 2].map(i => fd.get('t' + i) || '') });
+    ui.journalOpen = false; toast('Дневник сохранён. Спокойной ночи 🌙');
+  }
+  if (f.id === 'review-form') {
+    save('weekly_reviews', { week_start: f.dataset.week, days_done: Number(fd.get('days_done')), mock_score: fd.get('mock_score') ? Number(fd.get('mock_score')) : null, obstacles: fd.get('obstacles'), changes: fd.get('changes') });
+    toast('Обзор недели сохранён');
+  }
+  if (f.id === 'profile-form') { save('profiles', { ...profile(), id: store.user.id, name: fd.get('name') }); toast('Сохранено'); }
+});
+
+document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => { ui.tab = b.dataset.tab; lsSet('myday:tab', ui.tab); if (ui.tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }));
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; });
+
+// Обновляем «Сегодня» раз в минуту (текущий блок и минуты)
+setInterval(() => { if (store.user && ui.tab === 'today' && !document.querySelector('#app :focus') && $('#modal').hidden) { planCache.clear(); render(); } }, 60000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && store.user) { pull(); } });
+
+// ---------- Старт ----------
+// Важно: внутри onAuthStateChange нельзя ждать запросы Supabase (будет взаимная блокировка),
+// поэтому обработка откладывается через setTimeout.
+sb.auth.onAuthStateChange((event, session) => { setTimeout(() => onAuth(event, session), 0); });
+async function onAuth(event, session) {
+  if (event === 'PASSWORD_RECOVERY') {
+    setTimeout(() => modal('Новый пароль', '<label>Новый пароль<input type="password" name="pw" minlength="6" required autocomplete="new-password"></label>', async fd => {
+      const { error } = await sb.auth.updateUser({ password: fd.get('pw') }); toast(error ? 'Ошибка: ' + error.message : 'Пароль изменён'); if (!error) closeModal();
+    }), 300);
+  }
+  const user = session?.user || null;
+  if (user && store.user?.id !== user.id) {
+    await initUser(user);
+    const th = profile().theme; if (th) applyTheme(th);
+  } else if (!user && store.user) { clearUser(); }
+  render();
+}
+
+(async () => {
+  const { data } = await sb.auth.getSession();
+  if (!data.session) render();
+})();
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => { /* без офлайна */ });
