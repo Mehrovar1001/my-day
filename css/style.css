@@ -459,3 +459,158 @@ body.ai-on .ai-fab, body.ai-on .timerbar { display: none; }
 .ov-card.off { background: linear-gradient(135deg, color-mix(in srgb, #4fd1a5 22%, var(--surface)), var(--surface)); }
 .ov-card.custom { background: linear-gradient(135deg, color-mix(in srgb, #5ab8ff 22%, var(--surface)), var(--surface)); }
 .ov-ico { font-size: 28px; animation: ss-float 2.4s ease-in-out infinite alternate; }
+
+/* ================= Иконки ================= */
+.ic { width: 20px; height: 20px; flex: none; display: inline-block; vertical-align: -4px; overflow: visible; }
+.ic.sm { width: 16px; height: 16px; vertical-align: -3px; }
+.ic * { transform-box: fill-box; transform-origin: center; }
+.btn .ic { width: 18px; height: 18px; vertical-align: 0; }
+.icon-btn .ic { width: 22px; height: 22px; }
+.h-ic { display: flex; align-items: center; gap: 8px; } .h-ic .ic { color: var(--accent); }
+.big.fl { display: inline-flex; align-items: center; gap: 4px; } .big.fl .ic { width: 22px; height: 22px; color: #f97316; }
+.chev .ic { width: 18px; height: 18px; transition: transform .25s cubic-bezier(.34, 1.56, .64, 1); transform: rotate(-90deg); }
+.chev.open .ic { transform: none; }
+.feats .ic { width: 16px; height: 16px; vertical-align: -3px; color: var(--accent); }
+.empty-ico .ic { width: 44px; height: 44px; color: var(--accent); stroke-width: 1.6; }
+.ov-ico .ic { width: 30px; height: 30px; color: var(--ok); }
+.ov-card.custom .ov-ico .ic { color: var(--accent); }
+.ai-av .ic { width: 22px; height: 22px; color: #fff; }
+.ai-big .ic { width: 48px; height: 48px; color: var(--accent); stroke-width: 1.5; }
+.acts .ic { color: var(--ok); }
+.ios-share .ic { width: 13px; height: 13px; color: #fff; vertical-align: 0; }
+.kv .ic { color: var(--accent); }
+.pill .ic { width: 12px; height: 12px; vertical-align: -1px; }
+.pill.cat-dream { color: #d97706; } .pill.cat-real { color: var(--accent); } .pill.cat-safe { color: var(--ok); }
+
+/* постоянные «живые» иконки */
+.big.fl .flame { animation: ic-flicker 1.6s ease-in-out infinite; transform-origin: 50% 100%; }
+@keyframes ic-flicker { 0%, to { transform: scale(1) rotate(0); } 25% { transform: scale(1.06, .96) rotate(-3deg); } 50% { transform: scale(.97, 1.05) rotate(2deg); } 75% { transform: scale(1.04, .98) rotate(-1deg); } }
+.ai-av .star.big, .ai-big .star.big, .ai-fab .star.big { animation: ic-twinkle 2.4s ease-in-out infinite; }
+.ai-av .star.s1, .ai-big .star.s1, .ai-fab .star.s1 { animation: ic-pop 2.4s ease-in-out .3s infinite; }
+.ai-av .star.s2, .ai-big .star.s2, .ai-fab .star.s2 { animation: ic-pop 2.4s ease-in-out .9s infinite; }
+@keyframes ic-twinkle { 0%, to { transform: scale(1) rotate(0); } 50% { transform: scale(.86) rotate(12deg); } }
+@keyframes ic-pop { 0%, 60%, to { opacity: 1; transform: scale(1); } 30% { opacity: .2; transform: scale(.4); } }
+.ov-ico .ic-palm { animation: ic-sway 3s ease-in-out infinite; transform-origin: 50% 100%; }
+@keyframes ic-sway { 0%, to { transform: rotate(-4deg); } 50% { transform: rotate(4deg); } }
+.empty-ico .check, .h-ic .ic-target .core { animation: ic-pulse 2s ease-in-out infinite; }
+@keyframes ic-pulse { 0%, to { transform: scale(1); } 50% { transform: scale(1.35); } }
+.h-ic .ic-moon .moon { animation: ic-rock 4s ease-in-out infinite; }
+@keyframes ic-rock { 0%, to { transform: rotate(-8deg); } 50% { transform: rotate(8deg); } }
+.h-ic .ic-moon .star, .h-ic .ic-moon .s1 { animation: ic-pop 2.6s ease-in-out infinite; }
+.h-ic .ic-bell .bell { animation: ic-ring 4s ease-in-out infinite; transform-origin: 50% 10%; }
+@keyframes ic-ring { 0%, 80%, to { transform: rotate(0); } 84% { transform: rotate(14deg); } 88% { transform: rotate(-12deg); } 92% { transform: rotate(8deg); } 96% { transform: rotate(-4deg); } }
+.mic.on .cap { animation: ic-pulse 1s ease-in-out infinite; }
+
+/* анимации при наведении/нажатии */
+@media (hover: hover) {
+  .btn:hover .ic-plus, .icon-btn:hover .ic-plus { transform: rotate(90deg); }
+  .btn:hover .ic-refresh .spin, .btn:hover .ic-settings .gear { animation: ic-spin 1s linear infinite; }
+  .btn:hover .ic-download .arrow, .btn:hover .ic-phone .arrow { animation: ic-down .7s ease-in-out infinite alternate; }
+  .btn:hover .ic-upload .arrow { animation: ic-up .7s ease-in-out infinite alternate; }
+  .btn:hover .ic-logout .arrow { animation: ic-right .6s ease-in-out infinite alternate; }
+  .icon-btn:hover .ic-trash .lid { transform: translateY(-2px) rotate(-12deg); }
+  .icon-btn:hover .ic-edit .pen, .btn:hover .ic-pencilLine .pen { animation: ic-write .6s ease-in-out infinite alternate; }
+  .icon-btn:hover .ic-x { transform: rotate(90deg); }
+  .icon-btn:hover .ic-chevL { transform: translateX(-3px); } .icon-btn:hover .ic-chevR { transform: translateX(3px); }
+  .btn:hover .ic-bell .bell, .icon-btn:hover .ic-bell .bell { animation: ic-ring 1s ease-in-out; transform-origin: 50% 10%; }
+  .btn:hover .ic-calendar .check { animation: ic-pulse .8s ease-in-out infinite; }
+  .btn:hover .ic-timer .hand { animation: ic-spin 2s linear infinite; transform-origin: 12px 14px; transform-box: view-box; }
+  .icon-btn:hover .ic-eraser { animation: ic-rub .5s ease-in-out infinite alternate; }
+  .send:hover .ic-send .plane { transform: translate(2px, -2px); }
+}
+.ic, .ic * { transition: transform .3s cubic-bezier(.34, 1.56, .64, 1); }
+.send:active .ic-send { animation: ic-fly .45s ease-in forwards; }
+@keyframes ic-spin { to { transform: rotate(360deg); } }
+@keyframes ic-down { to { transform: translateY(2.5px); } }
+@keyframes ic-up { to { transform: translateY(-2.5px); } }
+@keyframes ic-right { to { transform: translateX(2.5px); } }
+@keyframes ic-write { from { transform: rotate(-6deg) translate(-1px, 1px); } to { transform: rotate(6deg) translate(1px, -1px); } }
+@keyframes ic-rub { from { transform: translateX(-2px) rotate(-6deg); } to { transform: translateX(2px) rotate(6deg); } }
+@keyframes ic-fly { 50% { transform: translate(8px, -8px) scale(.7); opacity: 0; } 51% { transform: translate(-8px, 8px) scale(.7); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* иконки меню: у каждой своя анимация, когда вкладка активна */
+.nav .ni { display: grid; place-items: center; }
+.nav .ni .ic { width: 24px; height: 24px; stroke-width: 1.9; }
+.nav button span { filter: none !important; opacity: 1 !important; font-size: inherit !important; animation: none !important; }
+.nav button b { font-weight: 600; }
+.nav button.active .ic-today .rays { animation: ic-spin 6s linear infinite; }
+.nav button.active .ic-today .core { animation: ic-pulse 2s ease-in-out infinite; }
+.nav button.active .ic-progress .bar { animation: ic-grow .7s cubic-bezier(.34, 1.56, .64, 1) both; transform-origin: 50% 100%; }
+.nav button.active .ic-progress .b2 { animation-delay: .1s; } .nav button.active .ic-progress .b3 { animation-delay: .2s; }
+@keyframes ic-grow { from { transform: scaleY(0); } to { transform: none; } }
+.nav button.active .ic-plan { animation: ic-unfold .6s cubic-bezier(.34, 1.56, .64, 1); }
+@keyframes ic-unfold { from { transform: scaleX(.3) skewY(10deg); } to { transform: none; } }
+.nav button.active .ic-unis .tassel { animation: ic-tassel 1.6s ease-in-out infinite; transform-origin: 50% 0; }
+.nav button.active .ic-unis { animation: ic-hat .6s cubic-bezier(.34, 1.56, .64, 1); }
+@keyframes ic-tassel { 0%, to { transform: rotate(-14deg); } 50% { transform: rotate(14deg); } }
+@keyframes ic-hat { 0% { transform: translateY(0) rotate(0); } 40% { transform: translateY(-5px) rotate(-12deg); } to { transform: none; } }
+.nav button.active .ic-settings .gear { animation: ic-spin 5s linear infinite; }
+@media (hover: hover) {
+  .nav button:hover .ic-today .rays { animation: ic-spin 3s linear infinite; }
+  .nav button:hover .ic-settings .gear { animation: ic-spin 2s linear infinite; }
+  .nav button:hover .ic-unis .tassel { animation: ic-tassel .8s ease-in-out infinite; transform-origin: 50% 0; }
+  .nav button:hover .ic-progress .bar { animation: ic-grow .6s cubic-bezier(.34, 1.56, .64, 1) both; transform-origin: 50% 100%; }
+}
+
+/* Кнопка помощника */
+.ai-fab { display: grid; place-items: center; font-size: 0; }
+.ai-fab .ic { width: 26px; height: 26px; color: #fff; }
+.ai-fab .fab-l { display: none; }
+
+/* ================= Компьютер и ноутбук ================= */
+@media (min-width: 1024px) {
+  body { padding-bottom: 40px; --side: 248px; }
+  main { max-width: 1180px; margin-left: calc(var(--side) + max(24px, (100vw - var(--side) - 1180px) / 2)); margin-right: auto; padding: 28px 32px 48px; }
+  h1 { font-size: 30px; }
+  /* боковое меню */
+  .nav { top: 16px; bottom: 16px; left: 16px; right: auto; width: calc(var(--side) - 32px); height: auto; max-width: none; margin: 0;
+    flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 4px; padding: 18px 12px; border-radius: 28px; }
+  .side-brand { display: flex !important; align-items: center; gap: 12px; padding: 4px 10px 18px; font-weight: 800; font-size: 19px; }
+  .side-brand img { border-radius: 12px; filter: drop-shadow(0 6px 12px rgba(30, 60, 140, .25)); }
+  .nav button { flex: none; flex-direction: row; justify-content: flex-start; gap: 14px; padding: 12px 16px; margin: 0; font-size: 15px; border-radius: 16px; }
+  .nav button:hover:not(.active) { background: var(--surface-2); }
+  .nav .ni .ic { width: 22px; height: 22px; }
+  /* «Сегодня» в две колонки */
+  .tgrid { display: grid !important; grid-template-columns: minmax(0, 1fr) 380px; gap: 28px; align-items: start; }
+  .tmain, .tside { display: block !important; }
+  .tside { position: sticky; top: 24px; max-height: calc(100vh - 48px); overflow-y: auto; padding: 0 4px 12px; scrollbar-width: thin; }
+  .tside > div:first-child .card, .tside > div:first-child > .card { margin-top: 0; }
+  #app[data-tab="today"] .top { max-width: 560px; }
+  .stats3 { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .stat .big, .tile .big { font-size: 26px; }
+  .blk { grid-template-columns: 64px 1fr; } .blk::before { left: 70px; }
+  .blk-time { font-size: 13px; }
+  /* остальные экраны — две колонки карточек */
+  #app[data-tab="progress"], #app[data-tab="plan"], #app[data-tab="settings"] { column-count: 2; column-gap: 24px; }
+  #app[data-tab="progress"] > *, #app[data-tab="plan"] > *, #app[data-tab="settings"] > * { break-inside: avoid; }
+  #app[data-tab="progress"] > .top, #app[data-tab="plan"] > .top, #app[data-tab="settings"] > .top,
+  #app[data-tab="progress"] > .tiles, #app[data-tab="progress"] > p, #app[data-tab="settings"] > .btn, #app[data-tab="settings"] > p { column-span: all; }
+  #app[data-tab="progress"] .card:first-of-type, #app[data-tab="plan"] .card:first-of-type, #app[data-tab="settings"] .card:first-of-type { margin-top: 0; }
+  #app[data-tab="settings"] > .btn.danger { max-width: 320px; }
+  #app[data-tab="unis"] { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 0 20px; align-content: start; }
+  #app[data-tab="unis"] > .top, #app[data-tab="unis"] > p, #app[data-tab="unis"] > .seg, #app[data-tab="unis"] > .card:last-child { grid-column: 1 / -1; }
+  #app[data-tab="unis"] > .seg { max-width: 560px; }
+  .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .mandala .mc { font-size: 9px; } .mandala .mc.dir, .mandala .mc.goal { font-size: 9.5px; }
+  /* вход */
+  #app[data-tab="auth"] { margin-left: auto; }
+  .auth { max-width: 420px; margin-top: 10vh; }
+  /* окна и чат */
+  .modal { align-items: center; padding: 24px; }
+  .sheet { border-radius: 28px; max-width: 520px; max-height: 86vh; }
+  .ai-panel { inset: 16px 16px 16px auto; width: 440px; max-width: none; margin: 0; border-radius: 28px; border: 1px solid var(--edge); box-shadow: 0 30px 60px -20px rgba(9, 19, 38, .5); transform-origin: 100% 100%; }
+  .ai-fab { right: 32px; bottom: 32px; width: auto; height: 56px; padding: 0 22px 0 18px; border-radius: 20px; display: flex; gap: 10px; font-size: 15px; font-weight: 700; }
+  .ai-fab .fab-l { display: inline; }
+  .timerbar { left: calc(var(--side) + 50% - var(--side) / 2); bottom: 24px; }
+  .toast { left: calc(50% + var(--side) / 2); }
+  .toast.show { transform: translate(-50%, 0); }
+}
+@media (min-width: 1024px) and (max-width: 1240px) { .tgrid { grid-template-columns: minmax(0, 1fr) 340px; } }
+/* на телефоне колонки «Сегодня» сливаются в одну, порядок задаём явно */
+.tgrid { display: flex; flex-direction: column; }
+.tmain, .tside { display: contents; }
+.o1 { order: 1; } .o2 { order: 2; } .o3 { order: 3; } .o4 { order: 4; } .o5 { order: 5; } .o6 { order: 6; } .o7 { order: 7; } .o8 { order: 8; }
+.o9 { order: 9; } .o10 { order: 10; } .o11 { order: 11; } .o12 { order: 12; }
+.side-brand { display: none; }
+.enter .tmain > *, .enter .tside > * { animation: rise .5s cubic-bezier(.2, .8, .2, 1) both; }
+.enter .tside > * { animation-delay: .12s; }

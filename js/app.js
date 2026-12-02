@@ -1,4 +1,5 @@
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import { icon } from './icons.js';
 import { sb, store, initUser, clearUser, save, remove, pull, flush, exportJSON, importJSON, resetSchedule, seedSchedule } from './store.js';
 import {
   PLAN_START, EXAM_DAY, DEFAULT_SCHEDULE, KINDS, AREAS, MANDALA, MANDALA_GOAL, mandalaLabel, WEEKS, SIX_MONTHS,
@@ -14,7 +15,7 @@ const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v ? JS
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ } };
 
 const ui = {
-  tab: lsGet('myday:tab', 'today'),
+  tab: 'today', // при каждом входе — главный экран
   date: null,
   open: new Set(),
   dayTypeEdit: 'weekday',
@@ -156,10 +157,10 @@ function tick() {
   const mm = String(Math.floor(left / 60000)).padStart(2, '0'), ss = String(Math.floor((left % 60000) / 1000)).padStart(2, '0');
   bar.hidden = false;
   bar.className = `timerbar ${s.mode}`;
-  bar.innerHTML = `<div class="tb-info"><span class="tb-mode">${s.mode === 'work' ? '🍅 Работа' : '☕ Перерыв'}${s.label ? ' · ' + esc(s.label) : ''}</span><span class="tb-count">помидорок сегодня: ${s.count}</span></div>
+  bar.innerHTML = `<div class="tb-info"><span class="tb-mode">${s.mode === 'work' ? icon('timer', 'sm') + ' Работа' : icon('coffee', 'sm') + ' Перерыв'}${s.label ? ' · ' + esc(s.label) : ''}</span><span class="tb-count">помидорок сегодня: ${s.count}</span></div>
     <div class="tb-time">${mm}:${ss}</div>
-    <button class="icon-btn" data-act="timer-pause" aria-label="Пауза">${s.paused ? '▶' : '⏸'}</button>
-    <button class="icon-btn" data-act="timer-stop" aria-label="Стоп">■</button>`;
+    <button class="icon-btn" data-act="timer-pause" aria-label="Пауза">${icon(s.paused ? 'play' : 'pause')}</button>
+    <button class="icon-btn" data-act="timer-stop" aria-label="Стоп">${icon('stop')}</button>`;
 }
 setInterval(tick, 1000);
 
@@ -174,7 +175,7 @@ function modal(title, body, onSubmit, submitText = 'Сохранить', extra =
   modalSubmit = onSubmit;
   const m = $('#modal');
   m.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-    <div class="sheet-head"><h2>${esc(title)}</h2><button class="icon-btn" data-act="modal-close" aria-label="Закрыть">✕</button></div>
+    <div class="sheet-head"><h2>${esc(title)}</h2><button class="icon-btn" data-act="modal-close" aria-label="Закрыть">${icon('x')}</button></div>
     <form id="modal-form" class="form">${body}
       <div class="row gap wrap">${extra}<span class="grow"></span>${onSubmit ? `<button class="btn primary" type="submit">${esc(submitText)}</button>` : ''}</div>
     </form></div>`;
@@ -207,7 +208,7 @@ function showInstall() {
       <img class="install-ico" src="icons/logo-256.png" alt="" width="96" height="96">
       <h2>Установи «Мой день»</h2>
       <p class="muted">Приложение откроется с главного экрана как обычное — быстро, на весь экран и даже без интернета.</p>
-      ${ios ? `<ol class="install-steps"><li>Нажми <b>«Поделиться»</b> <span class="ios-share" aria-hidden="true">⬆︎</span> внизу Safari</li><li>Выбери <b>«На экран Домой»</b></li><li>Нажми <b>«Добавить»</b></li></ol>`
+      ${ios ? `<ol class="install-steps"><li>Нажми <b>«Поделиться»</b> <span class="ios-share" aria-hidden="true">${icon('upload')}</span> внизу Safari</li><li>Выбери <b>«На экран Домой»</b></li><li>Нажми <b>«Добавить»</b></li></ol>`
       : can ? '' : `<ol class="install-steps"><li>Открой меню браузера <b>⋮</b></li><li>Выбери <b>«Установить приложение»</b> или <b>«Добавить на главный экран»</b></li></ol>`}
     </div>`, can ? async () => { closeModal(); window.__installPrompt.prompt(); const r = await window.__installPrompt.userChoice; window.__installPrompt = null; if (r.outcome === 'accepted') toast('Готово! Ищи «Мой день» на главном экране'); } : null,
   '⬇ Установить', `<button type="button" class="btn" data-act="install-later">Позже</button>`);
@@ -220,7 +221,7 @@ function render() {
   if (viewKey !== lastView) { lastView = viewKey; app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter'); clearTimeout(enterT); enterT = setTimeout(() => app.classList.remove('enter'), 1200); }
   setTimeout(maybeInstall, 1500);
   $('#ai-fab').hidden = !store.user;
-  if (!store.user) { app.innerHTML = authView(); $('#nav').hidden = true; closeAI(); return; }
+  if (!store.user) { app.dataset.tab = 'auth'; app.innerHTML = authView(); $('#nav').hidden = true; closeAI(); return; }
   $('#nav').hidden = false;
   const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
   if (ui.tab === 'unis' && !isIelts()) ui.tab = 'today';
@@ -228,6 +229,7 @@ function render() {
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === ui.tab));
   const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
   const y = window.scrollY;
+  app.dataset.tab = ui.tab;
   app.innerHTML = (views[ui.tab] || todayView)();
   window.scrollTo(0, y);
   tick();
@@ -248,7 +250,7 @@ function authView() {
     <div class="auth-logo"><img src="icons/logo-256.png" alt="" width="112" height="112"></div>
     <h1>Мой день</h1>
     <p class="muted center auth-sub">Развивайся каждый день — маленькими шагами к большим целям.</p>
-    <div class="feats"><span>📋 План дня</span><span>⏰ Напоминания</span><span>📈 Прогресс</span></div>
+    <div class="feats"><span>${icon('clipboard')} План дня</span><span>${icon('bell')} Напоминания</span><span>${icon('progress')} Прогресс</span></div>
     ${m !== 'reset' ? `<div class="seg" role="tablist">
       <button class="${m === 'login' ? 'on' : ''}" data-act="auth-mode" data-mode="login">Вход</button>
       <button class="${m === 'signup' ? 'on' : ''}" data-act="auth-mode" data-mode="signup">Регистрация</button></div>` : ''}
@@ -312,7 +314,7 @@ function todayView() {
   if (isToday && st.broken) banner = `<div class="banner warm">Два дня пропуска — это не провал. Провал — бросить на неделю. <b>Начни сегодня с 5 минут.</b></div>`;
   else if (isToday && st.missedYesterday) banner = `<div class="banner warm">Вчера пропуск — ничего страшного. Главное правило: не два дня подряд. <b>Вернись сегодня 💪</b></div>`;
 
-  const topCard = plan.top.length ? `<div class="card"><h3>🎯 3 задачи на сегодня</h3>${plan.top.map(s => stepRow(date, s)).join('')}</div>` : '';
+  const topCard = plan.top.length ? `<div class="card"><h3 class="h-ic">${icon('target')} 3 задачи на сегодня</h3>${plan.top.map(s => stepRow(date, s)).join('')}</div>` : '';
 
   const timeline = plan.items.map((it, i) => {
     const s = it.block.start_time, e = it.block.end_time;
@@ -327,12 +329,12 @@ function todayView() {
         <button class="blk-head" data-act="toggle-block" data-key="${esc(`${date}|${it.block.id}`)}" data-cur="${isCur ? 1 : ''}" aria-expanded="${open}">
           <span class="blk-title">${esc(it.title)}</span>
           ${it.steps.length ? `<span class="pill ${allDone ? 'ok' : ''}">${doneN}/${it.steps.length}</span>` : ''}
-          ${it.steps.length ? `<span class="chev">${open ? '▾' : '▸'}</span>` : ''}
+          ${it.steps.length ? `<span class="chev ${open ? 'open' : ''}">${icon('chevD')}</span>` : ''}
         </button>
         ${isCur ? `<div class="blk-progress"><i style="width:${progress}%"></i></div>` : ''}
         ${it.note ? `<div class="blk-note">${esc(it.note)}</div>` : ''}
         ${open && it.steps.length ? `<div class="steps">${it.steps.map(st2 => stepRow(date, st2)).join('')}
-          ${['ielts', 'code', 'mind', 'uni', 'books'].includes(it.area) ? `<button class="btn small ghost" data-act="timer-start" data-area="${it.area}" data-label="${esc(it.title)}">🍅 Помидорка 25/5</button>` : ''}
+          ${['ielts', 'code', 'mind', 'uni', 'books'].includes(it.area) ? `<button class="btn small ghost" data-act="timer-start" data-area="${it.area}" data-label="${esc(it.title)}">${icon('timer')} Помидорка 25/5</button>` : ''}
         </div>` : ''}
       </div></div>`;
   }).join('');
@@ -340,30 +342,33 @@ function todayView() {
   const nowLine = isToday ? `<div class="muted small center">Сейчас ${String(Math.floor(now.minutes / 60)).padStart(2, '0')}:${String(now.minutes % 60).padStart(2, '0')} (Душанбе)</div>` : '';
 
   return `<header class="top">
-      <div class="row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">‹</button>
+      <div class="row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">${icon('chevL')}</button>
       <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div>${isIelts() ? `<div class="muted small">${esc(PHASE_LABEL(date))}</div>` : ''}</div>
-      <button class="icon-btn" data-act="day-next" aria-label="Следующий день">›</button></div>
+      <button class="icon-btn" data-act="day-next" aria-label="Следующий день">${icon('chevR')}</button></div>
       ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : ''}
     </header>
-    ${isToday && name ? `<p class="hello">Привет, ${esc(name)}! ${plan.ratio >= 1 ? 'День закрыт полностью — ты молодец 🌟' : plan.ratio >= 0.5 ? 'Половина дня уже сделана 👏' : 'Шаг за шагом — начни с 5 минут.'}</p>` : ''}
-    <div class="stats3">
+    <div class="tgrid"><div class="tmain">
+    <div class="o1">${isToday && name ? `<p class="hello">Привет, ${esc(name)}! ${plan.ratio >= 1 ? 'День закрыт полностью — ты молодец 🌟' : plan.ratio >= 0.5 ? 'Половина дня уже сделана 👏' : 'Шаг за шагом — начни с 5 минут.'}</p>` : ''}</div>
+    <div class="o2"><div class="stats3">
       <div class="stat"><div class="ring" style="--p:${plan.ratio}"><span>${pct(plan.ratio)}</span></div><div class="muted small">день</div></div>
-      <div class="stat"><div class="big">🔥 ${st.streak}</div><div class="muted small">дней подряд</div></div>
+      <div class="stat"><div class="big fl">${icon('flame')} ${st.streak}</div><div class="muted small">дней подряд</div></div>
       ${isIelts() ? `<div class="stat"><div class="big">${examLeft > 0 ? examLeft : '✓'}</div><div class="muted small">${examLeft > 0 ? 'дн. до 10 января' : 'цель 10 января'}</div></div>`
     : `<div class="stat"><div class="big">${plan.done}/${plan.total}</div><div class="muted small">шагов сделано</div></div>`}
-    </div>
-    ${overrideBanner(date)}${banner}${nowCard}${topCard}
-    ${remCard(date, plan)}
-    ${isIelts() && date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}
-    ${nowLine}
-    <section class="timeline">${timeline || emptyDay(date)}</section>
-    ${journalCard(date, now)}
-    <div class="muted small center pad">${syncBadge()}</div>`;
+    </div></div>
+    <div class="o3">${overrideBanner(date)}</div><div class="o4">${banner}</div>
+    <div class="o9">${nowLine}</div>
+    <section class="timeline o10">${timeline || emptyDay(date)}</section>
+    </div><aside class="tside">
+    <div class="o5">${nowCard}</div><div class="o6">${topCard}</div><div class="o7">${remCard(date, plan)}</div>
+    <div class="o8">${isIelts() && date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}</div>
+    <div class="o11">${journalCard(date, now)}</div>
+    <div class="muted small center pad o12">${syncBadge()}</div>
+    </aside></div>`;
 }
 
 function overrideBanner(date) {
   const ov = overrideFor(date); if (!ov) return '';
-  return `<div class="card ov-card ${ov.mode}"><div class="row gap"><span class="ov-ico">${ov.mode === 'off' ? '🌴' : '✏️'}</span>
+  return `<div class="card ov-card ${ov.mode}"><div class="row gap"><span class="ov-ico">${icon(ov.mode === 'off' ? 'palm' : 'pencilLine')}</span>
     <div class="grow"><b>${ov.mode === 'off' ? 'День отдыха' : 'Особое расписание на этот день'}</b>${ov.note ? `<div class="small">${esc(ov.note)}</div>` : ''}
     ${ov.mode === 'off' ? '<div class="small muted">Серия дней не прервётся. Отдохни и возвращайся завтра 💙</div>' : ''}</div></div>
     <button class="btn small" data-act="ov-clear" data-date="${date}">Вернуть обычный распорядок</button></div>`;
@@ -373,16 +378,16 @@ function emptyDay(date) {
   if (overrideFor(date)?.mode === 'off') return '';
   const dt = { weekday: 'будни', saturday: 'субботу', sunday: 'воскресенье' }[dayType(date)];
   return `<div class="card center empty">
-    <div class="empty-ico">🗓️</div>
+    <div class="empty-ico">${icon('calendar')}</div>
     <h3>Создай свой день</h3>
     <p class="muted small">Добавь блоки распорядка на ${dt}: время, название и шаги с галочками. Например: «07:00–07:30 Зарядка», «16:00–17:30 Учёба».</p>
-    <div class="row gap wrap" style="justify-content:center"><button class="btn primary" data-act="block-new" data-dt="${dayType(date)}">+ Добавить блок</button>
-    <button class="btn" data-act="rem-new">⏰ Напоминание</button></div>
+    <div class="row gap wrap" style="justify-content:center"><button class="btn primary" data-act="block-new" data-dt="${dayType(date)}">${icon('plus')} Добавить блок</button>
+    <button class="btn" data-act="rem-new">${icon('bell')} Напоминание</button></div>
   </div>`;
 }
 
 function remCard(date, plan) {
-  const head = `<div class="row"><h3 class="grow">⏰ Напоминания</h3><button class="btn small" data-act="rem-new">+ Добавить</button></div>`;
+  const head = `<div class="row"><h3 class="grow h-ic">${icon('bell')} Напоминания</h3><button class="btn small" data-act="rem-new">${icon('plus')} Добавить</button></div>`;
   if (!plan.rems.length) return isIelts() ? '' : `<div class="card slim">${head}<p class="muted small">Напоминаний на этот день нет.</p></div>`;
   return `<div class="card">${head}${plan.rems.map(s => stepRow(date, s, `data-rem="${s.rem.id}"`)).join('')}</div>`;
 }
@@ -394,7 +399,7 @@ function stepRow(date, s, extra = '') {
     <span class="box" aria-hidden="true"></span>
     <span class="step-t">${esc(s.t)}</span>
     ${s.min ? `<span class="step-min">${s.min} мин</span>` : ''}
-    ${extra ? `<button class="icon-btn sm" data-act="rem-edit" ${extra.replace('data-rem', 'data-id')} aria-label="Изменить">✎</button>` : ''}
+    ${extra ? `<button class="icon-btn sm" data-act="rem-edit" ${extra.replace('data-rem', 'data-id')} aria-label="Изменить">${icon('edit')}</button>` : ''}
   </label>`;
 }
 
@@ -403,7 +408,7 @@ function journalCard(date, now) {
   const open = ui.journalOpen || (date === now.date && now.minutes >= 21 * 60) || date < now.date && !j.went_well;
   const g = j.gratitude || [], t = j.tomorrow || [];
   return `<div class="card">
-    <button class="blk-head" data-act="journal-toggle"><span class="blk-title">🌙 Вечер: дневник и 3 задачи на завтра</span>${j.updated_at ? '<span class="pill ok">✓</span>' : ''}<span class="chev">${open ? '▾' : '▸'}</span></button>
+    <button class="blk-head" data-act="journal-toggle"><span class="blk-title h-ic">${icon('moon')} Вечер: дневник и 3 задачи на завтра</span>${j.updated_at ? '<span class="pill ok">✓</span>' : ''}<span class="chev ${open ? 'open' : ''}">${icon('chevD')}</span></button>
     ${open ? `<form id="journal-form" class="form" data-date="${date}">
       <label>Что получилось сегодня?<textarea name="went_well" rows="2">${esc(j.went_well)}</textarea></label>
       <label>Что не получилось и почему?<textarea name="went_bad" rows="2">${esc(j.went_bad)}</textarea></label>
@@ -444,12 +449,12 @@ function progressView() {
       <div class="tile"><div class="big">${pct(dayPlan(t).ratio)}</div><div class="muted small">сегодня</div></div>
       <div class="tile"><div class="big">${pct(weekR)}</div><div class="muted small">неделя</div></div>
       <div class="tile"><div class="big">${pct(monthR)}</div><div class="muted small">месяц</div></div>
-      <div class="tile"><div class="big">🔥 ${st.streak}</div><div class="muted small">серия</div></div>
+      <div class="tile"><div class="big fl">${icon('flame')} ${st.streak}</div><div class="muted small">серия</div></div>
     </div>
     <p class="muted small">День засчитывается, если сделано ≥ 50% шагов. Пропустить 1 день можно — серия не обнулится. 2 подряд нельзя.</p>
     <div class="card"><h3>Последние 14 дней</h3><div class="strip">${strip}</div></div>
     <div class="card"><h3>Часы за неделю</h3>${bars}<p class="muted small">Помидорок за неделю: ${poms.length} (${(poms.reduce((s, p) => s + p.minutes, 0) / 60).toFixed(1)} ч)</p></div>
-    ${isIelts() ? `<div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">+ Балл</button></div>
+    ${isIelts() ? `<div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">${icon('plus')} Балл</button></div>
       ${mockChart()}
       <div class="mock-list">${store.data.mock_tests.slice().sort((a, b) => b.date.localeCompare(a.date)).map(m => `<button class="mock-row" data-act="mock-edit" data-id="${m.id}"><span>${humanDate(m.date).split(',')[0]}</span><span>L ${m.listening ?? '–'} · R ${m.reading ?? '–'} · W ${m.writing ?? '–'} · S ${m.speaking ?? '–'}</span><b>${overall(m) ?? '–'}</b></button>`).join('') || '<p class="muted small">Внеси баллы после субботнего теста — тут появится график.</p>'}</div>
     </div>
@@ -526,14 +531,14 @@ function planView() {
     </div>
     <div class="card"><h3>6 месяцев</h3>
       ${SIX_MONTHS.map((m, i) => `<details class="month ${i === curMonth ? 'cur' : ''}" ${i === curMonth ? 'open' : ''}><summary><b>${m.m}</b> — ${esc(m.main)}</summary>
-        <div class="kv"><span>💻 Программирование</span><span>${esc(m.code)}</span><span>🎓 Университеты</span><span>${esc(m.uni)}</span><span>📚 Книги</span><span>${esc(m.books)}</span></div></details>`).join('')}
+        <div class="kv"><span>${icon('code', 'sm')} Программирование</span><span>${esc(m.code)}</span><span>${icon('unis', 'sm')} Университеты</span><span>${esc(m.uni)}</span><span>${icon('book', 'sm')} Книги</span><span>${esc(m.books)}</span></div></details>`).join('')}
       <p class="muted small">Если 10 января будет ниже 6.5 — это не конец: в феврале ещё одна попытка, а часть вузов принимает и 6.0.</p>
     </div>` : ''}
-    <div class="card"><div class="row"><h3 class="grow">Мои навыки</h3><button class="btn small primary" data-act="skill-new">+ Новый навык</button></div>
+    <div class="card"><div class="row"><h3 class="grow">Мои навыки</h3><button class="btn small primary" data-act="skill-new">${icon('plus')} Новый навык</button></div>
       ${skills.length ? skills.map(s => { const d = diffDays(t, s.start_date); const total = (s.plan?.days || s.months * 30); const h = Math.max(0, Math.min(d, total)) * s.daily_minutes / 60;
     return `<div class="skill"><div class="grow"><b>${esc(s.name)}</b><div class="muted small">${s.months} мес · ${s.daily_minutes} мин/день · ~${h.toFixed(1)} ч практики${h < 20 ? ` (до 20 ч осталось ${(20 - h).toFixed(1)})` : ' ✓ 20 часов пройдено'}</div>
       <div class="bar"><i style="width:${Math.min(100, (Math.max(0, d) / total) * 100)}%"></i></div></div>
-      <button class="icon-btn" data-act="skill-del" data-id="${s.id}" aria-label="Удалить навык">🗑</button></div>`; }).join('') : '<p class="muted small">Добавь навык (например, «рисование» или «публичные выступления») — приложение построит план и добавит блок в твой день.</p>'}
+      <button class="icon-btn" data-act="skill-del" data-id="${s.id}" aria-label="Удалить навык">${icon('trash')}</button></div>`; }).join('') : '<p class="muted small">Добавь навык (например, «рисование» или «публичные выступления») — приложение построит план и добавит блок в твой день.</p>'}
     </div>
     <div class="card"><h3>Как учиться чему угодно</h3>
       <ol class="method">${LEARN_METHOD.map(x => `<li><b>${esc(x.t)}</b><p>${esc(x.d)}</p></li>`).join('')}</ol>
@@ -552,18 +557,18 @@ function planView() {
 }
 
 // ---------- Вузы ----------
-const CAT = { dream: '🌟 Мечта', real: '🎯 Реально', safe: '🛟 Надёжно' };
+const CAT = { dream: 'Мечта', real: 'Реально', safe: 'Надёжно' };
 const STATUS = { not_started: 'Не начато', collecting: 'Собираю документы', submitted: 'Подано', answer: 'Есть ответ' };
 function unisView() {
   const t = today();
   const list = store.data.universities.filter(u => ui.uniFilter === 'all' || u.category === ui.uniFilter).sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
   const counts = Object.fromEntries(Object.keys(CAT).map(k => [k, store.data.universities.filter(u => u.category === k).length]));
-  return `<header class="top"><div class="row"><h1 class="grow">Университеты</h1><button class="btn small primary" data-act="uni-new">+ Добавить</button></div></header>
+  return `<header class="top"><div class="row"><h1 class="grow">Университеты</h1><button class="btn small primary" data-act="uni-new">${icon('plus')} Добавить</button></div></header>
     <p class="muted small">Цель: 5–8 заявок — 2 «мечта», 3–4 «реально», 2 «надёжно». Подходит, если закрывает главные три: CS, бесплатно, на английском.</p>
     <div class="seg">${[['all', 'Все'], ...Object.entries(CAT)].map(([k, v]) => `<button class="${ui.uniFilter === k ? 'on' : ''}" data-act="uni-filter" data-f="${k}">${v}${k !== 'all' ? ` ${counts[k]}` : ''}</button>`).join('')}</div>
     ${list.map(u => { const left = u.deadline ? diffDays(u.deadline, t) : null;
     return `<button class="card uni" data-act="uni-edit" data-id="${u.id}">
-      <div class="row"><b class="grow">${esc(u.name)}</b><span class="pill">${CAT[u.category] || ''}</span></div>
+      <div class="row"><b class="grow">${esc(u.name)}</b><span class="pill cat-${u.category}">${icon('star', 'sm')} ${CAT[u.category] || ''}</span></div>
       <div class="muted small">${esc([u.country, u.scholarship].filter(Boolean).join(' · '))}</div>
       <div class="row gap small"><span class="pill st-${u.docs_status}">${STATUS[u.docs_status] || ''}</span>${u.deadline ? `<span class="${left !== null && left < 14 && left >= 0 ? 'hot' : 'muted'}">дедлайн ${humanDate(u.deadline).split(',')[0]}${left >= 0 ? ` · ${left} дн.` : ' · прошёл'}</span>` : '<span class="muted">дедлайн не указан</span>'}</div>
     </button>`; }).join('') || '<div class="card"><p class="muted">Пока пусто. Добавь первые вузы в субботу, в блоке «Вузы и гранты».</p></div>'}
@@ -595,25 +600,25 @@ function settingsView() {
   return `<header class="top"><h1>Настройки</h1></header>
     <div class="card"><form id="profile-form" class="form"><label>Name<input name="name" value="${esc(p.name)}" placeholder="Name" autocomplete="nickname"></label><button class="btn small" type="submit">Сохранить</button></form>
       <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
-    <div class="card"><h3>Тема</h3><div class="seg">${[['light', '☀️ Светлая'], ['dark', '🌙 Тёмная'], ['system', 'Авто']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
-    <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">+ Блок</button></div>
+    <div class="card"><h3>Тема</h3><div class="seg">${[['light', 'sunSmall', 'Светлая'], ['dark', 'moon', 'Тёмная'], ['system', 'auto', 'Авто']].map(([k, ic, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></div>
+    <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">${icon('plus')} Блок</button></div>
       <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
       ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(isIelts() ? (KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : '')) : (b.kind?.startsWith('skill:') ? 'Навык' : `${(b.steps_text || '').split('\n').filter(Boolean).length} шаг.`))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
       ${isIelts() ? '<button class="link small" data-act="schedule-reset">Вернуть распорядок по умолчанию</button>' : ''}
     </div>
-    <div class="card"><div class="row"><h3 class="grow">⏰ Напоминания</h3><button class="btn small primary" data-act="rem-new">+ Добавить</button></div>
+    <div class="card"><div class="row"><h3 class="grow h-ic">${icon('bell')} Напоминания</h3><button class="btn small primary" data-act="rem-new">${icon('plus')} Добавить</button></div>
       ${store.data.reminders.slice().sort((a, b) => a.time.localeCompare(b.time)).map(r => `<button class="sched-row" data-act="rem-edit" data-id="${r.id}" style="--ac:var(--accent)"><span class="mono">${esc(r.time)}</span><span class="grow">${esc(r.title)}</span><span class="muted small">${esc(repeatLabel(r))}</span></button>`).join('') || '<p class="muted small">Пока нет. Добавь, например: «07:00 Выпить воду» каждый день.</p>'}
-      <p class="muted small">Уведомление придёт, когда приложение открыто или свёрнуто. Чтобы напоминание сработало даже при закрытом приложении, нажми в нём «📅 В календарь телефона».</p>
-      ${'Notification' in window && Notification.permission !== 'granted' ? '<button class="btn small" data-act="notif-allow">🔔 Разрешить уведомления</button>' : ''}
+      <p class="muted small">Уведомление придёт, когда приложение открыто или свёрнуто. Чтобы напоминание сработало даже при закрытом приложении, нажми в нём «В календарь телефона».</p>
+      ${'Notification' in window && Notification.permission !== 'granted' ? `<button class="btn small" data-act="notif-allow">${icon('bell')} Разрешить уведомления</button>` : ''}
     </div>
     <div class="card"><h3>Данные</h3>
       <p class="small">Всё хранится в Supabase и доступно с любого телефона после входа. ${syncBadge()}</p>
-      <div class="row gap wrap"><button class="btn small" data-act="sync-now">↻ Синхронизировать</button><button class="btn small" data-act="export">⬇ Экспорт JSON</button><label class="btn small">⬆ Импорт JSON<input type="file" accept="application/json,.json" id="import-file" hidden></label></div>
+      <div class="row gap wrap"><button class="btn small" data-act="sync-now">${icon('refresh')} Синхронизировать</button><button class="btn small" data-act="export">${icon('download')} Экспорт JSON</button><label class="btn small">${icon('upload')} Импорт JSON<input type="file" accept="application/json,.json" id="import-file" hidden></label></div>
     </div>
     <div class="card"><h3>Установить на телефон</h3>
       <p class="small"><b>Android (Chrome):</b> меню ⋮ → «Добавить на главный экран».<br><b>iPhone (Safari):</b> кнопка «Поделиться» → «На экран Домой».</p>
-      ${isStandalone() ? '<p class="small">✓ Приложение уже установлено.</p>' : '<button class="btn small primary" data-act="install">⬇ Установить приложение</button>'}</div>
-    <button class="btn wide danger" data-act="logout">Выйти из аккаунта</button>
+      ${isStandalone() ? '<p class="small">✓ Приложение уже установлено.</p>' : `<button class="btn small primary" data-act="install">${icon('phone')} Установить приложение</button>`}</div>
+    <button class="btn wide danger" data-act="logout">${icon('logout')} Выйти из аккаунта</button>
     <p class="muted small center pad">Мой день · v${window.APP_VERSION || ''}</p>`;
 }
 
@@ -740,7 +745,7 @@ document.addEventListener('click', async e => {
         else { row.date = null; row.days = [0, 1, 2, 3, 4, 5, 6].filter(d => fd.get('d' + d)); if (!row.days.length) return toast('Выбери дни'); }
         if (!row.title) return;
         save('reminders', row); closeModal(); askNotify(); toast('Напоминание сохранено');
-      }, 'Сохранить', `${r.id ? `<button type="button" class="btn danger small" data-act="rem-del" data-id="${r.id}">Удалить</button><button type="button" class="btn small" data-act="rem-ics" data-id="${r.id}">📅 В календарь телефона</button>` : ''}`);
+      }, 'Сохранить', `${r.id ? `<button type="button" class="btn danger small" data-act="rem-del" data-id="${r.id}">Удалить</button><button type="button" class="btn small" data-act="rem-ics" data-id="${r.id}">${icon('calendar')} В календарь телефона</button>` : ''}`);
       break;
     }
     case 'rem-del': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r && confirm(`Удалить «${r.title}»?`)) { remove('reminders', r); closeModal(); } break; }
@@ -793,6 +798,7 @@ document.addEventListener('submit', e => {
   if (f.id === 'profile-form') { save('profiles', { ...profile(), id: store.user.id, name: fd.get('name') }); toast('Сохранено'); }
 });
 
+document.querySelectorAll('[data-ic]').forEach(el => { el.innerHTML = icon(el.dataset.ic); });
 document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => {
   if (ui.tab === b.dataset.tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
   const app = $('#app'); app.classList.add('leave');
@@ -848,25 +854,26 @@ function closeAI() {
 }
 function aiLimitText() {
   const s = ai.status; if (!s) return '';
-  if (s.owner) return '∞ без лимита';
-  if (s.limit != null) return `осталось ${Math.max(0, s.limit - (s.used || 0))} из ${s.limit} сегодня`;
+  const who = store.user?.email ? ` · ${store.user.email}` : '';
+  if (s.owner) return '∞ без лимита' + who;
+  if (s.limit != null) return `осталось ${Math.max(0, s.limit - (s.used || 0))} из ${s.limit} сегодня${who}`;
   return '';
 }
 function renderAI() {
   const el = $('#ai'); if (!el || el.hidden) return;
   const md = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
-  el.innerHTML = `<div class="ai-head"><div class="ai-av">✨</div><div class="grow"><b>Помощник</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
-      <button class="icon-btn" data-act="ai-clear" aria-label="Очистить память" title="Очистить память">🧹</button>
-      <button class="icon-btn" data-act="ai-close" aria-label="Закрыть">✕</button></div>
+  el.innerHTML = `<div class="ai-head"><div class="ai-av">${icon('sparkles')}</div><div class="grow"><b>Помощник</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
+      <button class="icon-btn" data-act="ai-clear" aria-label="Очистить память" title="Очистить память">${icon('eraser')}</button>
+      <button class="icon-btn" data-act="ai-close" aria-label="Закрыть">${icon('x')}</button></div>
     <div class="ai-list" id="ai-list">
-      ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">✨</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания и прогресс и могу их менять. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
-      ${ai.msgs.map(m => `<div class="msg ${m.role}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>✓ ${esc(a)}</li>`).join('')}</ul>` : ''}</div>`).join('')}
+      ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания и прогресс и могу их менять. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
+      ${ai.msgs.map(m => `<div class="msg ${m.role}">${md(m.content)}${m.actions?.length ? `<ul class="acts">${m.actions.map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}</ul>` : ''}</div>`).join('')}
       ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
     ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
     <form id="ai-form" class="ai-form"><textarea id="ai-q" name="q" rows="1" placeholder="${navigator.onLine ? 'Напиши или скажи…' : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
-      ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">🎤</button>` : ''}
-      <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">➤</button></form>`;
+      ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">${icon('mic')}</button>` : ''}
+      <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">${icon('send')}</button></form>`;
   const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
   const ta = $('#ai-q');
   ta?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
@@ -943,7 +950,13 @@ function downloadICS(r) {
 
 // Обновляем «Сегодня» раз в минуту (текущий блок и минуты)
 setInterval(() => { if (store.user && ui.tab === 'today' && !document.querySelector('#app :focus') && $('#modal').hidden) { planCache.clear(); render(); } }, 60000);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && store.user) { pull(); } });
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+  if (!store.user) return;
+  if (hiddenAt && Date.now() - hiddenAt > 30 * 60000 && !ai.open) { ui.tab = 'today'; ui.date = null; render(); window.scrollTo(0, 0); }
+  pull();
+});
 
 // ---------- Старт ----------
 // Важно: внутри onAuthStateChange нельзя ждать запросы Supabase (будет взаимная блокировка),

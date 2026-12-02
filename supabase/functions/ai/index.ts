@@ -9,6 +9,31 @@ const ANON = Deno.env.get('SUPABASE_ANON_KEY')!;
 const SERVICE = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const GEMINI_KEY = Deno.env.get('GEMINI_API_KEY');
 const MODEL = Deno.env.get('GEMINI_MODEL') || 'gemini-4-hydrogen';
+// Если основная модель перегружена или недоступна — пробуем запасные по очереди
+const FALLBACKS = (Deno.env.get('GEMINI_FALLBACKS') || 'gemini-3.7-flash,gemini-3.5-flash,gemini-flash-latest').split(',').map(x => x.trim()).filter(Boolean);
+const MODELS = [MODEL, ...FALLBACKS.filter(m => m !== MODEL)];
+
+// deno-lint-ignore no-explicit-any
+async function gemini(payload: unknown): Promise<{ data: any; model: string }> {
+  let lastErr = '';
+  for (const m of MODELS) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY! }, body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) return { data, model: m };
+      lastErr = data?.error?.message || `Gemini ${res.status}`;
+      const busy = [429, 500, 503, 504].includes(res.status) || /high demand|overloaded|unavailable/i.test(lastErr);
+      const missing = res.status === 404 || /not found|not supported/i.test(lastErr);
+      if (res.status === 400 && !missing) throw new Error(lastErr); // ошибка запроса/ключа — запасные не помогут
+      if (missing) break;                                            // такой модели нет — следующая
+      if (busy && attempt === 0) { await new Promise(r => setTimeout(r, 900)); continue; } // одна повторная попытка
+      break;
+    }
+  }
+  throw new Error(lastErr);
+}
 const DAILY_LIMIT = Number(Deno.env.get('AI_DAILY_LIMIT') || 10);
 const TZ = 'Asia/Dushanbe';
 
@@ -151,7 +176,7 @@ Deno.serve(async req => {
   const used = usage.data?.count || 0;
   const limit = owner ? null : DAILY_LIMIT;
 
-  if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY });
+  if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY, email: user.email });
   if (!GEMINI_KEY) return json({ error: 'no_key', owner, used, limit }, 503);
   const message = String(body.message || '').trim().slice(0, 2000);
   if (!message) return json({ error: 'empty' }, 400);
@@ -204,15 +229,11 @@ ${body.context ? `План на сегодня и завтра, как его в
   const contents: any[] = (hist.data || []).reverse().map((m: { role: string; content: string }) => ({ role: m.role, parts: [{ text: m.content }] }));
   contents.push({ role: 'user', parts: [{ text: message }] });
 
-  const actions: string[] = []; let reply = '';
+  const actions: string[] = []; let reply = ''; let usedModel = MODEL;
   try {
     for (let round = 0; round < 6; round++) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
-        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.6, maxOutputTokens: 1500 } }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error?.message || `Gemini ${res.status}`);
+      const { data, model } = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.6, maxOutputTokens: 1500 } });
+      usedModel = model;
       const content = data.candidates?.[0]?.content;
       if (!content?.parts) { reply = 'Не получилось ответить, попробуй переформулировать.'; break; }
       contents.push(content); // целиком, вместе с подписями мыслей модели
@@ -237,5 +258,5 @@ ${body.context ? `План на сегодня и завтра, как его в
   if (!reply) reply = actions.length ? 'Готово ✅' : 'Хм, не уверен, что понял. Можешь сказать иначе?';
 
   await db.from('ai_messages').insert([{ user_id: user.id, role: 'user', content: message }, { user_id: user.id, role: 'model', content: reply }]);
-  return json({ reply, actions, changed: actions.length > 0, owner, used: used + 1, limit });
+  return json({ reply, actions, changed: actions.length > 0, owner, used: used + 1, limit, model: usedModel });
 });
