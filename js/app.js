@@ -454,7 +454,11 @@ function todayView() {
       <div class="row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">${icon('chevL')}</button>
       <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div>${isIelts() ? `<div class="muted small">${esc(PHASE_LABEL(date))}</div>` : ''}</div>
       <button class="icon-btn" data-act="day-next" aria-label="Следующий день">${icon('chevR')}</button></div>
-      ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : `<div class="row gap wrap head-actions"><button class="letter-btn" data-act="letter-day">${icon('mail')} Письмо на сегодня</button><button class="letter-btn" data-act="task-new">${icon('plus')} Дело</button><button class="letter-btn ${plan.light ? 'on' : ''}" data-act="light-day">${icon('auto')} ${plan.light ? 'Минимум включён' : 'Тяжёлый день?'}</button></div>`}
+      ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : `<div class="quick">
+        <button class="qa" data-act="letter-day"><span class="qa-ic">${icon('mail')}</span><span class="qa-t">Письмо</span></button>
+        <button class="qa" data-act="task-new"><span class="qa-ic">${icon('plus')}</span><span class="qa-t">Дело</span></button>
+        <button class="qa ${plan.light ? 'on' : ''}" data-act="light-day"><span class="qa-ic">${icon('auto')}</span><span class="qa-t">${plan.light ? 'Минимум ✓' : 'Минимум'}</span></button>
+      </div>`}
     </header>
     <div class="tgrid"><div class="tmain">
     <div class="o1">${isToday && name ? `<p class="hello">Привет, ${esc(name)}! ${plan.ratio >= 1 ? 'День закрыт полностью — ты молодец 🌟' : plan.ratio >= 0.5 ? 'Половина дня уже сделана 👏' : 'Шаг за шагом — начни с 5 минут.'}</p>` : ''}</div>
@@ -576,7 +580,7 @@ function statsView() {
       ${mockChart()}
       <div class="mock-list">${store.data.mock_tests.slice().sort((a, b) => b.date.localeCompare(a.date)).map(m => `<button class="mock-row" data-act="mock-edit" data-id="${m.id}"><span>${humanDate(m.date).split(',')[0]}</span><span>L ${m.listening ?? '–'} · R ${m.reading ?? '–'} · W ${m.writing ?? '–'} · S ${m.speaking ?? '–'}</span><b>${overall(m) ?? '–'}</b></button>`).join('') || '<p class="muted small">Внеси баллы после субботнего теста — тут появится график.</p>'}</div>
     </div>
-    <div class="card"><h3>Мандала 9×9</h3><p class="muted small">Клетки закрашиваются, когда делаешь связанные шаги. Нажми на клетку, чтобы увидеть её и отметить вручную.</p>${mandalaGrid()}</div>` : ''}
+    <div class="card"><h3>Мандала 9×9</h3><p class="muted small">Клетки закрашиваются, когда делаешь связанные шаги. <span class="only-phone">Нажми на направление — откроются его 8 действий.</span><span class="only-wide">Нажми на клетку, чтобы отметить вручную.</span></p>${mandalaGrid()}</div>` : ''}
     <div class="card"><h3>Обзор недели</h3>
       <form id="review-form" class="form" data-week="${mon}">
         <div class="row gap"><div class="tile grow"><div class="big">${daysDone}/5</div><div class="muted small">будних дней</div></div>${isIelts() ? `<div class="tile grow"><div class="big">${lastMock ?? '–'}</div><div class="muted small">пробник</div></div>` : ''}</div>
@@ -613,29 +617,52 @@ function mockChart() {
 function mandalaCounts() {
   const c = {}; store.data.checks.forEach(k => { if (k.done && k.mandala) c[k.mandala] = (c[k.mandala] || 0) + 1; }); return c;
 }
+const MANDALA_SHORT = { L: 'List', R: 'Read', W: 'Writ', S: 'Speak', M: 'Пам', B: 'Тело', U: 'Ум', D: 'Дисц' };
+const MANDALA_HINT = {
+  L: 'Слушание: каждый день секция и разбор ошибок', R: 'Чтение: текст с таймером и стратегии', W: 'Письмо: эссе, шаблоны и проверка', S: 'Речь: запись, карточки Part 2, разговор',
+  M: 'Память: Anki, пересказ, сон', B: 'Тело: спорт, сон, вода', U: 'Ум и психика: пауза, дневник, благодарность', D: 'Дисциплина: телефон, 3 задачи, обзор недели',
+};
+const mLevel = n => n >= 15 ? 4 : n >= 7 ? 3 : n >= 3 ? 2 : n >= 1 ? 1 : 0;
 function mandalaGrid() {
   const cnt = mandalaCounts();
   const pos = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 2], [2, 0], [2, 1], [2, 2]]; // 8 мест вокруг центра
-  const level = n => n >= 15 ? 4 : n >= 7 ? 3 : n >= 3 ? 2 : n >= 1 ? 1 : 0;
-  const cells = [];
-  for (let R = 0; R < 9; R++) for (let C = 0; C < 9; C++) {
-    const br = Math.floor(R / 3), bc = Math.floor(C / 3), r = R % 3, c = C % 3;
-    const isCenterBlock = br === 1 && bc === 1, isCenter = r === 1 && c === 1;
-    let html;
-    if (isCenterBlock) {
-      if (isCenter) html = `<div class="mc goal">${esc(MANDALA_GOAL)}</div>`;
-      else { const d = MANDALA[pos.findIndex(p => p[0] === r && p[1] === c)]; html = `<div class="mc dir">${esc(d.name)}</div>`; }
-    } else {
-      const d = MANDALA[pos.findIndex(p => p[0] === br && p[1] === bc)];
-      if (isCenter) html = `<div class="mc dir">${esc(d.name)}</div>`;
+  const dirAt = (r, c) => MANDALA[pos.findIndex(p => p[0] === r && p[1] === c)];
+  // ---- компьютер: 9 одинаковых блоков 3×3 ----
+  const blocks = [];
+  for (let br = 0; br < 3; br++) for (let bc = 0; bc < 3; bc++) {
+    const cells = [];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+      const center = r === 1 && c === 1;
+      if (br === 1 && bc === 1) cells.push(center ? `<div class="mc goal"><span>${esc(MANDALA_GOAL)}</span></div>` : `<div class="mc dir"><span>${esc(dirAt(r, c).name)}</span></div>`);
       else {
-        const idx = pos.findIndex(p => p[0] === r && p[1] === c) + 1; const id = d.id + idx; const n = cnt[id] || 0;
-        html = `<button class="mc l${level(n)}" data-act="mandala" data-cell="${id}" title="${esc(d.items[idx - 1])}: ${n}">${esc(d.items[idx - 1])}</button>`;
+        const d = dirAt(br, bc);
+        if (center) cells.push(`<div class="mc dir"><span>${esc(d.name)}</span></div>`);
+        else { const idx = pos.findIndex(p => p[0] === r && p[1] === c) + 1; const id = d.id + idx; const n = cnt[id] || 0;
+          cells.push(`<button class="mc l${mLevel(n)}" data-act="mandala" data-cell="${id}" title="${esc(d.items[idx - 1])}: ${n}"><span>${esc(d.items[idx - 1])}</span>${n ? `<i class="mc-n">${n}</i>` : ''}</button>`); }
       }
     }
-    cells.push(html);
+    blocks.push(`<div class="mblock ${br === 1 && bc === 1 ? 'center' : ''}">${cells.join('')}</div>`);
   }
-  return `<div class="mandala">${cells.join('')}</div>`;
+  // ---- телефон: 9 плиток-направлений и список действий выбранного ----
+  const sel = ui.mandalaDir;
+  const tiles = [];
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    if (r === 1 && c === 1) { const tot = Object.values(cnt).reduce((a, b) => a + b, 0); tiles.push(`<div class="mtile goal"><b>Цель</b><span>${esc(MANDALA_GOAL)}</span><i>${tot} отметок</i></div>`); continue; }
+    const d = dirAt(r, c); const touched = d.items.filter((_, i) => cnt[d.id + (i + 1)]).length; const sum = d.items.reduce((a, _, i) => a + (cnt[d.id + (i + 1)] || 0), 0);
+    tiles.push(`<button class="mtile l${mLevel(Math.round(sum / 3))} ${sel === d.id ? 'sel' : ''}" data-act="mandala-dir" data-d="${d.id}"><b>${esc(d.name)}</b><span class="mt-bar"><i style="width:${touched / 8 * 100}%"></i></span><i>${touched}/8 · ${sum}×</i></button>`);
+  }
+  let detail = '';
+  if (sel) {
+    const d = MANDALA.find(x => x.id === sel); const today_ = today();
+    detail = `<div class="mdetail"><div class="row"><b class="grow">${esc(d.name)}</b><button class="icon-btn sm" data-act="mandala-dir" data-d="" aria-label="Закрыть">${icon('x')}</button></div>
+      <p class="small muted">${esc(MANDALA_HINT[d.id])}. Клетка закрашивается сильнее с каждым выполнением: 1, 3, 7, 15 раз. Многие действия отмечаются сами, когда ставишь галочку в шагах дня.</p>
+      ${d.items.map((it, i) => { const id = d.id + (i + 1); const n = cnt[id] || 0; const doneToday = isDone(today_, `mandala:${id}`);
+        return `<div class="mrow"><span class="mdot l${mLevel(n)}"></span><span class="grow">${esc(it)}</span><span class="small muted">${n}×</span>
+          <button class="btn small ${doneToday ? 'primary' : ''}" data-act="mandala-mark" data-cell="${id}">${doneToday ? '✓ Сегодня' : 'Сделал'}</button></div>`; }).join('')}
+    </div>`;
+  }
+  return `<div class="mandala">${blocks.join('')}</div>
+    <div class="mandala-m">${tiles.join('')}</div>${detail}`;
 }
 
 // ---------- План ----------
@@ -742,7 +769,7 @@ function historyView() {
       <button class="hday-head" data-act="hist-day" data-d="${d}" aria-expanded="${open}">
         <div class="hday-date"><b>${humanDate(d).split(',')[0]}</b><span class="small muted">${DOW_SHORT[parseD(d).getUTCDay()]} · день ${diffDays(d, start) + 1}</span></div>
         <span class="hst ${cls}">${label}</span>
-        <span class="hbar"><i style="width:${Math.round(p.ratio * 100)}%"></i></span><b class="small">${pct(p.ratio)}</b>
+        <span class="hpbar"><i style="width:${Math.round(p.ratio * 100)}%"></i></span><b class="small">${pct(p.ratio)}</b>
         <span class="chev ${open ? 'open' : ''}">${icon('chevD')}</span></button>
       ${open ? `<div class="hday-body">
         ${showDone ? (done.length ? `<div class="hsec"><div class="hsec-t">${icon('check', 'sm')} Сделано: ${done.length}</div>${(ui.histAll?.has(d) ? done : done.slice(0, 8)).map(c => `<div class="hrow"><span class="htime">${tzTime(c.updated_at)}</span><span>${esc(stepTextFor(d, c.step_key))}</span></div>`).join('')}${done.length > 8 && !ui.histAll?.has(d) ? `<button class="link small" data-act="hist-all" data-d="${d}">Показать все ${done.length}</button>` : ''}</div>`
@@ -882,6 +909,10 @@ document.addEventListener('click', async e => {
     case 'timer-pause': timer.pause(); break;
     case 'timer-stop': timer.stop(); break;
     case 'modal-close': closeModal(); break;
+    case 'mandala-dir': ui.mandalaDir = el.dataset.d || null; render(); if (ui.mandalaDir) setTimeout(() => document.querySelector('.mdetail')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 60); break;
+    case 'mandala-mark': { const cell = el.dataset.cell; const d = today(); const key = `mandala:${cell}`; const done = isDone(d, key);
+      save('checks', { date: d, step_key: key, done: !done, area: 'mind', minutes: 0, mandala: cell });
+      if (!done) { const r = el.getBoundingClientRect(); burst(r.left + r.width / 2, r.top + r.height / 2); toast('Отмечено в мандале ✨'); } break; }
     case 'mandala': {
       const cell = el.dataset.cell; const d = today(); const key = `mandala:${cell}`; const done = isDone(d, key);
       const n = mandalaCounts()[cell] || 0;
@@ -1061,6 +1092,8 @@ document.addEventListener('change', async e => {
     save('checks', { date, step_key: key, done: el.checked, area: area || null, minutes: Number(min) || 0, mandala: m || null });
     if (el.checked) {
       navigator.vibrate?.(15); const p = dayPlan(date);
+      const box = el.parentElement?.querySelector('.box')?.getBoundingClientRect(); if (box) burst(box.left + box.width / 2, box.top + box.height / 2);
+      if (p.total && p.done === p.total) { confetti(); }
       if (p.total && p.done === p.total) queueLetter({ title: 'День закрыт полностью! 🌟', sub: humanDate(date), icon: 'star', text: 'Ты сделал всё, что запланировал. Это и есть настоящая дисциплина: не ждать настроения, а просто делать. Отдохни сегодня вечером с чистой совестью — ты это заслужил.' });
       else showCheer(area);
       // серия: особое письмо на 3, 7, 14, 21, 30 дней
@@ -1224,7 +1257,7 @@ function renderAI() {
   if (ai.view === 'memory') {
     el.innerHTML = `${head}<div class="ai-side">
       <p class="small muted">Здесь не переписка, а <b>факты о тебе</b>, которые помощник помнит во всех чатах. Переписка — во вкладке «Мои чаты».</p>
-      <button class="btn primary wide" data-act="ai-distill" ${ai.busy ? 'disabled' : ''}>${icon('brain')} ${ai.busy ? 'Читаю твои чаты…' : 'Собрать память из моих чатов'}</button>
+      <button class="btn primary wide" data-act="ai-distill" ${ai.busy ? 'disabled' : ''}>${icon('brain')} ${ai.busy ? 'Читаю твои чаты…' : 'Собрать память из чатов'}</button>
       <form id="mem-form" class="row gap"><input name="fact" placeholder="Например: «Работаю в субботу с 9 до 14»" maxlength="300" required><button class="btn primary" type="submit" aria-label="Добавить">${icon('plus')}</button></form>
       <div class="chat-list">${ai.memory.map(m => `<div class="chat-item mem"><span class="grow">${esc(m.fact)}</span><span class="small muted">${shortDate(m.created_at)}</span>
         <button class="icon-btn sm" data-act="ai-del-mem" data-id="${m.id}" aria-label="Удалить" title="Забыть">${icon('trash')}</button></div>`).join('') || '<p class="muted small center">Пока пусто. Нажми «Собрать память из моих чатов» или скажи помощнику: «Запомни, что я встаю в 6:30».</p>'}</div>
@@ -1360,6 +1393,27 @@ function nextLetter() {
 function closeLetter() {
   const ov = $('#letter'); if (!ov) return;
   ov.classList.add('out'); setTimeout(() => { ov.remove(); letters.showing = false; nextLetter(); }, 280);
+}
+
+// Всплеск частиц у отмеченной галочки и конфетти за большие победы
+function burst(x, y, n = 10) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const colors = ['#5f9bff', '#4fd1a5', '#ffd166', '#ff8ac4', '#b18cff'];
+  for (let i = 0; i < n; i++) {
+    const p = document.createElement('i'); p.className = 'spark';
+    const a = (Math.PI * 2 * i) / n + Math.random() * .5; const d = 26 + Math.random() * 26;
+    p.style.cssText = `left:${x}px;top:${y}px;background:${colors[i % colors.length]};--dx:${Math.cos(a) * d}px;--dy:${Math.sin(a) * d}px`;
+    document.body.appendChild(p); setTimeout(() => p.remove(), 700);
+  }
+}
+function confetti() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const colors = ['#5f9bff', '#4fd1a5', '#ffd166', '#ff8ac4', '#b18cff', '#ffffff'];
+  for (let i = 0; i < 70; i++) {
+    const p = document.createElement('i'); p.className = 'confetti';
+    p.style.cssText = `left:${Math.random() * 100}vw;background:${colors[i % colors.length]};--r:${Math.random() * 720 - 360}deg;--x:${Math.random() * 120 - 60}px;animation-delay:${Math.random() * .4}s;animation-duration:${1.6 + Math.random() * 1.2}s`;
+    document.body.appendChild(p); setTimeout(() => p.remove(), 3400);
+  }
 }
 
 // Маленький конверт за выполненный шаг
