@@ -220,13 +220,19 @@ function render() {
   const viewKey = store.user ? ui.tab : 'auth';
   if (viewKey !== lastView) { lastView = viewKey; app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter'); clearTimeout(enterT); enterT = setTimeout(() => app.classList.remove('enter'), 1200); }
   setTimeout(maybeInstall, 1500);
-  $('#ai-fab').hidden = !store.user;
-  if (!store.user) { app.dataset.tab = 'auth'; app.innerHTML = authView(); $('#nav').hidden = true; closeAI(); return; }
+  if (!store.user) { app.dataset.tab = 'auth'; app.innerHTML = authView(); $('#nav').hidden = true; ai.open = false; return; }
   $('#nav').hidden = false;
   const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
   if (ui.tab === 'unis' && !isIelts()) ui.tab = 'today';
   if (isIelts() && store.loaded && !store.data.schedule_blocks.length && !seeded) { seeded = true; seedSchedule(); return; }
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === ui.tab));
+  if (ui.tab !== 'ai') ai.open = false;
+  if (ui.tab === 'ai') {
+    // раздел помощника не перерисовываем целиком при каждом обновлении данных — чтобы не терять ввод
+    if (app.dataset.tab === 'ai' && $('#ai')) return;
+    app.dataset.tab = 'ai'; app.innerHTML = '<div id="ai" class="ai-panel in-page" aria-label="ИИ-помощник"></div>';
+    openAI(); return;
+  }
   const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
   const y = window.scrollY;
   app.dataset.tab = ui.tab;
@@ -600,6 +606,11 @@ function settingsView() {
   return `<header class="top"><h1>Настройки</h1></header>
     <div class="card"><form id="profile-form" class="form"><label>Name<input name="name" value="${esc(p.name)}" placeholder="Name" autocomplete="nickname"></label><button class="btn small" type="submit">Сохранить</button></form>
       <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
+    <div class="card"><h3 class="h-ic">${icon('sparkles')} Помощник</h3>
+      <label class="small muted" for="settings-model">Модель Gemini (если она занята — автоматически ответит другая)</label>
+      <select id="settings-model" class="mt6">${['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))].map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
+      <div class="row gap wrap mt10"><button class="btn small" data-act="go-ai" data-v="chat">${icon('sparkles')} Открыть чат</button><button class="btn small" data-act="go-ai" data-v="chats">${icon('chats')} Мои чаты</button><button class="btn small" data-act="go-ai" data-v="memory">${icon('brain')} Память</button></div>
+    </div>
     <div class="card"><h3>Тема</h3><div class="seg">${[['light', 'sunSmall', 'Светлая'], ['dark', 'moon', 'Тёмная'], ['system', 'auto', 'Авто']].map(([k, ic, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></div>
     <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">${icon('plus')} Блок</button></div>
       <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
@@ -752,12 +763,11 @@ document.addEventListener('click', async e => {
     case 'rem-ics': { const r = store.data.reminders.find(x => x.id === el.dataset.id); if (r) downloadICS(r); break; }
     case 'notif-allow': askNotify(true); break;
     case 'ov-clear': { const o = overrideFor(el.dataset.date); if (o) { remove('day_overrides', o); toast('Обычный распорядок вернулся'); } break; }
-    case 'ai-open': openAI(); break;
-    case 'ai-close': closeAI(); break;
+    case 'go-ai': ai.pendingView = el.dataset.v || 'chat'; goTab('ai'); break;
     case 'ai-chip': sendAI(el.dataset.q); break;
     case 'ai-mic': toggleMic(); break;
     case 'ai-view': ai.view = el.dataset.v; if (ai.view === 'memory') await loadMemory(); if (ai.view === 'chats') await loadChats(); renderAI(); break;
-    case 'ai-new': setChat(null); ai.msgs = []; ai.view = 'chat'; renderAI(); setTimeout(() => $('#ai-q')?.focus(), 50); break;
+    case 'ai-new': setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat'; renderAI(); setTimeout(() => $('#ai-q')?.focus(), 50); break;
     case 'ai-open-chat': setChat(el.dataset.id); ai.view = 'chat'; ai.msgs = []; renderAI(); await loadMessages(); renderAI(); break;
     case 'ai-pin': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; c.pinned = !c.pinned; await sb.from('ai_chats').update({ pinned: c.pinned }).eq('id', c.id); await loadChats(); renderAI(); toast(c.pinned ? 'Чат закреплён' : 'Чат откреплён'); break; }
     case 'ai-rename': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; const t = prompt('Название чата', c.title); if (t && t.trim()) { await sb.from('ai_chats').update({ title: t.trim().slice(0, 80) }).eq('id', c.id); await loadChats(); renderAI(); } break; }
@@ -775,6 +785,7 @@ document.addEventListener('click', async e => {
 
 document.addEventListener('change', async e => {
   const el = e.target;
+  if (el.id === 'settings-model') { ai.model = el.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); return; }
   if (el.id === 'rem-repeat') { $('#rem-days').hidden = el.value === 'once'; $('#rem-date').hidden = el.value !== 'once'; return; }
   if (el.dataset.act === 'check') {
     const { date, key, area, min, m } = el.dataset;
@@ -806,11 +817,12 @@ document.addEventListener('submit', e => {
 });
 
 document.querySelectorAll('[data-ic]').forEach(el => { el.innerHTML = icon(el.dataset.ic); });
-document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => {
-  if (ui.tab === b.dataset.tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+function goTab(tab) {
+  if (ui.tab === tab) { if (tab === 'ai') { ai.view = ai.pendingView || 'chat'; ai.pendingView = null; if (ai.view === 'memory') loadMemory().then(renderAI); else renderAI(); } else window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
   const app = $('#app'); app.classList.add('leave');
-  setTimeout(() => { app.classList.remove('leave'); ui.tab = b.dataset.tab; lsSet('myday:tab', ui.tab); if (ui.tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }, 150);
-}));
+  setTimeout(() => { app.classList.remove('leave'); ui.tab = tab; if (tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }, 150);
+}
+document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => goTab(b.dataset.tab)));
 
 // Волна (ripple) на всех кнопках
 document.addEventListener('pointerdown', e => {
@@ -821,7 +833,7 @@ document.addEventListener('pointerdown', e => {
   btn.appendChild(sp); setTimeout(() => sp.remove(), 600);
 }, { passive: true });
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
-document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (!$('#modal').hidden) closeModal(); else if (ai.open) closeAI(); });
+document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (!$('#modal').hidden) closeModal(); });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; if (installShown && !$('#modal').hidden && $('.install')) { installShown = false; closeModal(); maybeInstall(); } });
 
 // ---------- ИИ-помощник (Gemini через Edge Function) ----------
@@ -875,20 +887,18 @@ async function loadMemory() {
   ai.memory = r.error ? [] : r.data || [];
 }
 function setChat(id) { ai.chatId = id; lsSet('myday:ai-chat', id); }
-async function openAI() {
-  ai.open = true; $('#ai').hidden = false; document.body.classList.add('ai-on'); ai.view = 'chat'; renderAI();
+async function openAI(view) {
+  ai.open = true; ai.view = view || ai.pendingView || 'chat'; ai.pendingView = null; renderAI();
   if (navigator.onLine && store.user) {
-    const [st] = await Promise.all([ai.loaded ? Promise.resolve(ai.status) : aiCall({ action: 'status' }), loadChats()]);
-    ai.status = st; await loadMessages(); ai.loaded = true; renderAI();
+    const [st] = await Promise.all([ai.loaded && ai.status ? Promise.resolve(ai.status) : aiCall({ action: 'status' }), loadChats()]);
+    ai.status = st;
+    // открываем последний разговор, если пользователь сам не начал новый чат
+    if (!ai.chatId && !ai.fresh && ai.chats.length) setChat([...ai.chats].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0].id);
+    await loadMessages(); if (ai.view === 'memory') await loadMemory();
+    ai.loaded = true; if (ai.open) renderAI();
   }
-  setTimeout(() => $('#ai-q')?.focus({ preventScroll: true }), 300);
 }
-function closeAI() {
-  const el = $('#ai'); if (!el || el.hidden) return;
-  ai.open = false; el.classList.add('closing'); document.body.classList.remove('ai-on');
-  setTimeout(() => { el.hidden = true; el.classList.remove('closing'); }, 220);
-  if (ai.rec) { try { ai.rec.stop(); } catch { /* */ } }
-}
+function closeAI() { ai.open = false; if (ai.rec) { try { ai.rec.stop(); } catch { /* */ } } }
 function aiLimitText() {
   const s = ai.status; if (!s) return '';
   const who = store.user?.email ? ` · ${store.user.email}` : '';
@@ -910,7 +920,7 @@ function renderAI() {
       <div class="grow ai-title"><b>${esc(ai.view === 'chats' ? 'Мои чаты' : ai.view === 'memory' ? 'Память помощника' : (chat?.title || 'Новый чат'))}</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
       <button class="icon-btn" data-act="ai-new" aria-label="Новый чат" title="Новый чат">${icon('newChat')}</button>
       <button class="icon-btn" data-act="ai-view" data-v="memory" aria-label="Память" title="Память">${icon('brain')}</button>
-      <button class="icon-btn" data-act="ai-close" aria-label="Закрыть">${icon('x')}</button></div>`;
+</div>`;
 
   if (ai.view === 'chats') {
     const q = ai.q.trim().toLowerCase();
@@ -957,7 +967,7 @@ function renderAI() {
 async function sendAI(text) {
   text = String(text || '').trim(); if (!text || ai.busy) return;
   if (!navigator.onLine) return toast('Для помощника нужен интернет');
-  ai.view = 'chat';
+  ai.view = 'chat'; ai.fresh = false;
   ai.msgs.push({ role: 'user', content: text }); ai.busy = true; renderAI();
   const r = await aiCall({ message: text, context: aiContext(), chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model });
   ai.busy = false;
@@ -1050,7 +1060,7 @@ async function onAuth(event, session) {
   if (user && store.user?.id !== user.id) {
     await initUser(user);
     const th = profile().theme; if (th) applyTheme(th);
-  } else if (!user && store.user) { clearUser(); Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false }); setChat(null); }
+  } else if (!user && store.user) { clearUser(); Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false, fresh: false, open: false }); setChat(null); ui.tab = 'today'; }
   render();
 }
 

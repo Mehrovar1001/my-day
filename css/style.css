@@ -645,3 +645,19 @@ body.ai-on .ai-fab, body.ai-on .timerbar { display: none; }
 @media (hover: hover) { .icon-btn:hover .ic-pin .pinhead { transform: translateY(-2px); } .icon-btn:hover .ic-brain .spark { animation: ic-pulse .8s ease-in-out infinite; } .icon-btn:hover .ic-newChat .plus { transform: rotate(90deg); } }
 #mem-form input { border-radius: 999px; }
 #mem-form .btn { width: 46px; height: 46px; padding: 0; border-radius: 50%; flex: none; }
+
+/* ===== Помощник как раздел ===== */
+.ai-panel.in-page { position: relative; inset: auto; z-index: auto; margin: 0 auto; max-width: 820px; width: 100%;
+  height: calc(100dvh - var(--nav-h) - env(safe-area-inset-bottom) - env(safe-area-inset-top) - 52px); min-height: 420px;
+  border-radius: 26px; border: 1px solid var(--edge); background: var(--surface); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow); overflow: hidden; padding-top: 0; animation: rise .4s cubic-bezier(.2, .8, .2, 1) both; transform-origin: 50% 0; }
+#app[data-tab="ai"] { padding-bottom: 0; }
+body:has(#app[data-tab="ai"]) { padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 26px); }
+.ai-panel.in-page .ai-form { padding-bottom: 12px; }
+.mt6 { margin-top: 6px; } .mt10 { margin-top: 10px; }
+.nav .ni .ic-sparkles .star.big { animation: none; }
+.nav button.active .ic-sparkles .star.big { animation: ic-twinkle 2.4s ease-in-out infinite; }
+.nav button.active .ic-sparkles .s1 { animation: ic-pop 2.4s ease-in-out .3s infinite; }
+.nav button.active .ic-sparkles .s2 { animation: ic-pop 2.4s ease-in-out .9s infinite; }
+@media (max-width: 420px) { .nav button { font-size: 10px; } .nav .ni .ic { width: 22px; height: 22px; } }
+@media (min-width: 1024px) { .ai-panel.in-page { height: calc(100vh - 56px); max-width: 980px; } }

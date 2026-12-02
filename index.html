@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geologica:wght@400;500;600;700;800&display=swap">
   <link rel="stylesheet" href="css/style.css">
-  <script>window.APP_VERSION = '1.9.1';</script>
+  <script>window.APP_VERSION = '2.0.0';</script>
 </head>
 <body>
   <div id="splash" class="splash" role="presentation">
@@ -114,10 +114,9 @@
     <button data-tab="progress"><span class="ni" data-ic="progress"></span><b>Прогресс</b></button>
     <button data-tab="plan"><span class="ni" data-ic="plan"></span><b>План</b></button>
     <button data-tab="unis"><span class="ni" data-ic="unis"></span><b>Вузы</b></button>
+    <button data-tab="ai"><span class="ni" data-ic="sparkles"></span><b>Помощник</b></button>
     <button data-tab="settings"><span class="ni" data-ic="settings"></span><b>Настройки</b></button>
   </nav>
-  <button id="ai-fab" class="ai-fab" data-act="ai-open" aria-label="ИИ-помощник" hidden><span class="ni" data-ic="sparkles"></span><b class="fab-l">Помощник</b></button>
-  <div id="ai" class="ai-panel" role="dialog" aria-label="ИИ-помощник" hidden></div>
   <div id="modal" class="modal" hidden></div>
   <script src="vendor/supabase.js"></script>
   <script type="module" src="js/app.js"></script>
