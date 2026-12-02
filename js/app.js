@@ -25,12 +25,13 @@ const ui = {
 
 // ---------- Тема ----------
 function applyTheme(theme) {
-  const t = theme || lsGet('myday:theme', 'system');
+  let t = theme || lsGet('myday:theme', 'system');
+  if (t === 'white') t = 'light'; // белая тема убрана — светлой стала голубая
   if (t === 'system') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
   lsSet('myday:theme', t);
   const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#091326' : t === 'white' ? '#ffffff' : '#e3edf9');
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#091326' : '#e3edf9');
 }
 applyTheme();
 
@@ -594,7 +595,7 @@ function settingsView() {
   return `<header class="top"><h1>Настройки</h1></header>
     <div class="card"><form id="profile-form" class="form"><label>Как тебя зовут?<input name="name" value="${esc(p.name)}" placeholder="Мехровар"></label><button class="btn small" type="submit">Сохранить</button></form>
       <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
-    <div class="card"><h3>Тема</h3><div class="seg">${[['white', '☀️ Светлая'], ['light', '⛅ Средняя'], ['dark', '🌙 Тёмная'], ['system', 'Авто']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
+    <div class="card"><h3>Тема</h3><div class="seg">${[['light', '☀️ Светлая'], ['dark', '🌙 Тёмная'], ['system', 'Авто']].map(([k, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${v}</button>`).join('')}</div></div>
     <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">+ Блок</button></div>
       <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
       ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(isIelts() ? (KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : '')) : (b.kind?.startsWith('skill:') ? 'Навык' : `${(b.steps_text || '').split('\n').filter(Boolean).length} шаг.`))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
