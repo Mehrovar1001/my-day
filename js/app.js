@@ -1380,7 +1380,8 @@ const MODEL_NAMES = {
 const modelName = m => MODEL_NAMES[m] || m;
 const ai = {
   open: false, view: 'chat', msgs: [], chats: [], memory: [], status: null, busy: false, rec: null, loaded: false, q: '',
-  chatId: lsGet('myday:ai-chat', null), model: lsGet('myday:ai-model', 'auto'),
+  // при каждом новом входе в приложение — новый чат (прошлые остаются в «Мои чаты»); при перезагрузке страницы во время работы чат сохраняется
+  chatId: (() => { try { return sessionStorage.getItem('myday:ai-chat') || null; } catch { return null; } })(), model: lsGet('myday:ai-model', 'auto'),
 };
 const AI_CHIPS = ['Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Добавь напоминание пить воду каждые 2 часа днём', 'Как прошла моя неделя?', 'Запомни: я работаю по субботам'];
 async function aiCall(body) {
@@ -1454,15 +1455,15 @@ async function loadMemory() {
   const r = await sb.from('ai_memory').select('id,fact,created_at').order('created_at', { ascending: false });
   ai.memory = r.error ? [] : r.data || [];
 }
-function setChat(id) { if (id !== ai.chatId) ai.anchor = null; ai.chatId = id; lsSet('myday:ai-chat', id); }
+try { localStorage.removeItem('myday:ai-chat'); } catch { /* старый ключ */ }
+function setChat(id) { if (id !== ai.chatId) ai.anchor = null; ai.chatId = id; try { id ? sessionStorage.setItem('myday:ai-chat', id) : sessionStorage.removeItem('myday:ai-chat'); } catch { /* */ } }
 async function openAI(view) {
   ai.open = true; ai.view = view || ai.pendingView || 'chat'; ai.pendingView = null; renderAI();
   if (navigator.onLine && store.user) {
     const [st] = await Promise.all([ai.loaded && ai.status ? Promise.resolve(ai.status) : aiCall({ action: 'status' }), loadChats()]);
     ai.status = st;
-    // открываем последний разговор, если пользователь сам не начал новый чат
-    if (!ai.chatId && !ai.fresh && ai.chats.length) setChat([...ai.chats].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0].id);
-    await Promise.all([loadMessages(), loadMemory()]);
+    // старые разговоры не открываем сами: каждый вход — новый чат, прошлые — во вкладке «Мои чаты»
+    await Promise.all([ai.chatId ? loadMessages() : Promise.resolve(), loadMemory()]);
     ai.loaded = true; if (ai.open) renderAI();
   }
 }
@@ -1773,7 +1774,10 @@ let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
   if (!store.user) return;
-  if (hiddenAt && Date.now() - hiddenAt > 30 * 60000 && !ai.open) { ui.tab = 'today'; ui.date = null; render(); window.scrollTo(0, 0); }
+  if (hiddenAt && Date.now() - hiddenAt > 30 * 60000 && !ai.busy) { // вернулся спустя 30+ минут — это новый вход
+    setChat(null); ai.msgs = []; ai.view = 'chat'; ai.fresh = true;
+    if (!ai.open) { ui.tab = 'today'; ui.date = null; render(); window.scrollTo(0, 0); } else renderAI();
+  }
   pull();
 });
 
