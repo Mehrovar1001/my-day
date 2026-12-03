@@ -1115,3 +1115,13 @@ body::before, body::after { animation: none !important; will-change: auto; }
   background: radial-gradient(120% 90% at 30% 0%, rgba(255, 255, 255, .18), transparent 55%), rgba(108, 156, 255, .18); border-color: rgba(255, 255, 255, .25); color: #a8c8ff; } }
 @media (max-width: 560px) { :root[data-theme="dark"] .nav button.active:not(.nav-ai) .ni, :root[data-theme="dark"] .nav button.active-m .ni {
   background: radial-gradient(120% 90% at 30% 0%, rgba(255, 255, 255, .18), transparent 55%), rgba(108, 156, 255, .18); border-color: rgba(255, 255, 255, .25); color: #a8c8ff; } }
+/* Android: без «растягивания» и отскока страницы у края — меню не уезжает и не тянется */
+html, body { overscroll-behavior: none; }
+html { scroll-behavior: auto !important; }
+.ai-list, .ai-side, .tside, .hist-side, .sheet { overscroll-behavior: contain; }
+
+/* Ничего не вылезает за края экрана → телефон не «отдаляет» страницу, меню не дёргается */
+html, body { overflow-x: clip; max-width: 100%; }
+#app { overflow-x: clip; }
+@keyframes pop-soft { from { opacity: 0; transform: scale(.94); } to { opacity: 1; transform: none; } }
+.enter .btn, .enter .seg button, .enter .stat, .enter .tile { animation: pop-soft .4s cubic-bezier(.2, .8, .2, 1) both; }

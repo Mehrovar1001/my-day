@@ -8,6 +8,7 @@ import {
 } from './content.js';
 
 // ---------- Утилиты ----------
+try { history.scrollRestoration = 'manual'; } catch { /* */ }
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pct = x => `${Math.round(x * 100)}%`;
@@ -339,10 +340,11 @@ function renderInner() {
     openAI(); return;
   }
   const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
-  const y = window.scrollY;
+  const y = ui.resetScroll ? 0 : window.scrollY; ui.resetScroll = false;
+  if (y === 0 && window.scrollY !== 0) window.scrollTo({ top: 0, behavior: 'instant' });
   app.dataset.tab = ui.tab; app.dataset.sub = ui.tab === 'progress' ? (ui.progTab || 'stats') : '';
   app.innerHTML = (views[ui.tab] || todayView)();
-  window.scrollTo(0, y);
+  if (window.scrollY !== y) window.scrollTo({ top: y, behavior: 'instant' });
   tick();
 }
 let renderQueued = false;
@@ -1349,7 +1351,7 @@ function goTab(tab) {
   if (ui.tab === tab) { if (tab === 'ai') { ai.view = ai.pendingView || 'chat'; ai.pendingView = null; if (ai.view === 'memory') loadMemory().then(renderAI); else renderAI(); } else window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
   document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === tab); b.classList.remove('active-m'); });
   const app = $('#app'); app.classList.add('leave');
-  setTimeout(() => { app.classList.remove('leave'); ui.tab = tab; if (tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }, 90);
+  setTimeout(() => { ui.tab = tab; if (tab === 'today') ui.date = null; ui.resetScroll = true; render(); app.classList.remove('leave'); }, 90);
 }
 document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => goTab(b.dataset.tab)));
 
