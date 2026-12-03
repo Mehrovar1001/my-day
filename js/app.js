@@ -276,7 +276,13 @@ function closeModal() {
 }
 
 // ---------- Рендер ----------
-let seeded = false, lastView = null, enterT = null;
+let seeded = false, lastView = null, enterT = null, pendingEnter = false;
+function playEnter() {
+  const app = $('#app'); pendingEnter = false;
+  app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter');
+  clearTimeout(enterT); enterT = setTimeout(() => app.classList.remove('enter'), 1200);
+}
+window.addEventListener('splashdone', () => { if (pendingEnter) playEnter(); });
 
 // ---------- Установка приложения (PWA) ----------
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
@@ -310,7 +316,14 @@ function render() {
 function renderInner() {
   const app = $('#app');
   const viewKey = store.user ? ui.tab : 'auth';
-  if (viewKey !== lastView) { lastView = viewKey; app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter'); clearTimeout(enterT); enterT = setTimeout(() => app.classList.remove('enter'), 1200); }
+  if (viewKey !== lastView) {
+    lastView = viewKey;
+    // анимация появления — ровно один раз: после заставки (если она ещё на экране)
+    if (window.__splashDone) playEnter(); else { app.classList.remove('enter'); pendingEnter = true; }
+  } else if (app.classList.contains('enter')) {
+    // данные обновились, пока шла анимация, — не проигрываем её второй раз
+    app.classList.remove('enter'); clearTimeout(enterT);
+  }
   setTimeout(maybeInstall, 1500);
   if (!store.user) { app.dataset.tab = 'auth'; app.innerHTML = authView(); $('#nav').hidden = true; ai.open = false; return; }
   $('#nav').hidden = false;

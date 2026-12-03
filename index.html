@@ -16,7 +16,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geologica:wght@400;500;600;700;800&display=swap">
   <link rel="stylesheet" href="css/style.css">
-  <script>window.APP_VERSION = '2.7.0';</script>
+  <script>try { if (sessionStorage.getItem('myday:splash') === '1') document.documentElement.classList.add('no-splash'); } catch (e) {}</script>
+  <style>.no-splash #splash { display: none !important; }</style>
+  <script>window.APP_VERSION = '2.7.1';</script>
 </head>
 <body>
   <div class="bgfx" aria-hidden="true"></div>
@@ -97,12 +99,15 @@
     <div class="sp-name">Мой день</div>
   </div>
   <script>
-    // Заставка ~3 секунды при каждом открытии; нажатие — пропустить
+    // Заставка ~3 секунды один раз за запуск приложения (не после автообновления); нажатие — пропустить
     (function () {
       var sp = document.getElementById('splash');
       var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
-      function done() { if (!sp) return; sp.classList.add('sp-out'); setTimeout(function () { sp && sp.remove(); sp = null; }, 380); }
-      if (reduce) { sp.remove(); return; }
+      var shown = false; try { shown = sessionStorage.getItem('myday:splash') === '1'; sessionStorage.setItem('myday:splash', '1'); } catch (e) {}
+      var finished = false;
+      function finish() { if (finished) return; finished = true; window.__splashDone = true; window.dispatchEvent(new Event('splashdone')); }
+      function done() { if (!sp) return; sp.classList.add('sp-out'); finish(); setTimeout(function () { sp && sp.remove(); sp = null; }, 380); }
+      if (reduce || shown) { sp.remove(); sp = null; finish(); return; }
       sp.addEventListener('click', done);
       setTimeout(done, 3300);
     })();
