@@ -317,7 +317,7 @@ function renderInner() {
   const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
   if (ui.tab === 'unis' && !isIelts()) ui.tab = 'today';
   if (isIelts() && store.loaded && !store.data.schedule_blocks.length && !seeded) { seeded = true; seedSchedule(); return; }
-  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === ui.tab));
+  document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === ui.tab); b.classList.toggle('active-m', ui.tab === 'unis' && b.dataset.tab === 'plan'); });
   if (ui.tab !== 'ai') ai.open = false;
   if (ui.tab === 'ai') {
     // раздел помощника не перерисовываем целиком при каждом обновлении данных — чтобы не терять ввод
@@ -667,10 +667,13 @@ function mandalaGrid() {
 }
 
 // ---------- План ----------
+function planSeg(cur) {
+  return isIelts() ? `<div class="seg plan-seg">${[['plan', 'plan', 'План'], ['unis', 'unis', 'Вузы']].map(([k, ic, v]) => `<button class="${cur === k ? 'on' : ''}" data-act="go-tab" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div>` : '';
+}
 function planView() {
   const t = today(); const w = weekIdx(t); const mi = parseD(t).getUTCMonth(); const curMonth = mi === 11 ? 0 : mi + 1;
   const skills = store.data.skills;
-  return `<header class="top"><h1>План</h1></header>
+  return `<header class="top"><h1>План</h1>${planSeg('plan')}</header>
     ${isIelts() ? `<div class="card"><h3>IELTS по неделям</h3>
       ${WEEKS.map(x => `<div class="wk ${x.n === w && t <= EXAM_DAY ? 'cur' : ''}"><div class="wk-n">${x.n}</div><div><div class="small muted">${esc(x.dates)}</div><div>${esc(x.focus)}</div><div class="small"><b>Цель:</b> ${esc(x.goal)}</div></div></div>`).join('')}
       <p class="muted small">Каждый день без исключений: Anki 20 слов + повтор, 10 минут Speaking с записью, 1 секция Listening или 1 текст Reading.</p>
@@ -987,7 +990,7 @@ function unisView() {
   const t = today();
   const list = store.data.universities.filter(u => ui.uniFilter === 'all' || u.category === ui.uniFilter).sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
   const counts = Object.fromEntries(Object.keys(CAT).map(k => [k, store.data.universities.filter(u => u.category === k).length]));
-  return `<header class="top"><div class="row"><h1 class="grow">Университеты</h1><button class="btn small primary" data-act="uni-new">${icon('plus')} Добавить</button></div></header>
+  return `<header class="top"><div class="row"><h1 class="grow">Университеты</h1><button class="btn small primary" data-act="uni-new">${icon('plus')} Добавить</button></div>${planSeg('unis')}</header>
     <p class="muted small">Цель: 5–8 заявок — 2 «мечта», 3–4 «реально», 2 «надёжно». Подходит, если закрывает главные три: CS, бесплатно, на английском.</p>
     <div class="seg">${[['all', 'Все'], ...Object.entries(CAT)].map(([k, v]) => `<button class="${ui.uniFilter === k ? 'on' : ''}" data-act="uni-filter" data-f="${k}">${v}${k !== 'all' ? ` ${counts[k]}` : ''}</button>`).join('')}</div>
     ${list.map(u => { const left = u.deadline ? diffDays(u.deadline, t) : null;
@@ -1217,6 +1220,7 @@ document.addEventListener('click', async e => {
       const ex = store.data.journal.find(j => j.date === sun) || {}; const tasks = r.next.slice(0, 3); while (tasks.length < 3) tasks.push('');
       save('journal', { ...ex, date: sun, tomorrow: tasks }); logUser('report_tasks', `Шаги из недельного отчёта поставлены задачами на ${humanDate(addDays(sun, 1)).split(',')[0]}`, addDays(sun, 1));
       toast(`Готово! Это «3 задачи» на ${humanDate(addDays(sun, 1)).split(',')[0]} 🎯`); break; }
+    case 'go-tab': goTab(el.dataset.t); break;
     case 'prog-tab': ui.progTab = el.dataset.t; render(); window.scrollTo(0, 0); break;
     case 'hist-filter': ui.histFilter = el.dataset.f; render(); break;
     case 'hist-all': (ui.histAll ||= new Set()).add(el.dataset.d); render(); break;
