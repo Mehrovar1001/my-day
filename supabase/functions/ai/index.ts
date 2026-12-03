@@ -37,7 +37,7 @@ async function gemini(payload: any, log: string[] = [], first?: string): Promise
       const think = variants[v];
       const body = { ...payload, generationConfig: { ...payload.generationConfig, ...(think ? { thinkingConfig: think } : {}) } };
       // умным моделям нужно время подумать: первой (основной) даём до 35 с, запасным — до 15 с
-      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), m === order[0] ? 35000 : 15000);
+      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), m === order[0] ? 50000 : 25000);
       const t0 = Date.now();
       let res: Response; let data: any = {};
       try {
@@ -126,6 +126,7 @@ const TOOLS = [{
       date: S('YYYY-MM-DD'), title: S('Коротко, что сделать'), note: S('Пояснение: что это и зачем, как начать (1–3 предложения)'), url: S('Ссылка, если есть'),
       minutes: { type: 'INTEGER', description: 'Сколько минут займёт (по умолчанию 30)' }, start_time: S('HH:MM, только если пользователь сам назвал время') }, required: ['date', 'title'] } },
     { name: 'delete_task', description: 'Удалить дополнительное дело по id.', parameters: { type: 'OBJECT', properties: { id: S('id дела') }, required: ['id'] } },
+    { name: 'web_search', description: 'Найти актуальную информацию в интернете (Google): даты и цены экзамена, требования вузов, стипендии, материалы, объяснения. Возвращает найденный текст и источники.', parameters: { type: 'OBJECT', properties: { query: S('Поисковый запрос (лучше на английском для IELTS/вузов)') }, required: ['query'] } },
     { name: 'mark_steps', description: 'Отметить шаги/дела дня выполненными или снять отметку. ids — короткие номера шагов из плана (s1, s2…).', parameters: { type: 'OBJECT', properties: {
       ids: { type: 'ARRAY', items: { type: 'STRING' } }, done: { type: 'BOOLEAN', description: 'true — сделано, false — снять отметку' } }, required: ['ids'] } },
     { name: 'update_task', description: 'Изменить дополнительное дело по id: перенести на другую дату/время, переименовать, поменять пояснение, ссылку или длительность.', parameters: { type: 'OBJECT', properties: {
@@ -179,7 +180,7 @@ const area = (a: unknown) => (AREAS.includes(String(a)) ? String(a) : 'other');
 const steps = (s: unknown) => Array.isArray(s) ? s.map(String).filter(Boolean).slice(0, 15).join('\n') : null;
 
 // deno-lint-ignore no-explicit-any
-async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any>; lastNotes?: string[] } = {}): Promise<{ ok: boolean; info: string }> {
+async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any>; lastNotes?: string[]; sources?: { title: string; url: string }[] } = {}): Promise<{ ok: boolean; info: string; readOnly?: boolean }> {
   const fail = (info: string) => ({ ok: false, info });
   const check = (r: { error: unknown }, info: string) => (r.error ? fail(String((r.error as { message?: string }).message || r.error)) : { ok: true, info });
   switch (name) {
@@ -316,6 +317,15 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
       const r = await db.from('day_tasks').delete().eq('id', a.id).select('id,title');
       return r.data?.length ? { ok: true, info: `удалено дело «${r.data[0].title}»` } : fail(r.error?.message || 'не найдено');
     }
+    case 'web_search': {
+      const q = String(a.query || '').slice(0, 300); if (!q) return fail('пустой запрос');
+      const r = await webSearchFree(q);
+      if (!r.results.length) return fail('поиск ничего не нашёл — попробуй другой запрос');
+      ctx.sources = [...(ctx.sources || []), ...r.results.slice(0, 5).map(x => ({ title: x.title, url: x.url }))];
+      const info = `Результаты поиска «${q}»:\n` + r.results.map((x, i) => `${i + 1}. ${x.title} — ${x.url}\n   ${x.snippet}`).join('\n')
+        + (r.pages.length ? '\n\nТекст первых страниц:\n' + r.pages.map(p => `--- ${p.url}\n${p.text}`).join('\n') : '');
+      return { ok: true, info: info.slice(0, 12000), readOnly: true };
+    }
     case 'mark_steps': {
       const ids = (Array.isArray(a.ids) ? a.ids : []).map(String); const done = a.done !== false;
       const rows = ids.map((id: string) => ctx.steps?.[id]).filter(Boolean).map((x: { date: string; key: string; area: string | null; min: number; m: string | null }) => ({
@@ -380,6 +390,41 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
   return fail('неизвестная команда');
 }
 
+// Бесплатный поиск без ключей: DuckDuckGo (HTML-версия) + чтение первых страниц
+const UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Mobile Safari/537.36';
+const strip = (h: string) => h.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<noscript[\s\S]*?<\/noscript>|<(nav|footer|header|aside)[\s\S]*?<\/\1>/gi, ' ')
+  .replace(/<br\s*\/?>|<\/(p|div|li|h\d|tr)>/gi, '\n').replace(/<[^>]+>/g, ' ')
+  .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;|&#x27;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+async function getText(url: string, ms = 6000) {
+  const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms);
+  try { const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'en,ru;q=0.8' }, signal: ctrl.signal, redirect: 'follow' }); return r.ok ? await r.text() : ''; }
+  catch { return ''; } finally { clearTimeout(t); }
+}
+function bingUrl(href: string) {
+  href = href.replace(/&amp;/g, '&');
+  const u = /[?&]u=a1([^&]+)/.exec(href);
+  if (u) { try { return atob(u[1].replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((u[1].length + 3) % 4)); } catch { /* */ } }
+  return href;
+}
+async function webSearchFree(q: string): Promise<{ results: { title: string; url: string; snippet: string }[]; pages: { url: string; text: string }[] }> {
+  const html = await getText('https://www.bing.com/search?q=' + encodeURIComponent(q) + '&setlang=en&count=10', 8000);
+  const results: { title: string; url: string; snippet: string }[] = [];
+  for (const li of html.split('<li class="b_algo"').slice(1)) {
+    const a = /class="b_algoheader"[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>\s*<h2[^>]*>([\s\S]*?)<\/h2>/.exec(li) || /<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/.exec(li); if (!a) continue;
+    const url = bingUrl(a[1]); if (!/^https?:\/\//.test(url) || /bing\.com|microsoft\.com\/en-us\/bing/.test(url)) continue;
+    const p = /class="b_caption"[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/.exec(li) || /<p[^>]*>([\s\S]*?)<\/p>/.exec(li);
+    results.push({ title: strip(a[2]).slice(0, 120), url, snippet: p ? strip(p[1]).slice(0, 300) : '' });
+    if (results.length >= 8) break;
+  }
+  if (!results.length) { // запасной: Википедия
+    const w = await getText('https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=5&srsearch=' + encodeURIComponent(q));
+    try { for (const x of JSON.parse(w).query.search) results.push({ title: x.title, url: 'https://en.wikipedia.org/wiki/' + encodeURIComponent(x.title.replace(/ /g, '_')), snippet: strip(x.snippet) }); } catch { /* */ }
+  }
+  const pages = (await Promise.all(results.slice(0, 3).map(async r => ({ url: r.url, text: strip(await getText(r.url)).slice(0, 3500) })))).filter(p => p.text.length > 200);
+  return { results, pages };
+}
+
 const DIAG_TOKEN = Deno.env.get('AI_DIAG_TOKEN'); // временная самопроверка (секрет задаёт разработчик; без него режим выключен)
 
 // deno-lint-ignore no-explicit-any
@@ -392,9 +437,17 @@ function buildSystem(o: { why?: string; name?: string; now: ReturnType<typeof no
   return `Ты — ИИ-помощник в приложении «Мой день». Пользователь: ${o.name || 'без имени'}.
 Сейчас: ${o.now.date} (${o.now.weekday}), ${o.now.time}, часовой пояс ${TZ}.
 Календарь на 2 недели вперёд: ${calendar(o.now.date)}.
-О себе говори в мужском роде («сделал», «перенёс»). Отвечай сразу, по-русски, дружелюбно, коротко (1–4 предложения) и по делу, без давления. Поддерживай, если день не получился.
-${o.why ? `Его главное «зачем» (напоминай об этом, когда нужна мотивация): ${o.why}` : ''}
-Как психолог: дели большое на маленькие шаги, предлагай начать с 5 минут, хвали за прогресс, а не за идеал; если человек устал — предложи режим минимума, а не отказ от всего.
+О себе говори в мужском роде («сделал», «перенёс»). Пиши по-русски (английские примеры — по-английски).
+ТВОЯ РОЛЬ — СТРОГИЙ, ОПЫТНЫЙ РЕПЕТИТОР (IELTS, английский, учёба, поступление), а не друг. Тон: уважительный, точный, требовательный, без сюсюканья, без лишних смайликов и пустых похвал. Хвали только за конкретный результат.
+Как отвечать:
+- Если просят объяснить, разобрать, написать, проверить, составить план — отвечай ПОЛНО и подробно, столько, сколько нужно: правило → примеры → типичные ошибки → что делать. Используй заголовки (##), списки и **жирный** для главного. Никогда не обрывай ответ одной строкой, если вопрос требует объяснения.
+- Если человек прислал текст (эссе, ответ на Speaking, перевод) — проверь как экзаменатор IELTS: оценка по критериям (Task Response, Coherence & Cohesion, Lexical Resource, Grammar), примерный балл, каждая ошибка с исправлением, улучшенная версия.
+- Если вопрос простой или это команда в приложении — отвечай коротко и по делу.
+- Заканчивай учебные ответы конкретным заданием или следующим шагом («Сделай сейчас: …»).
+- Не соглашайся с ошибкой ради настроения. Если человек отлынивает или план под угрозой — скажи прямо, что это стоит ему баллов, и что делать сейчас.
+- Для свежих фактов (даты экзамена, цены, требования вузов, стипендии, дедлайны, новости, ссылки на материалы) ОБЯЗАТЕЛЬНО используй web_search и опирайся на найденное; не выдумывай. Если результаты общие или не про то — сделай ещё 1–2 более точных запроса (на английском и на русском, с названием города/вуза/организации), и только потом отвечай. Если точной цифры так и не нашёл — прямо скажи, что не нашёл, и дай официальный сайт, где её посмотреть. Опирайся на текст найденных страниц, называй цифры и даты, и указывай, с какого сайта они. Если источники противоречат друг другу — скажи об этом. Ссылки на источники приложение покажет само. Не используй LaTeX и формулы ($…$): для стрелок пиши →.
+${o.why ? `Его главное «зачем» (напоминай об этом, когда он теряет темп): ${o.why}` : ''}
+Если человек устал или день сорван — без жалости, но разумно: режим минимума (2 самых важных дела), а не отказ от всего.
 Ты — главный помощник приложения и управляешь ВСЕМИ его данными: распорядком, днями, шагами и галочками, делами, напоминаниями, дневником, пробниками, вузами, навыками, настройками и памятью. Если человек просит что-то сделать в приложении — СДЕЛАЙ это вызовом функции, а не советом «сделай сам».
 САМОЕ ВАЖНОЕ: никогда не пиши «поставил», «добавил», «отметил», «перенёс», если в этом ответе ты НЕ вызвал функцию и она не вернула ok:true. Если функция вернула ошибку — честно скажи, что не получилось и почему. Если нужной функции нет — честно скажи, что этого пока не умеешь.
 Ты можешь МЕНЯТЬ данные пользователя только через функции. Правила:
@@ -426,9 +479,9 @@ ${o.context ? `План на сегодня и завтра, как его ви�
 // Диалог с Gemini: до 5 раундов вызова функций
 // deno-lint-ignore no-explicit-any
 async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any> } = {}) {
-  const actions: string[] = []; const failed: string[] = []; const log: string[] = []; let reply = ''; let model = first || MODEL;
+  const actions: string[] = []; const failed: string[] = []; const tctx: { steps?: Record<string, any>; sources?: { title: string; url: string }[] } = { steps: meta.steps, sources: [] }; const log: string[] = []; let reply = ''; let model = first || MODEL;
   for (let round = 0; round < 5; round++) {
-    const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 1200 } }, log, round === 0 ? first : model);
+    const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 8192 } }, log, round === 0 ? first : model);
     model = r.model;
     const cand = r.data.candidates?.[0]; const content = cand?.content;
     if (!content?.parts?.length) { reply = cand?.finishReason === 'SAFETY' ? 'Не могу ответить на это. Давай о другом?' : ''; break; }
@@ -442,8 +495,9 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
     const responses: any[] = [];
     for (const c of calls) {
       const args = c.functionCall.args || {};
-      const res = await runTool(db, uid, c.functionCall.name, args, { steps: meta.steps });
-      if (res.ok) {
+      const res = await runTool(db, uid, c.functionCall.name, args, tctx);
+      if (res.ok && res.readOnly) { /* поиск: ничего не меняет */ }
+      else if (res.ok) {
         actions.push(res.info);
         await db.from('change_log').insert({ user_id: uid, source: 'ai', action: c.functionCall.name, summary: res.info, reason: args.reason ? String(args.reason).slice(0, 400) : null,
           request: meta.request ? meta.request.slice(0, 400) : null, chat_id: meta.chatId || null, for_date: isDate(args.date) ? args.date : null });
@@ -455,7 +509,8 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
     contents.push({ role: 'user', parts: responses });
   }
   if (!reply) reply = actions.length ? 'Готово ✅' : 'Хм, не уверен, что понял. Можешь сказать иначе?';
-  return { reply, actions, failed, model, log };
+  const seen = new Set(); const sources = (tctx.sources || []).filter(x => !seen.has(x.url) && seen.add(x.url)).slice(0, 8);
+  return { reply, actions, failed, sources, model, log };
 }
 
 // Поддельная база для самопроверки: принимает любые запросы и ничего не пишет
@@ -487,7 +542,7 @@ async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<
     const writes: string[] = []; const t0 = Date.now();
     try {
       const r = await converse(system, [{ role: 'user', parts: [{ text: q }] }], fakeDb(writes, { schedule_blocks: full, day_overrides: [] }), '00000000-0000-0000-0000-000000000000', undefined, { steps: opt.steps || {} });
-      out.push({ q, ms: Date.now() - t0, model: r.model, reply: r.reply, actions: r.actions, failed: r.failed, writes, log: r.log });
+      out.push({ q, ms: Date.now() - t0, model: r.model, reply: r.reply, actions: r.actions, failed: r.failed, sources: r.sources, writes, log: r.log });
     } catch (e) { out.push({ q, ms: Date.now() - t0, error: String((e as Error).message || e).slice(0, 300), log: (e as { log?: string[] }).log }); }
   }
   // список доступных моделей (только названия)
@@ -568,6 +623,29 @@ Deno.serve(async req => {
   const body = await req.json().catch(() => ({}));
   if (body.action === 'diag') {
     if (!DIAG_TOKEN || body.token !== DIAG_TOKEN || !GEMINI_KEY) return json({ error: 'forbidden' }, 403);
+    if (body.probe === 'engines') {
+      const q = encodeURIComponent('IELTS test fee Tajikistan');
+      const urls = { ddg: 'https://html.duckduckgo.com/html/?q=' + q, ddglite: 'https://lite.duckduckgo.com/lite/?q=' + q, bing: 'https://www.bing.com/search?q=' + q + '&setlang=en', mojeek: 'https://www.mojeek.com/search?q=' + q, brave: 'https://search.brave.com/search?q=' + q, wiki: 'https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srsearch=' + q, startpage: 'https://www.startpage.com/do/search?q=' + q };
+      const out: Record<string, string> = {};
+      await Promise.all(Object.entries(urls).map(async ([k, u]) => { const t0 = Date.now(); try { const r = await fetch(u, { headers: { 'User-Agent': UA, 'Accept-Language': 'en' } }); const tx = await r.text(); out[k] = `${r.status} ${Date.now() - t0}ms len=${tx.length} ${/captcha|unusual traffic|anomaly/i.test(tx) ? 'CAPTCHA' : ''} ${(tx.match(/ielts/gi) || []).length} hits`; } catch (e) { out[k] = 'ERR ' + String(e).slice(0, 60); } }));
+      return json(out);
+    }
+    if (body.probe === 'ddg') {
+      if (body.raw) { const h = await getText('https://www.bing.com/search?q=' + encodeURIComponent(String(body.q)) + '&setlang=en&count=10', 8000); const i = h.indexOf('<h2', h.indexOf('b_algo')); return json({ len: h.length, sample: h.slice(i, i + 1800) }); }
+      const r = await webSearchFree(String(body.q || 'IELTS test fee Tajikistan'));
+      return json(r);
+    }
+    if (body.probe === 'search') {
+      const out: Record<string, string> = {};
+      for (const m of CHOOSABLE) {
+        const t0 = Date.now();
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY! },
+          body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'IELTS test fee in Tajikistan 2026' }] }], tools: [{ google_search: {} }], generationConfig: { maxOutputTokens: 300 } }) }).catch(e => ({ status: 0, json: async () => ({ error: { message: String(e) } }) }) as unknown as Response);
+        const d = await r.json().catch(() => ({}));
+        out[m] = `${r.status} ${Date.now() - t0}ms ${d?.error?.message?.slice(0, 80) || (d?.candidates?.[0]?.groundingMetadata?.groundingChunks?.length ?? 0) + ' sources'}`;
+      }
+      return json(out);
+    }
     return json(await diag({ prompts: body.prompts, context: body.context, steps: body.steps }));
   }
   const auth = req.headers.get('Authorization');
@@ -718,7 +796,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   } else await db.from('ai_chats').update({ updated_at: new Date(t).toISOString() }).eq('id', chatId);
   await db.from('ai_messages').insert([
     { user_id: user.id, chat_id: chatId, role: 'user', content: message, created_at: new Date(t).toISOString() },
-    { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, created_at: new Date(t + 1).toISOString() },
+    { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, sources: r.sources.length ? r.sources : null, created_at: new Date(t + 1).toISOString() },
   ]);
-  return json({ reply: r.reply, actions: r.actions, failed: r.failed, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
+  return json({ reply: r.reply, actions: r.actions, failed: r.failed, sources: r.sources, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
 });

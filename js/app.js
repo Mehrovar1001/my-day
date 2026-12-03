@@ -1397,6 +1397,35 @@ async function aiCall(body) {
 }
 // Каждый шаг дня получает короткий номер (s1, s2…), чтобы ИИ мог отмечать выполненное
 let aiSteps = {};
+// Markdown ответа ИИ: заголовки, списки, цитаты, жирный/курсив, код, ссылки (всё экранировано)
+function mdInline(t) {
+  return t.replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, '$1<i>$2</i>').replace(/(^|\W)_([^_\s][^_]*?)_(?!\w)/g, '$1<i>$2</i>')
+    .replace(/\$\\(?:rightarrow|to)\$/g, '→').replace(/\$\\leftarrow\$/g, '←')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+}
+function mdRender(src) {
+  const lines = esc(String(src || '')).split('\n'); const out = []; let list = null;
+  const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  for (const raw of lines) {
+    const l = raw.replace(/\s+$/, '');
+    let m;
+    if (!l.trim()) { close(); continue; }
+    if ((m = /^\s*(#{1,4})\s+(.*)$/.exec(l))) { close(); out.push(`<h${Math.min(6, m[1].length + 2)} class="md-h">${mdInline(m[2])}</h${Math.min(6, m[1].length + 2)}>`); continue; }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l)) { close(); out.push('<hr>'); continue; }
+    if ((m = /^\s*&gt;\s?(.*)$/.exec(l))) { close(); out.push(`<blockquote>${mdInline(m[1])}</blockquote>`); continue; }
+    if ((m = /^(\s*)[-*•]\s+(.*)$/.exec(l))) {
+      if (list === 'ol' && m[1].length >= 2) { out.push(`<li class="sub bul">${mdInline(m[2])}</li>`); continue; } // подпункт внутри нумерованного списка
+      if (list !== 'ul') { close(); out.push('<ul>'); list = 'ul'; } out.push(`<li class="${m[1].length >= 2 ? 'sub' : ''}">${mdInline(m[2])}</li>`); continue;
+    }
+    if ((m = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(l))) { if (list !== 'ol') { close(); out.push('<ol>'); list = 'ol'; } out.push(`<li value="${m[2]}" class="${m[1].length >= 2 ? 'sub' : ''}">${mdInline(m[3])}</li>`); continue; }
+    if (list && /^\s{2,}\S/.test(l)) { out[out.length - 1] = out[out.length - 1].replace(/<\/li>$/, `<br>${mdInline(l.trim())}</li>`); continue; }
+    close(); out.push(`<p>${mdInline(l)}</p>`);
+  }
+  close(); return out.join('');
+}
+
 function aiContext() {
   const t = today(); const out = []; aiSteps = {}; let n = 0;
   const ref = (d, x) => { const id = 's' + (++n); aiSteps[id] = { date: d, key: x.key, area: x.area || null, min: Number(x.min) || 0, m: x.m || null, t: String(x.t || '').slice(0, 80) }; return `${id}${isDone(d, x.key) ? '✓' : '☐'}`; };
@@ -1418,14 +1447,14 @@ async function loadChats() {
 }
 async function loadMessages() {
   if (!ai.chatId) { ai.msgs = []; return; }
-  const r = await sb.from('ai_messages').select('role,content,model,actions,failed,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
+  const r = await sb.from('ai_messages').select('role,content,model,actions,failed,sources,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
   ai.msgs = r.error ? [] : r.data || [];
 }
 async function loadMemory() {
   const r = await sb.from('ai_memory').select('id,fact,created_at').order('created_at', { ascending: false });
   ai.memory = r.error ? [] : r.data || [];
 }
-function setChat(id) { ai.chatId = id; lsSet('myday:ai-chat', id); }
+function setChat(id) { if (id !== ai.chatId) ai.anchor = null; ai.chatId = id; lsSet('myday:ai-chat', id); }
 async function openAI(view) {
   ai.open = true; ai.view = view || ai.pendingView || 'chat'; ai.pendingView = null; renderAI();
   if (navigator.onLine && store.user) {
@@ -1450,7 +1479,7 @@ const shortDate = iso => { const d = new Date(iso); const t = today(); const ds 
 
 function renderAI() {
   const el = $('#ai'); if (!el || el.hidden) return;
-  const md = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
+  const md = mdRender;
   const chat = ai.chats.find(c => c.id === ai.chatId);
   const models = ['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))];
   const head = `<div class="ai-head">
@@ -1496,7 +1525,7 @@ function renderAI() {
     <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select></div>
     <div class="ai-list" id="ai-list">
       ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания, дневник и прогресс и могу их менять. Я помню важное о тебе во всех чатах. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
-      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${md(m.content)}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
+      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${md(m.content)}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
       ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
     ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
@@ -1504,6 +1533,12 @@ function renderAI() {
       ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">${icon('mic')}</button>` : ''}
       <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">${icon('send')}</button></form>`;
   const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
+  // длинный новый ответ — показываем с начала, а не с конца (пока человек сам не начнёт листать)
+  if (ai.anchor != null) {
+    const msgs = list.querySelectorAll('.msg'); const last = msgs[ai.anchor + 1]; const target = msgs[ai.anchor];
+    if (last && target && last.offsetHeight > list.clientHeight * 0.6) list.scrollTop += target.getBoundingClientRect().top - list.getBoundingClientRect().top - 8;
+    const drop = () => { ai.anchor = null; }; ['wheel', 'touchstart', 'keydown'].forEach(ev => list.addEventListener(ev, drop, { once: true, passive: true }));
+  }
   const ta = $('#ai-q');
   ta?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
   ta?.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; });
@@ -1513,14 +1548,15 @@ async function sendAI(text) {
   text = String(text || '').trim(); if (!text || ai.busy) return;
   if (!navigator.onLine) return toast('Для помощника нужен интернет');
   ai.view = 'chat'; ai.fresh = false;
-  ai.msgs.push({ role: 'user', content: text }); ai.busy = true; renderAI();
+  ai.anchor = null; ai.msgs.push({ role: 'user', content: text }); ai.busy = true; renderAI();
   const ctxText = aiContext();
   const r = await aiCall({ message: text, context: ctxText, steps: aiSteps, chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model });
   ai.busy = false;
   if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, used: r.used, limit: r.limit };
   const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.' }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
-  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, model: r.model });
+  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model });
   if (r.chat_id && r.chat_id !== ai.chatId) setChat(r.chat_id);
+  ai.anchor = err ? null : ai.msgs.length - 2; // индекс вопроса, после него — ответ
   if (r.chat_id && !ai.chats.some(c => c.id === r.chat_id)) ai.chats.unshift({ id: r.chat_id, title: r.title || text.slice(0, 48), pinned: false, updated_at: new Date().toISOString() });
   renderAI();
   if (!err) loadChats().then(() => { if (ai.open && ai.view === 'chat' && !ai.busy) { const keep = $('#ai-q')?.value || ''; renderAI(); if ($('#ai-q')) $('#ai-q').value = keep; } });

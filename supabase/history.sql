@@ -20,3 +20,4 @@ grant select, insert, update, delete on public.change_log to authenticated;
 
 -- ИИ: что сделано / что не получилось в ответе (показывается и после перезагрузки чата)
 alter table ai_messages add column if not exists actions jsonb, add column if not exists failed jsonb;
+alter table ai_messages add column if not exists sources jsonb; -- источники из интернета
