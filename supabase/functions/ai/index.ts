@@ -67,6 +67,7 @@ async function gemini(payload: any, log: string[] = [], first?: string): Promise
   }
   const err = new Error(lastErr) as Error & { log?: string[] }; err.log = log; throw err;
 }
+const b64 = (u8: Uint8Array) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(s); };
 const DAILY_LIMIT = Number(Deno.env.get('AI_DAILY_LIMIT') || 10);
 const TZ = 'Asia/Dushanbe';
 
@@ -445,6 +446,11 @@ function buildSystem(o: { why?: string; name?: string; now: ReturnType<typeof no
 - Если человек прислал текст (эссе, ответ на Speaking, перевод) — проверь как экзаменатор IELTS: оценка по критериям (Task Response, Coherence & Cohesion, Lexical Resource, Grammar), примерный балл, каждая ошибка с исправлением, улучшенная версия.
 - Если вопрос простой или это команда в приложении — отвечай коротко и по делу.
 - Заканчивай учебные ответы конкретным заданием или следующим шагом («Сделай сейчас: …»).
+ВЛОЖЕНИЯ (фото, скриншоты, PDF, аудио, документы): пользователь может прислать файл — ты его ВИДИШЬ/СЛЫШИШЬ. Внимательно изучи всё содержимое и опирайся на него, а не на догадки. Если текст плохо виден — скажи, что именно не прочитал.
+- Фото/файл эссе Writing: перепиши текст (если рукопись), оцени по 4 критериям IELTS (TR/TA, CC, LR, GRA) с баллом за каждый, перечисли ошибки «было → надо», дай улучшенную версию на 6.5–7.
+- Аудио Speaking: оцени Fluency, Lexical, Grammar, Pronunciation с баллами, укажи конкретные ошибки и как сказать лучше.
+- Скриншот/фото задания Reading/Listening или ответов: проверь ответы, объясни каждую ошибку и тип вопроса.
+- Расписание школы/уроков, результаты пробника, список дел, требования вуза: извлеки данные и предложи внести их в приложение (пробник — add_mock_test, вуз — add_university или update_university, дела — add_task/change_days); вноси сразу, если пользователь об этом просит.
 - Не соглашайся с ошибкой ради настроения. Если человек отлынивает или план под угрозой — скажи прямо, что это стоит ему баллов, и что делать сейчас.
 - Для свежих фактов (даты экзамена, цены, требования вузов, стипендии, дедлайны, новости, ссылки на материалы) ОБЯЗАТЕЛЬНО используй web_search и опирайся на найденное; не выдумывай. Если результаты общие или не про то — сделай ещё 1–2 более точных запроса (на английском и на русском, с названием города/вуза/организации), и только потом отвечай. Если точной цифры так и не нашёл — прямо скажи, что не нашёл, и дай официальный сайт, где её посмотреть. Опирайся на текст найденных страниц, называй цифры и даты, и указывай, с какого сайта они. Если источники противоречат друг другу — скажи об этом. Ссылки на источники приложение покажет само. Не используй LaTeX и формулы ($…$): для стрелок пиши →.
 ${o.why ? `Его главное «зачем» (напоминай об этом, когда он теряет темп): ${o.why}` : ''}
@@ -540,7 +546,7 @@ function fakeDb(log: string[], fixtures: Record<string, unknown[]> = {}) {
   return { from: (t: string) => mk(t) };
 }
 
-async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<string, any>; model?: string; dialog?: boolean } = {}) {
+async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<string, any>; model?: string; dialog?: boolean; files?: { mime: string; data: string; name?: string }[] } = {}) {
   const now = nowTZ();
   const schedule = [
     ['b1', 'weekday', '07:00', '07:30', 'Утро без телефона', 'morning', 'mind'], ['b2', 'weekday', '08:00', '15:00', 'Школа', 'school', 'other'],
@@ -559,7 +565,8 @@ async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<
     const writes: string[] = []; const t0 = Date.now();
     try {
       const contents = opt.dialog ? dialogHist : [];
-      contents.push({ role: 'user', parts: [{ text: q }] });
+      const att = q === prompts[0] && Array.isArray(opt.files) ? opt.files.flatMap(f => /^text\//.test(f.mime) ? [{ text: `Файл «${f.name || 'файл'}»:\n${new TextDecoder().decode(Uint8Array.from(atob(f.data), c => c.charCodeAt(0)))}` }] : [{ text: `Файл «${f.name || 'файл'}» (${f.mime}):` }, { inlineData: { mimeType: f.mime, data: f.data } }]) : [];
+      contents.push({ role: 'user', parts: [...att, { text: q }] });
       const r = await converse(system, contents, fakeDb(writes, { schedule_blocks: full, day_overrides: [] }), '00000000-0000-0000-0000-000000000000', opt.model, { steps: opt.steps || {} });
       if (opt.dialog) { // в истории оставляем только реплики, как в настоящем чате
         dialogHist.length = 0; dialogHist.push(...prevTurns, { role: 'user', parts: [{ text: q }] }, { role: 'model', parts: [{ text: r.reply }] }); prevTurns.length = 0; prevTurns.push(...dialogHist);
@@ -668,7 +675,7 @@ Deno.serve(async req => {
       }
       return json(out);
     }
-    return json(await diag({ prompts: body.prompts, context: body.context, steps: body.steps, model: body.model, dialog: !!body.dialog }));
+    return json(await diag({ prompts: body.prompts, context: body.context, steps: body.steps, model: body.model, dialog: !!body.dialog, files: Array.isArray(body.files) ? body.files.slice(0, 4) : undefined }));
   }
   const auth = req.headers.get('Authorization');
   if (!auth) return json({ error: 'auth' }, 401);
@@ -753,8 +760,13 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     }
   }
 
+  // вложения: фото, PDF, аудио, видео, текст (файлы уже лежат в хранилище пользователя ai-files/<uid>/…)
+  type FileRef = { path: string; name: string; mime: string; size: number };
+  const files: FileRef[] = (Array.isArray(body.files) ? body.files : []).slice(0, 6)
+    .filter((f: FileRef) => f && typeof f.path === 'string' && f.path.startsWith(user.id + '/') && !f.path.includes('..'))
+    .map((f: FileRef) => ({ path: f.path, name: String(f.name || 'файл').slice(0, 120), mime: String(f.mime || 'application/octet-stream').slice(0, 80), size: Number(f.size) || 0 }));
   const message = String(body.message || '').trim().slice(0, 2000);
-  if (!message) return json({ error: 'empty' }, 400);
+  if (!message && !files.length) return json({ error: 'empty' }, 400);
 
   // ---- чат ----
   let chatId: string | null = typeof body.chat_id === 'string' ? body.chat_id : null;
@@ -776,7 +788,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     db.from('day_tasks').select('id,date,start_time,end_time,title,note,url').gte('date', shift(-1)).lte('date', shift(14)).order('date'),
     db.from('journal').select('date,went_well,went_bad,tomorrow').gte('date', shift(-7)).order('date', { ascending: false }).limit(7),
     db.from('ai_memory').select('id,fact').order('created_at'),
-    chatId ? db.from('ai_messages').select('role,content,created_at').eq('chat_id', chatId).order('created_at', { ascending: false }).limit(14) : Promise.resolve({ data: [] }),
+    chatId ? db.from('ai_messages').select('role,content,files,created_at').eq('chat_id', chatId).order('created_at', { ascending: false }).limit(14) : Promise.resolve({ data: [] }),
     db.from('checks').select('date,done').gte('date', shift(-7)).eq('done', true),
     owner ? db.from('mock_tests').select('id,date,listening,reading,writing,speaking').order('date') : Promise.resolve({ data: [] }),
     owner ? db.from('universities').select('id,name,country,scholarship,deadline,docs_status,category,notes') : Promise.resolve({ data: [] }),
@@ -794,9 +806,26 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
 
   // история: старые → новые; первая реплика должна быть от пользователя
   // deno-lint-ignore no-explicit-any
-  let contents: any[] = (hist.data || []).reverse().map((m: { role: string; content: string }) => ({ role: m.role, parts: [{ text: m.content }] }));
+  const histRows = (hist.data || []).reverse() as { role: string; content: string; files?: FileRef[] | null }[];
+  // файлы: новые + из 3 последних сообщений с файлами (чтобы на уточняющий вопрос ИИ снова видел фото), не больше 14 МБ
+  let budget = 14 * 1024 * 1024; const fileParts = new Map<FileRef, any[]>(); const failedFiles: string[] = [];
+  const withFiles = [...histRows.filter(m => m.role === 'user' && m.files?.length).slice(-3).flatMap(m => m.files!), ...files];
+  for (const f of [...withFiles].reverse()) { // сначала новые
+    try {
+      if (f.size > budget) { if (files.includes(f)) failedFiles.push(`${f.name}: слишком большой`); continue; }
+      const dl = await db.storage.from('ai-files').download(f.path);
+      if (dl.error || !dl.data) throw new Error(dl.error?.message || 'нет файла');
+      const u8 = new Uint8Array(await dl.data.arrayBuffer()); budget -= u8.length;
+      if (/^text\/|json|csv|xml/.test(f.mime)) fileParts.set(f, [{ text: `Файл «${f.name}»:\n${new TextDecoder().decode(u8).slice(0, 60000)}` }]);
+      else fileParts.set(f, [{ text: `Файл «${f.name}» (${f.mime}):` }, { inlineData: { mimeType: f.mime, data: b64(u8) } }]);
+    } catch (e) { if (files.includes(f)) failedFiles.push(`${f.name}: ${String((e as Error).message || e).slice(0, 80)}`); }
+  }
+  const partsFor = (fs?: FileRef[] | null) => (fs || []).flatMap(f => fileParts.get(f) || [{ text: `(было вложение «${f.name}»)` }]);
+  // deno-lint-ignore no-explicit-any
+  let contents: any[] = histRows.map(m => ({ role: m.role, parts: [...(m.role === 'user' ? partsFor(m.files) : []), { text: m.content || '(без текста)' }] }));
   while (contents.length && contents[0].role !== 'user') contents.shift();
-  contents.push({ role: 'user', parts: [{ text: message }] });
+  if (files.length && !fileParts.size && !message) return json({ error: 'files', detail: failedFiles.join('; ') }, 400);
+  contents.push({ role: 'user', parts: [...partsFor(files.filter(f => fileParts.has(f))), { text: message || (files.length ? 'Посмотри вложение и помоги с ним.' : '') }] });
 
   let r;
   const t0iso = new Date().toISOString();
@@ -811,14 +840,15 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
   const t = Date.now();
   if (!chatId) {
-    chatTitle = message.replace(/\s+/g, ' ').slice(0, 48) + (message.length > 48 ? '…' : '');
+    const named = message || ('📎 ' + files.map(f => f.name).join(', '));
+    chatTitle = named.replace(/\s+/g, ' ').slice(0, 48) + (named.length > 48 ? '…' : '');
     const c = await db.from('ai_chats').insert({ user_id: user.id, title: chatTitle }).select('id').single();
     chatId = c.data?.id || null;
     if (chatId && r.actions.length) await db.from('change_log').update({ chat_id: chatId }).is('chat_id', null).eq('source', 'ai').gte('created_at', t0iso);
   } else await db.from('ai_chats').update({ updated_at: new Date(t).toISOString() }).eq('id', chatId);
   await db.from('ai_messages').insert([
-    { user_id: user.id, chat_id: chatId, role: 'user', content: message, created_at: new Date(t).toISOString() },
+    { user_id: user.id, chat_id: chatId, role: 'user', content: message, files: files.length ? files : null, created_at: new Date(t).toISOString() },
     { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, sources: r.sources.length ? r.sources : null, created_at: new Date(t + 1).toISOString() },
   ]);
-  return json({ reply: r.reply, actions: r.actions, failed: r.failed, sources: r.sources, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
+  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
 });

@@ -21,3 +21,10 @@ grant select, insert, update, delete on public.change_log to authenticated;
 -- ИИ: что сделано / что не получилось в ответе (показывается и после перезагрузки чата)
 alter table ai_messages add column if not exists actions jsonb, add column if not exists failed jsonb;
 alter table ai_messages add column if not exists sources jsonb; -- источники из интернета
+
+-- Вложения в чате ИИ (фото, PDF, аудио, текст): приватное хранилище, каждый видит только свою папку
+insert into storage.buckets (id,name,public,file_size_limit) values ('ai-files','ai-files',false,20971520) on conflict (id) do nothing;
+create policy "ai-files own read" on storage.objects for select to authenticated using (bucket_id='ai-files' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "ai-files own insert" on storage.objects for insert to authenticated with check (bucket_id='ai-files' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "ai-files own delete" on storage.objects for delete to authenticated using (bucket_id='ai-files' and (storage.foldername(name))[1] = auth.uid()::text);
+alter table public.ai_messages add column if not exists files jsonb;

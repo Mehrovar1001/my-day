@@ -1238,12 +1238,14 @@ document.addEventListener('click', async e => {
     case 'go-ai': ai.pendingView = el.dataset.v || 'chat'; goTab('ai'); break;
     case 'ai-chip': sendAI(el.dataset.q); break;
     case 'ai-mic': toggleMic(); break;
+    case 'ai-attach': $('#ai-file')?.click(); break;
+    case 'ai-unattach': { const i = ai.att.findIndex(x => x.id === el.dataset.id); if (i >= 0) { URL.revokeObjectURL(ai.att[i].url); ai.att.splice(i, 1); } renderAtt(); break; }
     case 'ai-view': ai.view = el.dataset.v; if (ai.view === 'memory') await loadMemory(); if (ai.view === 'chats') await loadChats(); renderAI(); break;
     case 'ai-new': setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat'; renderAI(); setTimeout(() => $('#ai-q')?.focus(), 50); break;
     case 'ai-open-chat': setChat(el.dataset.id); ai.view = 'chat'; ai.msgs = []; renderAI(); await loadMessages(); renderAI(); break;
     case 'ai-pin': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; c.pinned = !c.pinned; await sb.from('ai_chats').update({ pinned: c.pinned }).eq('id', c.id); await loadChats(); renderAI(); toast(c.pinned ? 'Чат закреплён' : 'Чат откреплён'); break; }
     case 'ai-rename': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; const t = prompt('Название чата', c.title); if (t && t.trim()) { await sb.from('ai_chats').update({ title: t.trim().slice(0, 80) }).eq('id', c.id); await loadChats(); renderAI(); } break; }
-    case 'ai-del-chat': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c || !confirm(`Удалить чат «${c.title}»? Память помощника останется.`)) break; await sb.from('ai_chats').delete().eq('id', c.id); if (ai.chatId === c.id) { setChat(null); ai.msgs = []; } await loadChats(); renderAI(); break; }
+    case 'ai-del-chat': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c || !confirm(`Удалить чат «${c.title}»? Память помощника останется.`)) break; const fm = await sb.from('ai_messages').select('files').eq('chat_id', c.id).not('files', 'is', null); const paths = (fm.data || []).flatMap(m => (m.files || []).map(f => f.path)); if (paths.length) await sb.storage.from('ai-files').remove(paths); await sb.from('ai_chats').delete().eq('id', c.id); if (ai.chatId === c.id) { setChat(null); ai.msgs = []; } await loadChats(); renderAI(); break; }
     case 'why-edit': {
       const st = profile().settings || {};
       modal('Моё «зачем»', `<p class="small muted">Психологи советуют держать перед глазами не только цель, но и причину. В трудный момент именно «зачем» помогает не бросить.</p>
@@ -1355,7 +1357,7 @@ document.addEventListener('submit', e => {
   const fd = new FormData(f);
   if (f.id === 'auth-form') return onAuthSubmit(f);
   if (f.id === 'modal-form') return modalSubmit?.(fd);
-  if (f.id === 'ai-form') { const t = fd.get('q'); f.reset(); return sendAI(t); }
+  if (f.id === 'ai-form') { const t = fd.get('q'); if (!String(t || '').trim() && !ai.att.length) return; f.reset(); return sendAI(t); }
   if (f.id === 'mem-form') { const fact = String(fd.get('fact') || '').trim(); if (fact) { sb.from('ai_memory').insert({ user_id: store.user.id, fact: fact.slice(0, 300) }).then(async () => { await loadMemory(); renderAI(); toast('Запомнил'); }); } return; }
   if (f.id === 'journal-form') {
     save('journal', { date: f.dataset.date, went_well: fd.get('went_well'), went_bad: fd.get('went_bad'), gratitude: [0, 1, 2].map(i => fd.get('g' + i) || ''), tomorrow: [0, 1, 2].map(i => fd.get('t' + i) || '') });
@@ -1400,6 +1402,7 @@ const MODEL_NAMES = {
 const modelName = m => MODEL_NAMES[m] || m;
 const ai = {
   open: false, view: 'chat', msgs: [], chats: [], memory: [], status: null, busy: false, rec: null, loaded: false, q: '',
+  att: [], urls: {}, // вложения к следующему сообщению; ссылки на просмотр файлов из истории
   // при каждом новом входе в приложение — новый чат (прошлые остаются в «Мои чаты»); при перезагрузке страницы во время работы чат сохраняется
   chatId: (() => { try { return sessionStorage.getItem('myday:ai-chat') || null; } catch { return null; } })(), model: lsGet('myday:ai-model', 'auto'),
 };
@@ -1468,8 +1471,9 @@ async function loadChats() {
 }
 async function loadMessages() {
   if (!ai.chatId) { ai.msgs = []; return; }
-  const r = await sb.from('ai_messages').select('role,content,model,actions,failed,sources,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
+  const r = await sb.from('ai_messages').select('role,content,model,actions,failed,sources,files,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
   ai.msgs = r.error ? [] : r.data || [];
+  await signFiles(ai.msgs.flatMap(m => m.files || []));
 }
 async function loadMemory() {
   const r = await sb.from('ai_memory').select('id,fact,created_at').order('created_at', { ascending: false });
@@ -1546,11 +1550,13 @@ function renderAI() {
     <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select></div>
     <div class="ai-list" id="ai-list">
       ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания, дневник и прогресс и могу их менять. Я помню важное о тебе во всех чатах. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
-      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${md(m.content)}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
+      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
       ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
     ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
-    <form id="ai-form" class="ai-form"><textarea id="ai-q" name="q" rows="1" maxlength="2000" placeholder="${navigator.onLine ? 'Напиши или скажи…' : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
+    <div id="ai-att" class="ai-att"></div>
+    <form id="ai-form" class="ai-form"><button type="button" class="icon-btn clip" data-act="ai-attach" aria-label="Прикрепить фото или файл" ${ai.busy ? 'disabled' : ''}>${icon('clip')}</button>
+      <input type="file" id="ai-file" multiple hidden accept="${ATT_ACCEPT}"><textarea id="ai-q" name="q" rows="1" maxlength="2000" placeholder="${navigator.onLine ? 'Сообщение…' : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
       ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">${icon('mic')}</button>` : ''}
       <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">${icon('send')}</button></form>`;
   const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
@@ -1562,23 +1568,117 @@ function renderAI() {
   }
   const ta = $('#ai-q');
   ta?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
+  ta?.addEventListener('paste', e => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addAttachments(fs); } });
   ta?.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; });
+  $('#ai-file')?.addEventListener('change', e => { addAttachments([...e.target.files]); e.target.value = ''; });
+  renderAtt();
   $('#ai-model')?.addEventListener('change', e => { ai.model = e.target.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); });
 }
+// ---------- Вложения в чате ИИ: фото, PDF, аудио, видео, текст, Word ----------
+const ATT_ACCEPT = 'image/*,application/pdf,audio/*,video/mp4,video/quicktime,video/webm,text/plain,text/csv,text/markdown,application/json,.txt,.md,.csv,.json,.docx';
+const ATT_MAX = 6, ATT_TOTAL = 14 * 1024 * 1024;
+const AUDIO_MIME = { mp3: 'audio/mp3', mpeg: 'audio/mp3', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac', aac: 'audio/aac', m4a: 'audio/aac', aiff: 'audio/aiff', aif: 'audio/aiff', webm: 'audio/webm' };
+const fmtSize = n => n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} КБ` : `${(n / 1048576).toFixed(1)} МБ`;
+async function prepImage(file) { // уменьшаем фото до 2000 px — текст читается, а файл в разы легче
+  try {
+    const bmp = await createImageBitmap(file);
+    const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+    if (k === 1 && file.size < 1.5 * 1048576 && /jpe?g|png|webp/.test(file.type)) { bmp.close?.(); return { blob: file, mime: file.type, ext: file.type.split('/')[1].replace('jpeg', 'jpg') }; }
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height); bmp.close?.();
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.86));
+    if (blob) return { blob, mime: 'image/jpeg', ext: 'jpg' };
+  } catch { /* формат, который браузер не открывает (например HEIC) — отправим как есть */ }
+  const ext = (file.name.split('.').pop() || 'jpg').toLowerCase();
+  return { blob: file, mime: file.type || (ext === 'heic' ? 'image/heic' : 'image/jpeg'), ext };
+}
+// текст из .docx (это zip): находим word/document.xml и распаковываем встроенным DecompressionStream
+async function docxText(file) {
+  const buf = new Uint8Array(await file.arrayBuffer()); const dv = new DataView(buf.buffer);
+  let eocd = -1; for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error('не docx');
+  let p = dv.getUint32(eocd + 16, true); const n = dv.getUint16(eocd + 10, true);
+  for (let k = 0; k < n; k++) {
+    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(buf.subarray(p + 46, p + 46 + nl)); p += 46 + nl + el + cl;
+    if (name !== 'word/document.xml') continue;
+    const start = off + 30 + dv.getUint16(off + 26, true) + dv.getUint16(off + 28, true); const data = buf.subarray(start, start + csize);
+    const raw = method === 0 ? data : new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    const xml = new TextDecoder().decode(raw);
+    return xml.replace(/<w:tab\/>/g, '\t').replace(/<\/w:p>/g, '\n').replace(/<w:br\/>/g, '\n').replace(/<[^>]+>/g, '')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').replace(/\n{3,}/g, '\n\n').trim();
+  }
+  throw new Error('в документе нет текста');
+}
+async function addAttachments(list) {
+  for (const file of list) {
+    if (ai.att.length >= ATT_MAX) { toast(`Не больше ${ATT_MAX} файлов за раз`); break; }
+    const ext = (file.name.split('.').pop() || '').toLowerCase(); const type = file.type || '';
+    const a = { id: Math.random().toString(36).slice(2, 10), name: file.name || 'файл', ready: false, url: '', kind: 'file' };
+    ai.att.push(a); renderAtt();
+    try {
+      if (type.startsWith('image/') || /^(heic|heif)$/.test(ext)) { Object.assign(a, await prepImage(file), { kind: 'image' }); }
+      else if (type === 'application/pdf' || ext === 'pdf') Object.assign(a, { blob: file, mime: 'application/pdf', ext: 'pdf' });
+      else if (type.startsWith('audio/') || AUDIO_MIME[ext] && !type.startsWith('video/')) Object.assign(a, { blob: file, mime: AUDIO_MIME[ext] || type, ext: ext || 'mp3', kind: 'audio' });
+      else if (type.startsWith('video/')) Object.assign(a, { blob: file, mime: type === 'video/quicktime' ? 'video/quicktime' : type, ext: ext || 'mp4', kind: 'video' });
+      else if (ext === 'docx') { const t = await docxText(file); Object.assign(a, { blob: new Blob([t], { type: 'text/plain' }), mime: 'text/plain', ext: 'txt' }); }
+      else if (/^text\//.test(type) || /^(txt|md|csv|json)$/.test(ext)) Object.assign(a, { blob: file, mime: type === 'text/csv' || ext === 'csv' ? 'text/csv' : ext === 'json' ? 'application/json' : 'text/plain', ext: ext || 'txt' });
+      else throw new Error('такой формат помощник не читает. Подойдут фото, PDF, Word (.docx), текст, аудио, видео');
+      const total = ai.att.reduce((s, x) => s + (x.blob?.size || 0), 0);
+      if (a.blob.size > ATT_TOTAL || total > ATT_TOTAL) throw new Error(`слишком большой (${fmtSize(a.blob.size)}). Максимум ${fmtSize(ATT_TOTAL)} за одно сообщение`);
+      a.url = URL.createObjectURL(a.blob); a.ready = true;
+    } catch (e) { ai.att = ai.att.filter(x => x !== a); toast(`«${a.name}»: ${e.message || 'не получилось открыть'}`); }
+    renderAtt();
+  }
+}
+function renderAtt() {
+  const box = $('#ai-att'); if (!box) return;
+  box.innerHTML = ai.att.map(a => `<div class="att ${a.ready ? '' : 'wait'}">${a.kind === 'image' && a.url ? `<img src="${a.url}" alt="">` : `<span class="att-ic">${icon(a.kind === 'audio' ? 'mic' : 'file')}</span><span class="att-name">${esc(a.name)}</span>`}<button type="button" class="att-x" data-act="ai-unattach" data-id="${a.id}" aria-label="Убрать">${icon('x', 'sm')}</button></div>`).join('');
+  box.classList.toggle('on', ai.att.length > 0);
+}
+async function signFiles(files) {
+  const need = files.map(f => f.path).filter(p => !ai.urls[p] && !p.startsWith('local:'));
+  if (!need.length) return;
+  const r = await sb.storage.from('ai-files').createSignedUrls(need, 3600);
+  (r.data || []).forEach(x => { if (x.signedUrl) ai.urls[x.path] = x.signedUrl; });
+}
+function msgFiles(files) {
+  return `<div class="msg-files">${files.map(f => { const u = ai.urls[f.path];
+    if (/^image\//.test(f.mime) && u) return `<a class="mf-img" href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="${esc(f.name)}" loading="lazy"></a>`;
+    if (/^audio\//.test(f.mime) && u) return `<audio class="mf-audio" controls preload="none" src="${esc(u)}"></audio>`;
+    return `<${u ? `a href="${esc(u)}" target="_blank" rel="noopener"` : 'span'} class="mf-file">${icon('file', 'sm')}<span>${esc(f.name)}</span><small>${fmtSize(f.size || 0)}</small></${u ? 'a' : 'span'}>`; }).join('')}</div>`;
+}
 async function sendAI(text) {
-  text = String(text || '').trim(); if (!text || ai.busy) return;
+  text = String(text || '').trim(); const att = ai.att.filter(a => a.ready);
+  if ((!text && !att.length) || ai.busy) return;
+  if (ai.att.some(a => !a.ready)) return toast('Подожди, файл ещё готовится…');
   if (!navigator.onLine) return toast('Для помощника нужен интернет');
-  ai.view = 'chat'; ai.fresh = false;
-  ai.anchor = null; ai.msgs.push({ role: 'user', content: text }); ai.busy = true; renderAI();
+  ai.view = 'chat'; ai.fresh = false; ai.att = [];
+  const local = att.map(a => ({ path: 'local:' + a.id, name: a.name, mime: a.mime, size: a.blob.size }));
+  att.forEach(a => { ai.urls['local:' + a.id] = a.url; });
+  ai.anchor = null; ai.msgs.push({ role: 'user', content: text, files: local.length ? local : undefined }); ai.busy = true; renderAI();
+  // файлы — в личное хранилище (видит только владелец), сервер передаёт их Gemini
+  let files = [];
+  if (att.length) {
+    const up = await Promise.all(att.map(async a => {
+      const path = `${store.user.id}/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${a.ext}`;
+      const r = await sb.storage.from('ai-files').upload(path, a.blob, { contentType: a.mime, upsert: false });
+      if (r.error) return null; ai.urls[path] = a.url; return { path, name: a.name, mime: a.mime, size: a.blob.size };
+    }));
+    files = up.filter(Boolean);
+    if (!files.length) { ai.busy = false; ai.msgs.push({ role: 'model', content: 'Не удалось загрузить файл. Проверь интернет и попробуй ещё раз.', error: true }); renderAI(); return; }
+    if (files.length < att.length) toast('Часть файлов не загрузилась');
+    ai.msgs[ai.msgs.length - 1].files = files;
+  }
   const ctxText = aiContext();
-  const r = await aiCall({ message: text, context: ctxText, steps: aiSteps, chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model });
+  const r = await aiCall({ message: text, files, context: ctxText, steps: aiSteps, chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model });
   ai.busy = false;
   if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, used: r.used, limit: r.limit };
-  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.' }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
+  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.', files: `Не получилось прочитать файл${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй другой формат (фото, PDF, текст).` }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
   ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model });
   if (r.chat_id && r.chat_id !== ai.chatId) setChat(r.chat_id);
   ai.anchor = err ? null : ai.msgs.length - 2; // индекс вопроса, после него — ответ
-  if (r.chat_id && !ai.chats.some(c => c.id === r.chat_id)) ai.chats.unshift({ id: r.chat_id, title: r.title || text.slice(0, 48), pinned: false, updated_at: new Date().toISOString() });
+  if (r.chat_id && !ai.chats.some(c => c.id === r.chat_id)) ai.chats.unshift({ id: r.chat_id, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, updated_at: new Date().toISOString() });
   renderAI();
   if (!err) loadChats().then(() => { if (ai.open && ai.view === 'chat' && !ai.busy) { const keep = $('#ai-q')?.value || ''; renderAI(); if ($('#ai-q')) $('#ai-q').value = keep; } });
   if (r.changed || (r.actions || []).length) { planCache.clear(); await pull(); toast('Помощник обновил твои данные ✨'); }
