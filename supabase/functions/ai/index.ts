@@ -104,7 +104,7 @@ const TOOLS = [{
     { name: 'update_block', description: 'Изменить блок ПОСТОЯННОГО распорядка навсегда (на все такие дни впредь). Только если человек явно сказал «всегда», «навсегда», «постоянно», «в расписании», «каждый день теперь».', parameters: { type: 'OBJECT', properties: {
       id: S('id блока'), start_time: S('HH:MM'), end_time: S('HH:MM'), title: S('Название'), area: S('Направление', { enum: AREAS }), steps: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['id'] } },
     { name: 'delete_block', description: 'Удалить блок постоянного распорядка по id.', parameters: { type: 'OBJECT', properties: { id: S('id блока') }, required: ['id'] } },
-    { name: 'set_day_off', description: 'Сделать конкретную дату днём отдыха (обычный распорядок не удаляется; день НЕ засчитывается как выполненный; невыполненные дела автоматически перенесутся на следующий день).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD'), note: S('Причина/заметка') }, required: ['date'] } },
+    { name: 'set_day_off', description: 'Сделать конкретную дату днём отдыха (обычный распорядок не удаляется; день НЕ засчитывается как выполненный; невыполненные шаги и дополнительные дела этого дня сами переносятся на следующий день — отдельно change_days/update_task НЕ вызывай).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD'), note: S('Причина/заметка'), keep_tasks: { type: 'BOOLEAN', description: 'true — оставить дополнительные дела на этот день (по умолчанию они переносятся на следующий день)' } }, required: ['date'] } },
     { name: 'set_day_plan', description: 'Задать ОСОБОЕ расписание только на одну дату (например, появилась работа). Передай ПОЛНЫЙ список блоков на этот день.', parameters: { type: 'OBJECT', properties: {
       date: S('YYYY-MM-DD'), note: S('Заметка'), blocks: { type: 'ARRAY', items: BLOCK_ITEM } }, required: ['date', 'blocks'] } },
     { name: 'clear_day_override', description: 'Вернуть обычный распорядок на дату или даты (убрать отдых/особое расписание).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD'), dates: { type: 'ARRAY', items: { type: 'STRING' } } } } },
@@ -208,9 +208,23 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
       const r = await db.from('schedule_blocks').delete().eq('id', a.id).select('id,title,start_time,end_time');
       return r.data?.length ? { ok: true, info: `удалён блок «${r.data[0].title}» ${r.data[0].start_time}–${r.data[0].end_time}` } : fail(r.error?.message || 'блок не найден');
     }
-    case 'set_day_off':
+    case 'set_day_off': {
       if (!isDate(a.date)) return fail('неверная дата');
-      return check(await db.from('day_overrides').upsert({ user_id: uid, date: a.date, mode: 'off', note: a.note || null, blocks: [], updated_at: new Date().toISOString() }), `${a.date} — день отдыха`);
+      const w = await db.from('day_overrides').upsert({ user_id: uid, date: a.date, mode: 'off', note: a.note || null, blocks: [], updated_at: new Date().toISOString() });
+      if (w.error) return fail(w.error.message);
+      // дополнительные дела этого дня переезжают на следующий день, в свободное время (если не просили оставить)
+      const moved: string[] = [];
+      if (a.keep_tasks !== true) {
+        const nd = new Date(a.date + 'T00:00:00Z'); nd.setUTCDate(nd.getUTCDate() + 1); const next = nd.toISOString().slice(0, 10);
+        const tk = await db.from('day_tasks').select('id,title,start_time,end_time').eq('date', a.date);
+        for (const t of tk.data || []) {
+          const len = Math.max(5, toM(t.end_time) - toM(t.start_time)); const st = await findFreeSlot(db, next, len);
+          const u = await db.from('day_tasks').update({ date: next, start_time: st, end_time: toHM(toM(st) + len), updated_at: new Date().toISOString() }).eq('id', t.id);
+          if (!u.error) moved.push(`«${t.title}» → ${next} ${st}`);
+        }
+      }
+      return { ok: true, info: `${a.date} — день отдыха${moved.length ? `; дела перенесены на завтра: ${moved.join(', ')}` : ''}` };
+    }
     case 'set_day_plan': {
       if (!isDate(a.date)) return fail('неверная дата');
       const blocks = (a.blocks || []).filter((b: { start_time: unknown; end_time: unknown }) => isTime(b.start_time) && isTime(b.end_time))
@@ -228,7 +242,7 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
       const changes = (Array.isArray(a.changes) ? a.changes : []).filter((c: { block_id?: string }) => c && c.block_id)
         .map((c: { block_id: string; start_time?: string; end_time?: string; title?: string; delete?: boolean; replace?: string }) => ({ block_id: String(c.block_id), start_time: isTime(c.start_time) ? c.start_time : undefined, end_time: isTime(c.end_time) ? c.end_time : undefined, title: c.title, delete: !!c.delete, replace: c.replace ? String(c.replace) : undefined }));
       const adds = (Array.isArray(a.add_blocks) ? a.add_blocks : []).filter((b: { start_time: unknown; end_time: unknown }) => isTime(b.start_time) && isTime(b.end_time));
-      if (!changes.length && !adds.length) return fail('нечего менять');
+      if (!changes.length && !adds.length) return fail('не указано, что менять: нужны changes (block_id + новое время) или add_blocks');
       const [perm, ovs] = await Promise.all([
         db.from('schedule_blocks').select('id,day_type,start_time,end_time,title,kind,area,steps_text').eq('deleted', false),
         db.from('day_overrides').select('date,mode,blocks').in('date', dates),
@@ -253,6 +267,7 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
         if (w.error) skipped.push(`${date}: ${w.error.message}`); else done.push(date);
         if (date === dates[0]) ctx.lastNotes = r.notes;
       }
+      if (!done.length && skipped.length && skipped.every(x => /день отдыха/.test(x))) return { ok: true, readOnly: true, info: 'это день отдыха — расписания на нём нет, менять нечего' };
       if (!done.length) return fail(skipped.join('; ') || 'ничего не изменено');
       const fmt = (d: string) => { const x = new Date(d + 'T00:00:00Z'); return `${x.getUTCDate()}.${String(x.getUTCMonth() + 1).padStart(2, '0')}`; };
       return { ok: true, info: `только на ${done.length === 1 ? fmt(done[0]) : `${done.length} дн. (${done.map(fmt).join(', ')})`}: ${(ctx.lastNotes || []).slice(0, 6).join('; ')}${skipped.length ? ` · пропущено: ${skipped.join('; ')}` : ''}` };
@@ -555,7 +570,8 @@ async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<
   ].map(([id, day_type, start_time, end_time, title, kind, area]) => ({ id, day_type, start_time, end_time, title, kind, area }));
   const full = [...schedule, { id: 'b0', day_type: 'weekday', start_time: '15:00', end_time: '16:00', title: 'Обед и отдых', kind: 'rest', area: 'rest' }, { id: 'b45', day_type: 'weekday', start_time: '18:30', end_time: '19:00', title: 'Душ и ужин', kind: 'rest', area: 'rest' }, { id: 'b55', day_type: 'weekday', start_time: '20:40', end_time: '21:40', title: 'Свободное время', kind: 'free', area: 'rest' },
     { id: 's1', day_type: 'saturday', start_time: '09:00', end_time: '12:00', title: 'Пробный тест', kind: 'mock', area: 'ielts' }, { id: 's2', day_type: 'sunday', start_time: '10:00', end_time: '12:00', title: 'IELTS: разбор ошибок', kind: 'mistakes', area: 'ielts' }];
-  const snapshot = { profile: { name: 'Тест' }, schedule: full, reminders: [], day_overrides_next_14_days: [] };
+  const tasksFx = [{ id: 't1', date: now.date, start_time: '21:00', end_time: '21:30', title: 'Посмотреть шаблоны Writing Task 2' }];
+  const snapshot = { profile: { name: 'Тест' }, schedule: full, reminders: [], day_overrides_next_14_days: [], extra_tasks: tasksFx };
   const system = buildSystem({ name: 'Тест', now, owner: true, memory: [], snapshot, context: opt.context });
   const prompts = Array.isArray(opt.prompts) && opt.prompts.length ? opt.prompts.map(String).slice(0, 8) : ['Привет', 'Сегодня я занят. Переведи мои дела на завтра, чтоб сегодня был свободный день'];
   const out = [];
@@ -567,7 +583,7 @@ async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<
       const contents = opt.dialog ? dialogHist : [];
       const att = q === prompts[0] && Array.isArray(opt.files) ? opt.files.flatMap(f => /^text\//.test(f.mime) ? [{ text: `Файл «${f.name || 'файл'}»:\n${new TextDecoder().decode(Uint8Array.from(atob(f.data), c => c.charCodeAt(0)))}` }] : [{ text: `Файл «${f.name || 'файл'}» (${f.mime}):` }, { inlineData: { mimeType: f.mime, data: f.data } }]) : [];
       contents.push({ role: 'user', parts: [...att, { text: q }] });
-      const r = await converse(system, contents, fakeDb(writes, { schedule_blocks: full, day_overrides: [] }), '00000000-0000-0000-0000-000000000000', opt.model, { steps: opt.steps || {} });
+      const r = await converse(system, contents, fakeDb(writes, { schedule_blocks: full, day_overrides: [], day_tasks: tasksFx }), '00000000-0000-0000-0000-000000000000', opt.model, { steps: opt.steps || {} });
       if (opt.dialog) { // в истории оставляем только реплики, как в настоящем чате
         dialogHist.length = 0; dialogHist.push(...prevTurns, { role: 'user', parts: [{ text: q }] }, { role: 'model', parts: [{ text: r.reply }] }); prevTurns.length = 0; prevTurns.push(...dialogHist);
       }
