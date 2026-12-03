@@ -35,7 +35,8 @@ async function gemini(payload: any, log: string[] = [], first?: string): Promise
     for (let attempt = 0; attempt < 4; attempt++) {
       const think = variants[v];
       const body = { ...payload, generationConfig: { ...payload.generationConfig, ...(think ? { thinkingConfig: think } : {}) } };
-      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 9000);
+      // умным моделям нужно время подумать: первой (основной) даём до 35 с, запасным — до 15 с
+      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), m === order[0] ? 35000 : 15000);
       const t0 = Date.now();
       let res: Response; let data: any = {};
       try {
@@ -47,7 +48,7 @@ async function gemini(payload: any, log: string[] = [], first?: string): Promise
         clearTimeout(timer); lastErr = 'timeout'; log.push(`${m}: timeout`); skipUntil[m] = Date.now() + 60000; break;
       }
       clearTimeout(timer);
-      log.push(`${m}${think ? ' ' + JSON.stringify(think) : ''}: ${res.status} ${Date.now() - t0}ms`);
+      log.push(`${m}${think ? ' ' + JSON.stringify(think) : ''}: ${res.status} ${Date.now() - t0}ms${res.ok ? '' : ' ' + String(data?.error?.message || '').slice(0, 90)}`);
       if (res.ok) { thinkOk[m] = v; return { data, model: m }; }
       lastErr = data?.error?.message || `Gemini ${res.status}`;
       if (res.status === 400 && /think/i.test(lastErr) && v < variants.length - 1) { v++; thinkOk[m] = v; continue; }
@@ -100,7 +101,7 @@ const TOOLS = [{
     { name: 'set_day_plan', description: 'Задать ОСОБОЕ расписание только на одну дату (например, появилась работа). Передай ПОЛНЫЙ список блоков на этот день.', parameters: { type: 'OBJECT', properties: {
       date: S('YYYY-MM-DD'), note: S('Заметка'), blocks: { type: 'ARRAY', items: BLOCK_ITEM } }, required: ['date', 'blocks'] } },
     { name: 'clear_day_override', description: 'Вернуть обычный распорядок на дату (убрать отдых/особое расписание).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD') }, required: ['date'] } },
-    { name: 'add_reminder', description: 'Добавить напоминание. Либо days (дни недели 0=вс…6=сб), либо date для разового.', parameters: { type: 'OBJECT', properties: {
+    { name: 'add_reminder', description: 'Добавить напоминание. По умолчанию РАЗОВОЕ: передай date (сегодня, если день не назван). days (0=вс…6=сб) — ТОЛЬКО если человек явно сказал «каждый день», «по будням», «по понедельникам» и т. п.', parameters: { type: 'OBJECT', properties: {
       title: S('Текст'), time: S('HH:MM'), days: { type: 'ARRAY', items: { type: 'INTEGER' } }, date: S('YYYY-MM-DD') }, required: ['title', 'time'] } },
     { name: 'update_reminder', description: 'Изменить напоминание по id.', parameters: { type: 'OBJECT', properties: {
       id: S('id'), title: S('Текст'), time: S('HH:MM'), days: { type: 'ARRAY', items: { type: 'INTEGER' } }, date: S('YYYY-MM-DD'), active: { type: 'BOOLEAN' } }, required: ['id'] } },
@@ -119,6 +120,19 @@ const TOOLS = [{
       date: S('YYYY-MM-DD'), title: S('Коротко, что сделать'), note: S('Пояснение: что это и зачем, как начать (1–3 предложения)'), url: S('Ссылка, если есть'),
       minutes: { type: 'INTEGER', description: 'Сколько минут займёт (по умолчанию 30)' }, start_time: S('HH:MM, только если пользователь сам назвал время') }, required: ['date', 'title'] } },
     { name: 'delete_task', description: 'Удалить дополнительное дело по id.', parameters: { type: 'OBJECT', properties: { id: S('id дела') }, required: ['id'] } },
+    { name: 'mark_steps', description: 'Отметить шаги/дела дня выполненными или снять отметку. ids — короткие номера шагов из плана (s1, s2…).', parameters: { type: 'OBJECT', properties: {
+      ids: { type: 'ARRAY', items: { type: 'STRING' } }, done: { type: 'BOOLEAN', description: 'true — сделано, false — снять отметку' } }, required: ['ids'] } },
+    { name: 'update_task', description: 'Изменить дополнительное дело по id: перенести на другую дату/время, переименовать, поменять пояснение, ссылку или длительность.', parameters: { type: 'OBJECT', properties: {
+      id: S('id дела'), date: S('YYYY-MM-DD'), start_time: S('HH:MM'), minutes: { type: 'INTEGER' }, title: S('Название'), note: S('Пояснение'), url: S('Ссылка') }, required: ['id'] } },
+    { name: 'update_university', description: 'Изменить вуз по id (дедлайн, статус документов, категория, заметки, стипендия, страна).', parameters: { type: 'OBJECT', properties: {
+      id: S('id вуза'), name: S('Название'), country: S('Страна'), scholarship: S('Стипендия'), deadline: S('YYYY-MM-DD'), category: S('Категория', { enum: ['dream', 'real', 'safe'] }),
+      docs_status: S('Документы: не начато, собираю, подано, есть ответ', { enum: ['not_started', 'collecting', 'submitted', 'answer'] }), notes: S('Заметки') }, required: ['id'] } },
+    { name: 'delete_university', description: 'Удалить вуз по id.', parameters: { type: 'OBJECT', properties: { id: S('id вуза') }, required: ['id'] } },
+    { name: 'delete_mock_test', description: 'Удалить запись пробного теста по id.', parameters: { type: 'OBJECT', properties: { id: S('id пробника') }, required: ['id'] } },
+    { name: 'set_skill_active', description: 'Поставить навык на паузу или возобновить (по id).', parameters: { type: 'OBJECT', properties: { id: S('id навыка'), active: { type: 'BOOLEAN' } }, required: ['id', 'active'] } },
+    { name: 'set_goal', description: 'Записать главное «зачем» пользователя (его мотивацию), которое показывается в приложении.', parameters: { type: 'OBJECT', properties: { why: S('Текст') }, required: ['why'] } },
+    { name: 'set_settings', description: 'Изменить настройки приложения: тема и мотивационные письма.', parameters: { type: 'OBJECT', properties: {
+      theme: S('Тема', { enum: ['light', 'dark', 'system'] }), morning_letter: { type: 'BOOLEAN', description: 'Утреннее письмо' }, block_letters: { type: 'BOOLEAN', description: 'Письма в начале блоков' } } } },
     { name: 'set_name', description: 'Изменить имя пользователя в профиле.', parameters: { type: 'OBJECT', properties: { name: S('Имя') }, required: ['name'] } },
   ],
 }];
@@ -159,7 +173,7 @@ const area = (a: unknown) => (AREAS.includes(String(a)) ? String(a) : 'other');
 const steps = (s: unknown) => Array.isArray(s) ? s.map(String).filter(Boolean).slice(0, 15).join('\n') : null;
 
 // deno-lint-ignore no-explicit-any
-async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok: boolean; info: string }> {
+async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any> } = {}): Promise<{ ok: boolean; info: string }> {
   const fail = (info: string) => ({ ok: false, info });
   const check = (r: { error: unknown }, info: string) => (r.error ? fail(String((r.error as { message?: string }).message || r.error)) : { ok: true, info });
   switch (name) {
@@ -198,8 +212,10 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
       return check(await db.from('day_overrides').delete().eq('date', a.date), `${a.date} — обычный распорядок`);
     case 'add_reminder': {
       if (!isTime(a.time)) return fail('неверное время');
-      const row = { user_id: uid, title: String(a.title).slice(0, 120), time: a.time, days: isDate(a.date) ? [] : (a.days?.length ? a.days.filter((d: number) => d >= 0 && d <= 6) : [0, 1, 2, 3, 4, 5, 6]), date: isDate(a.date) ? a.date : null, active: true };
-      return check(await db.from('reminders').insert(row), `напоминание «${a.title}» в ${a.time}`);
+      const days = Array.isArray(a.days) ? a.days.map(Number).filter((d: number) => d >= 0 && d <= 6) : [];
+      const once = isDate(a.date) || !days.length; const date = isDate(a.date) ? a.date : nowTZ().date;
+      const row = { user_id: uid, title: String(a.title).slice(0, 120), time: a.time, days: once ? [] : days, date: once ? date : null, active: true };
+      return check(await db.from('reminders').insert(row), `напоминание «${a.title}» ${once ? (date === nowTZ().date ? 'сегодня' : date) : days.length === 7 ? 'каждый день' : 'по дням ' + days.join(',')} в ${a.time}`);
     }
     case 'update_reminder': {
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
@@ -256,6 +272,64 @@ async function runTool(db: any, uid: string, name: string, a: any): Promise<{ ok
       const r = await db.from('day_tasks').delete().eq('id', a.id).select('id,title');
       return r.data?.length ? { ok: true, info: `удалено дело «${r.data[0].title}»` } : fail(r.error?.message || 'не найдено');
     }
+    case 'mark_steps': {
+      const ids = (Array.isArray(a.ids) ? a.ids : []).map(String); const done = a.done !== false;
+      const rows = ids.map((id: string) => ctx.steps?.[id]).filter(Boolean).map((x: { date: string; key: string; area: string | null; min: number; m: string | null }) => ({
+        user_id: uid, date: x.date, step_key: String(x.key), done, area: x.area || null, minutes: Number(x.min) || 0, mandala: x.m || null, updated_at: new Date().toISOString() }));
+      if (!rows.length) return fail('шаги не найдены — нужны номера вида s1, s2 из плана');
+      const titles = ids.map((id: string) => ctx.steps?.[id]?.t).filter(Boolean).slice(0, 4).join('; ');
+      return check(await db.from('checks').upsert(rows, { onConflict: 'user_id,date,step_key' }), `${done ? 'отмечено ✓' : 'снята отметка'}: ${titles}${rows.length > 4 ? ` и ещё ${rows.length - 4}` : ''}`);
+    }
+    case 'update_task': {
+      const ex = await db.from('day_tasks').select('*').eq('id', a.id).maybeSingle();
+      if (!ex.data) return fail('дело не найдено');
+      const t = ex.data; const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (a.date !== undefined) { if (!isDate(a.date)) return fail('неверная дата'); patch.date = a.date; }
+      if (a.title) patch.title = String(a.title).slice(0, 120);
+      if (a.note !== undefined) patch.note = a.note ? String(a.note).slice(0, 600) : null;
+      if (a.url !== undefined) patch.url = typeof a.url === 'string' && /^https?:\/\//i.test(a.url.trim()) ? a.url.trim().slice(0, 500) : null;
+      const len = a.minutes ? Math.max(5, Math.min(240, Number(a.minutes))) : Math.max(5, toM(t.end_time) - toM(t.start_time));
+      if (a.start_time !== undefined) { if (!isTime(a.start_time)) return fail('неверное время'); patch.start_time = a.start_time; }
+      else if (patch.date && patch.date !== t.date) patch.start_time = await findFreeSlot(db, String(patch.date), len);
+      const st = String(patch.start_time || t.start_time); patch.end_time = toHM(toM(st) + len);
+      return check(await db.from('day_tasks').update(patch).eq('id', a.id), `дело «${patch.title || t.title}» → ${patch.date || t.date} ${st}–${patch.end_time}`);
+    }
+    case 'update_university': {
+      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      for (const k of ['name', 'country', 'scholarship', 'notes']) if (a[k] !== undefined) patch[k] = a[k] ? String(a[k]).slice(0, 500) : null;
+      if (a.deadline !== undefined) patch.deadline = isDate(a.deadline) ? a.deadline : null;
+      if (['dream', 'real', 'safe'].includes(a.category)) patch.category = a.category;
+      if (['not_started', 'collecting', 'submitted', 'answer'].includes(a.docs_status)) patch.docs_status = a.docs_status;
+      const r = await db.from('universities').update(patch).eq('id', a.id).select('name');
+      return r.data?.length ? { ok: true, info: `вуз «${r.data[0].name}» обновлён` } : fail(r.error?.message || 'вуз не найден');
+    }
+    case 'delete_university': {
+      const r = await db.from('universities').delete().eq('id', a.id).select('name');
+      return r.data?.length ? { ok: true, info: `удалён вуз «${r.data[0].name}»` } : fail(r.error?.message || 'вуз не найден');
+    }
+    case 'delete_mock_test': {
+      const r = await db.from('mock_tests').delete().eq('id', a.id).select('date');
+      return r.data?.length ? { ok: true, info: `удалён пробник ${r.data[0].date}` } : fail(r.error?.message || 'не найден');
+    }
+    case 'set_skill_active': {
+      const r = await db.from('skills').update({ active: !!a.active, updated_at: new Date().toISOString() }).eq('id', a.id).select('name');
+      return r.data?.length ? { ok: true, info: `навык «${r.data[0].name}» ${a.active ? 'возобновлён' : 'на паузе'}` } : fail(r.error?.message || 'навык не найден');
+    }
+    case 'set_goal':
+    case 'set_settings': {
+      const ex = await db.from('profiles').select('settings,theme').eq('id', uid).maybeSingle();
+      const st = { ...(ex.data?.settings || {}) }; const patch: Record<string, unknown> = { updated_at: new Date().toISOString() }; const info: string[] = [];
+      if (name === 'set_goal') { st.why = String(a.why || '').slice(0, 500); info.push('главное «зачем» обновлено'); }
+      else {
+        if (['light', 'dark', 'system'].includes(a.theme)) { patch.theme = a.theme; info.push(`тема: ${({ light: 'светлая', dark: 'тёмная', system: 'авто' } as Record<string, string>)[a.theme]}`); }
+        const lt = { ...(st.letters || {}) };
+        if (typeof a.morning_letter === 'boolean') { lt.morning = a.morning_letter; info.push(`утреннее письмо ${a.morning_letter ? 'вкл' : 'выкл'}`); }
+        if (typeof a.block_letters === 'boolean') { lt.blocks = a.block_letters; info.push(`письма блоков ${a.block_letters ? 'вкл' : 'выкл'}`); }
+        st.letters = lt;
+      }
+      if (!info.length) return fail('нечего менять');
+      return check(await db.from('profiles').update({ ...patch, settings: st }).eq('id', uid), info.join(', '));
+    }
     case 'set_name':
       return check(await db.from('profiles').update({ name: String(a.name).slice(0, 60), updated_at: new Date().toISOString() }).eq('id', uid), `имя: ${a.name}`);
   }
@@ -271,12 +345,16 @@ function buildSystem(o: { why?: string; name?: string; now: ReturnType<typeof no
 Отвечай сразу, по-русски, дружелюбно, коротко (1–4 предложения) и по делу, без давления. Поддерживай, если день не получился.
 ${o.why ? `Его главное «зачем» (напоминай об этом, когда нужна мотивация): ${o.why}` : ''}
 Как психолог: дели большое на маленькие шаги, предлагай начать с 5 минут, хвали за прогресс, а не за идеал; если человек устал — предложи режим минимума, а не отказ от всего.
+Ты — главный помощник приложения и управляешь ВСЕМИ его данными: распорядком, днями, шагами и галочками, делами, напоминаниями, дневником, пробниками, вузами, навыками, настройками и памятью. Если человек просит что-то сделать в приложении — СДЕЛАЙ это вызовом функции, а не советом «сделай сам».
+САМОЕ ВАЖНОЕ: никогда не пиши «поставил», «добавил», «отметил», «перенёс», если в этом ответе ты НЕ вызвал функцию и она не вернула ok:true. Если функция вернула ошибку — честно скажи, что не получилось и почему. Если нужной функции нет — честно скажи, что этого пока не умеешь.
 Ты можешь МЕНЯТЬ данные пользователя только через функции. Правила:
 - «Сегодня/в такой-то день не могу заниматься», «сегодня занят, освободи день» → set_day_off на эту дату (распорядок не удаляй).
 - Невыполненные дела приложение САМО переносит на следующий день (карточка «Перенесено»), поэтому для «перенеси дела на завтра» достаточно set_day_off на сегодня (и, если просят, set_tasks_for_day на завтра).
 - Разовое изменение одного дня (появилась работа, перенести блок только сегодня) → set_day_plan с ПОЛНЫМ списком блоков на этот день: возьми обычный распорядок этого типа дня и измени нужное.
 - Постоянные изменения → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday).
-- Напоминания → add_reminder / update_reminder / delete_reminder (days: 0=вс … 6=сб).
+- Напоминания → add_reminder / update_reminder / delete_reminder. «Напомни …» без слов «каждый день/по будням» — это РАЗОВОЕ напоминание: передай date (сегодня или названный день). Если время не названо — выбери разумное свободное время и скажи какое.
+- «Я сделал …», «отметь …», «сними галочку» → mark_steps с номерами шагов (s1, s2…) из плана ниже. Можно отметить сразу несколько.
+- Перенести/изменить дополнительное дело → update_task; удалить → delete_task. Вузы → add_university / update_university / delete_university. Пробник → add_mock_test / delete_mock_test. Навык на паузу → set_skill_active. Мотивация «зачем» → set_goal. Тема и письма → set_settings.
 - Важные долгие факты о человеке (работа, цели, расписание, привычки, предпочтения, имена близких) → remember. Память общая для ВСЕХ чатов, поэтому запоминай всё, что пригодится потом. Не дублируй уже записанное.
 - Дневник → write_journal; баллы пробника → add_mock_test; новый вуз → add_university; имя → set_name.
 - Новое дополнительное дело («попробовать программу из видео», «посмотреть лекцию», «сходить в банк») → add_task. В note коротко объясни, что это и зачем и с чего начать; если пользователь не объяснил, что за программа, — объясни сам по своим знаниям (не выдумывай, если не знаешь — так и скажи). Ссылку передай в url. Если время не названо — не передавай start_time: дело само встанет в свободное время. После добавления скажи, на какое время поставил.
@@ -288,13 +366,13 @@ ${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план 
 ${(o.memory || []).map((m: { id: string; fact: string }) => `- [${m.id}] ${m.fact}`).join('\n') || '(пока пусто)'}
 ${o.otherChats ? `Недавние разговоры в других чатах (для связи между чатами):\n${o.otherChats}\n` : ''}Данные пользователя (JSON):
 ${JSON.stringify(o.snapshot).slice(0, 12000)}
-${o.context ? `План на сегодня и завтра, как его видит пользователь в приложении:\n${String(o.context).slice(0, 5000)}` : ''}`;
+${o.context ? `План на сегодня и завтра, как его видит пользователь в приложении:\n${String(o.context).slice(0, 16000)}` : ''}`;
 }
 
 // Диалог с Gemini: до 5 раундов вызова функций
 // deno-lint-ignore no-explicit-any
-async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null } = {}) {
-  const actions: string[] = []; const log: string[] = []; let reply = ''; let model = first || MODEL;
+async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any> } = {}) {
+  const actions: string[] = []; const failed: string[] = []; const log: string[] = []; let reply = ''; let model = first || MODEL;
   for (let round = 0; round < 5; round++) {
     const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 1200 } }, log, round === 0 ? first : model);
     model = r.model;
@@ -310,19 +388,20 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
     const responses: any[] = [];
     for (const c of calls) {
       const args = c.functionCall.args || {};
-      const res = await runTool(db, uid, c.functionCall.name, args);
+      const res = await runTool(db, uid, c.functionCall.name, args, { steps: meta.steps });
       if (res.ok) {
         actions.push(res.info);
         await db.from('change_log').insert({ user_id: uid, source: 'ai', action: c.functionCall.name, summary: res.info, reason: args.reason ? String(args.reason).slice(0, 400) : null,
           request: meta.request ? meta.request.slice(0, 400) : null, chat_id: meta.chatId || null, for_date: isDate(args.date) ? args.date : null });
       }
+      else failed.push(`не получилось (${c.functionCall.name}): ${res.info}`);
       log.push(`tool ${c.functionCall.name}: ${res.ok ? 'ok' : 'fail'} ${res.info}`);
       responses.push({ functionResponse: { name: c.functionCall.name, response: res } });
     }
     contents.push({ role: 'user', parts: responses });
   }
   if (!reply) reply = actions.length ? 'Готово ✅' : 'Хм, не уверен, что понял. Можешь сказать иначе?';
-  return { reply, actions, model, log };
+  return { reply, actions, failed, model, log };
 }
 
 // Поддельная база для самопроверки: принимает любые запросы и ничего не пишет
@@ -337,7 +416,7 @@ function fakeDb(log: string[]) {
   return { from: (t: string) => mk(t) };
 }
 
-async function diag() {
+async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<string, any> } = {}) {
   const now = nowTZ();
   const schedule = [
     ['b1', 'weekday', '07:00', '07:30', 'Утро без телефона', 'morning', 'mind'], ['b2', 'weekday', '08:00', '15:00', 'Школа', 'school', 'other'],
@@ -345,14 +424,14 @@ async function diag() {
     ['b5', 'weekday', '19:00', '20:40', 'IELTS блок 2', 'ielts2', 'ielts'], ['b6', 'weekday', '21:40', '22:10', 'Книга', 'book', 'books'],
   ].map(([id, day_type, start_time, end_time, title, kind, area]) => ({ id, day_type, start_time, end_time, title, kind, area }));
   const snapshot = { profile: { name: 'Тест' }, schedule, reminders: [], day_overrides_next_14_days: [] };
-  const system = buildSystem({ name: 'Тест', now, owner: true, memory: [], snapshot });
-  const prompts = ['Привет', 'Сегодня я занят. Переведи мои дела на завтра, чтоб сегодня был свободный день'];
+  const system = buildSystem({ name: 'Тест', now, owner: true, memory: [], snapshot, context: opt.context });
+  const prompts = Array.isArray(opt.prompts) && opt.prompts.length ? opt.prompts.map(String).slice(0, 8) : ['Привет', 'Сегодня я занят. Переведи мои дела на завтра, чтоб сегодня был свободный день'];
   const out = [];
   for (const q of prompts) {
     const writes: string[] = []; const t0 = Date.now();
     try {
-      const r = await converse(system, [{ role: 'user', parts: [{ text: q }] }], fakeDb(writes), '00000000-0000-0000-0000-000000000000');
-      out.push({ q, ms: Date.now() - t0, model: r.model, reply: r.reply, actions: r.actions, writes, log: r.log });
+      const r = await converse(system, [{ role: 'user', parts: [{ text: q }] }], fakeDb(writes), '00000000-0000-0000-0000-000000000000', undefined, { steps: opt.steps || {} });
+      out.push({ q, ms: Date.now() - t0, model: r.model, reply: r.reply, actions: r.actions, failed: r.failed, writes, log: r.log });
     } catch (e) { out.push({ q, ms: Date.now() - t0, error: String((e as Error).message || e).slice(0, 300), log: (e as { log?: string[] }).log }); }
   }
   // список доступных моделей (только названия)
@@ -433,7 +512,7 @@ Deno.serve(async req => {
   const body = await req.json().catch(() => ({}));
   if (body.action === 'diag') {
     if (!DIAG_TOKEN || body.token !== DIAG_TOKEN || !GEMINI_KEY) return json({ error: 'forbidden' }, 403);
-    return json(await diag());
+    return json(await diag({ prompts: body.prompts, context: body.context, steps: body.steps }));
   }
   const auth = req.headers.get('Authorization');
   if (!auth) return json({ error: 'auth' }, 401);
@@ -462,7 +541,7 @@ Deno.serve(async req => {
     const ex = await db.from('ai_reports').select('data').eq('week_start', week).maybeSingle();
     if (ex.data?.data?.summary && !body.force) return json({ report: ex.data.data, cached: true });
     if (body.force && !owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
-    const [p2, m2] = await Promise.all([db.from('profiles').select('name,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
+    const [p2, m2] = await Promise.all([db.from('profiles').select('name,theme,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
     try {
       const report = await makeWeekly({ name: p2.data?.name, why: p2.data?.settings?.why, owner, week, stats: String(body.stats || ''), facts: (m2.data || []).map((m: { fact: string }) => m.fact) });
       await db.from('ai_reports').upsert({ user_id: user.id, week_start: week, data: report });
@@ -479,7 +558,7 @@ Deno.serve(async req => {
     const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : now.date;
     const ex = await db.from('ai_letters').select('data').eq('date', date).maybeSingle();
     if (ex.data?.data?.morning) return json({ letters: ex.data.data, cached: true });
-    const [prof1, mem1] = await Promise.all([db.from('profiles').select('name,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
+    const [prof1, mem1] = await Promise.all([db.from('profiles').select('name,theme,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
     const plan = String(body.plan || '').slice(0, 6000);
     try {
       const letters = await makeLetters({ why: prof1.data?.settings?.why, name: prof1.data?.name, owner, date, facts: (mem1.data || []).map((m: { fact: string }) => m.fact), plan });
@@ -533,18 +612,18 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   // ---- данные пользователя (через RLS) ----
   const shift = (n: number) => { const d = new Date(now.date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
   const [prof, blocks, rems, ovs, skills, tasks, journal, mem, hist, checks, mocks, unis] = await Promise.all([
-    db.from('profiles').select('name,settings').maybeSingle(),
+    db.from('profiles').select('name,theme,settings').maybeSingle(),
     db.from('schedule_blocks').select('id,day_type,start_time,end_time,title,kind,area,steps_text').eq('deleted', false).order('start_time'),
     db.from('reminders').select('id,title,time,days,date,active'),
     db.from('day_overrides').select('date,mode,note,blocks').gte('date', now.date).lte('date', shift(14)),
-    db.from('skills').select('name,months,daily_minutes,start_date').eq('active', true),
+    db.from('skills').select('id,name,months,daily_minutes,start_date,active'),
     db.from('day_tasks').select('id,date,start_time,end_time,title,note,url').gte('date', shift(-1)).lte('date', shift(14)).order('date'),
     db.from('journal').select('date,went_well,went_bad,tomorrow').gte('date', shift(-7)).order('date', { ascending: false }).limit(7),
     db.from('ai_memory').select('id,fact').order('created_at'),
     chatId ? db.from('ai_messages').select('role,content,created_at').eq('chat_id', chatId).order('created_at', { ascending: false }).limit(14) : Promise.resolve({ data: [] }),
     db.from('checks').select('date,done').gte('date', shift(-7)).eq('done', true),
-    owner ? db.from('mock_tests').select('date,listening,reading,writing,speaking').order('date') : Promise.resolve({ data: [] }),
-    owner ? db.from('universities').select('name,country,deadline,docs_status,category') : Promise.resolve({ data: [] }),
+    owner ? db.from('mock_tests').select('id,date,listening,reading,writing,speaking').order('date') : Promise.resolve({ data: [] }),
+    owner ? db.from('universities').select('id,name,country,scholarship,deadline,docs_status,category,notes') : Promise.resolve({ data: [] }),
   ]);
   const doneByDay: Record<string, number> = {}; (checks.data || []).forEach((c: { date: string }) => { doneByDay[c.date] = (doneByDay[c.date] || 0) + 1; });
   const snapshot = {
@@ -565,7 +644,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
 
   let r;
   const t0iso = new Date().toISOString();
-  try { r = await converse(system, contents, db, user.id, first, { request: message, chatId }); }
+  try { r = await converse(system, contents, db, user.id, first, { request: message, chatId, steps: body.steps && typeof body.steps === 'object' ? body.steps : {} }); }
   catch (e) {
     const msg = String((e as Error).message || e);
     console.error('gemini', msg);
@@ -583,7 +662,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   } else await db.from('ai_chats').update({ updated_at: new Date(t).toISOString() }).eq('id', chatId);
   await db.from('ai_messages').insert([
     { user_id: user.id, chat_id: chatId, role: 'user', content: message, created_at: new Date(t).toISOString() },
-    { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, created_at: new Date(t + 1).toISOString() },
+    { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, created_at: new Date(t + 1).toISOString() },
   ]);
-  return json({ reply: r.reply, actions: r.actions, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
+  return json({ reply: r.reply, actions: r.actions, failed: r.failed, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
 });

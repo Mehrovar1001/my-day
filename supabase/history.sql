@@ -17,3 +17,6 @@ drop policy if exists "own rows" on public.change_log;
 create policy "own rows" on public.change_log for all to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
 revoke all on public.change_log from anon;
 grant select, insert, update, delete on public.change_log to authenticated;
+
+-- ИИ: что сделано / что не получилось в ответе (показывается и после перезагрузки чата)
+alter table ai_messages add column if not exists actions jsonb, add column if not exists failed jsonb;

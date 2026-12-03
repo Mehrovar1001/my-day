@@ -65,7 +65,7 @@ export async function pull() {
     // накладываем ещё не отправленные изменения поверх серверных данных
     for (const op of store.queue) applyLocal(fresh, op);
     const same = JSON.stringify(fresh) === JSON.stringify(store.data);
-    store.data = fresh; persist(); store.setStatus('idle');
+    store.data = fresh; store.pulledAt = Date.now(); persist(); store.setStatus('idle');
     if (!same) store.emit(); return true;
   } catch (e) {
     console.warn('pull failed', e); store.setStatus(navigator.onLine ? 'error' : 'offline');
