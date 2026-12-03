@@ -1049,3 +1049,49 @@ input, textarea, select { background-color: color-mix(in srgb, var(--lg-bg-stron
   background-color: rgba(108, 156, 255, .18) !important; border-color: rgba(255, 255, 255, .25); color: #a8c8ff !important; } }
 @media (max-width: 560px) { :root[data-theme="dark"] .nav button.active:not(.nav-ai), :root[data-theme="dark"] .nav button.active-m {
   background-color: rgba(108, 156, 255, .18) !important; border-color: rgba(255, 255, 255, .25); color: #a8c8ff !important; } }
+
+/* =====================================================================
+   ПРОИЗВОДИТЕЛЬНОСТЬ: плавная прокрутка на телефоне
+   ===================================================================== */
+/* фон — отдельный неподвижный слой (вместо background-attachment: fixed) */
+body { background: var(--bg) !important; }
+.bgfx { position: fixed; inset: 0; z-index: -2; pointer-events: none; transform: translateZ(0);
+  background:
+  radial-gradient(60% 45% at 8% 0%, color-mix(in srgb, #5f9bff 45%, transparent), transparent 70%),
+  radial-gradient(50% 40% at 100% 18%, color-mix(in srgb, #5ad1ff 38%, transparent), transparent 70%),
+  radial-gradient(60% 45% at 85% 100%, color-mix(in srgb, #8b7bff 30%, transparent), transparent 70%),
+  radial-gradient(50% 40% at 0% 85%, color-mix(in srgb, #4fd1a5 22%, transparent), transparent 70%),
+  linear-gradient(180deg, var(--bg), var(--bg-2)); }
+body::before, body::after { animation: none !important; will-change: auto; }
+/* стекло без размытия на карточках (размытие — только меню и окна): внешне то же, но в разы легче */
+:root { --lg-card: rgba(255, 255, 255, .58); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --lg-card: rgba(28, 44, 84, .62); } }
+:root[data-theme="dark"] { --lg-card: rgba(28, 44, 84, .62); }
+.card, .stat, .tile, .blk-card, .sched-row, .hday, .chat-item, .feats span, .seg, .ai-tabs, .qa, .letter-btn, .btn, .badge, .mtile, .mdetail, .chip, .ai-panel.in-page, input, textarea, select {
+  -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+.card, .stat, .tile, .blk-card, .sched-row, .hday, .chat-item, .feats span, .seg, .ai-tabs, .qa, .letter-btn, .badge, .mtile, .mdetail, .ai-panel.in-page { background-color: var(--lg-card); }
+.btn:not(.primary) { background-color: var(--lg-card); }
+/* изоляция больших блоков — браузер не пересчитывает всю страницу */
+.card, .hday, .blk, .badge { contain: layout paint; }
+.card:has(.chart), .card:has(.mandala) { contain: none; }
+/* постоянные «тяжёлые» анимации выключены: блики, пульсации, переливы */
+.btn.primary { animation: none !important; }
+.medal.gold::after, .medal.diamond::after { animation: none !important; background-position: 30% 0; }
+.blk.cur .blk-card { animation: none !important; box-shadow: 0 0 0 2px var(--ac), var(--lg-shadow); }
+.ai-fab, .ai-fab::after { animation: none !important; }
+.now-title .dot::after { animation: none !important; display: none; }
+/* анимации появления — только при входе в раздел, а не при каждом обновлении */
+.steps, .hday, .chat-item, .mdetail, .msg, .ai-side, .ai-hello, .hday-body, .chip { animation: none; }
+.enter .hday, .enter .chat-item { animation: rise .4s cubic-bezier(.2, .8, .2, 1) both; }
+/* нижнее меню: никаких подпрыгиваний при переходе */
+.nav button.active .ni, .nav button.active span, .nav button.active::after { animation: none !important; }
+.nav button.active .ic *, .nav button.active .ic { animation: none !important; }
+.nav button { transition: background-color .25s ease, color .25s ease, box-shadow .25s ease !important; }
+@media (max-width: 560px) {
+  .nav button.nav-ai, .nav button.nav-ai.active { animation: none !important; transition: transform .25s ease, box-shadow .25s ease !important; }
+  .nav button.nav-ai::after, .nav button.nav-ai.active::after { animation: none !important; box-shadow: none; }
+  .nav button.nav-ai .ic * { animation: none !important; }
+}
+/* уход экрана — короче и без сдвига */
+#app.leave > * { animation: fadeq .12s ease forwards !important; }
+@keyframes fadeq { to { opacity: 0; } }

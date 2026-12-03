@@ -27,6 +27,9 @@ export const store = {
   listeners: new Set(),
   onChange(fn) { this.listeners.add(fn); },
   emit() { this.listeners.forEach(fn => fn()); },
+  statusListeners: new Set(),
+  onStatus(fn) { this.statusListeners.add(fn); },
+  setStatus(st) { if (this.status === st) return; this.status = st; this.statusListeners.forEach(fn => fn()); },
 };
 
 function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [], day_overrides: [], day_tasks: [], change_log: [] }; }
@@ -52,8 +55,8 @@ export async function initUser(user) {
 export function clearUser() { store.user = null; store.data = emptyData(); store.queue = []; store.emit(); }
 
 export async function pull() {
-  if (!navigator.onLine) { store.status = 'offline'; store.emit(); return false; }
-  store.status = 'syncing'; store.emit();
+  if (!navigator.onLine) { store.setStatus('offline'); return false; }
+  store.setStatus('syncing');
   try {
     await flush(true);
     const res = await Promise.all(TABLES.map(t => sb.from(t).select('*').limit(10000)));
@@ -61,12 +64,13 @@ export async function pull() {
     res.forEach((r, i) => { if (r.error) throw r.error; fresh[TABLES[i]] = r.data; });
     // накладываем ещё не отправленные изменения поверх серверных данных
     for (const op of store.queue) applyLocal(fresh, op);
-    store.data = fresh; store.status = 'idle'; persist();
-    store.emit(); return true;
+    const same = JSON.stringify(fresh) === JSON.stringify(store.data);
+    store.data = fresh; persist(); store.setStatus('idle');
+    if (!same) store.emit(); return true;
   } catch (e) {
-    console.warn('pull failed', e); store.status = navigator.onLine ? 'error' : 'offline';
+    console.warn('pull failed', e); store.setStatus(navigator.onLine ? 'error' : 'offline');
   }
-  store.emit(); return false;
+  return false;
 }
 
 function applyLocal(data, op) {
@@ -102,11 +106,11 @@ let flushing = null;
 export function flush(inner) {
   if (flushing) return flushing;
   if (!store.user || !navigator.onLine || !store.queue.length) {
-    if (!navigator.onLine && !inner) { store.status = 'offline'; store.emit(); }
+    if (!navigator.onLine && !inner) store.setStatus('offline');
     return Promise.resolve();
   }
   flushing = (async () => {
-    if (!inner) { store.status = 'syncing'; store.emit(); }
+    if (!inner) store.setStatus('syncing');
     while (store.queue.length && navigator.onLine) {
       const op = store.queue[0];
       const q = sb.from(op.table);
@@ -116,19 +120,19 @@ export function flush(inner) {
       if (error) {
         console.warn('sync error', op, error);
         // ошибка сети — попробуем позже; ошибка данных — выбрасываем операцию, чтобы не застрять
-        if (!error.code || String(error.message).includes('fetch')) { store.status = navigator.onLine ? 'error' : 'offline'; break; }
+        if (!error.code || String(error.message).includes('fetch')) { store.setStatus(navigator.onLine ? 'error' : 'offline'); break; }
         store.queue.shift();
       } else store.queue.shift();
       persist();
     }
-    if (!inner && store.status === 'syncing') store.status = store.queue.length ? 'error' : 'idle';
-    store.emit();
+    if (!inner && store.status === 'syncing') store.setStatus(store.queue.length ? 'error' : 'idle');
+    store.statusListeners.forEach(fn => fn());
   })().finally(() => { flushing = null; });
   return flushing;
 }
 
 window.addEventListener('online', () => { flush().then(() => pull()); });
-window.addEventListener('offline', () => { store.status = 'offline'; store.emit(); });
+window.addEventListener('offline', () => store.setStatus('offline'));
 setInterval(() => { if (store.queue.length) flush(); }, 30000);
 
 export function seedSchedule() {

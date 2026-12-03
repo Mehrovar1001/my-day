@@ -332,7 +332,11 @@ function renderInner() {
   window.scrollTo(0, y);
   tick();
 }
-store.onChange(() => render());
+let renderQueued = false;
+function scheduleRender() { if (renderQueued) return; renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); }
+store.onChange(scheduleRender);
+// строка «Сохранено / Сохраняю…» обновляется на месте, без перерисовки экрана
+store.onStatus(() => { document.querySelectorAll('.sync').forEach(el => { el.outerHTML = syncBadge(); }); });
 
 function syncBadge() {
   const q = store.queue.length;
@@ -1330,14 +1334,15 @@ document.addEventListener('submit', e => {
 document.querySelectorAll('[data-ic]').forEach(el => { el.innerHTML = icon(el.dataset.ic); });
 function goTab(tab) {
   if (ui.tab === tab) { if (tab === 'ai') { ai.view = ai.pendingView || 'chat'; ai.pendingView = null; if (ai.view === 'memory') loadMemory().then(renderAI); else renderAI(); } else window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === tab); b.classList.remove('active-m'); });
   const app = $('#app'); app.classList.add('leave');
-  setTimeout(() => { app.classList.remove('leave'); ui.tab = tab; if (tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }, 150);
+  setTimeout(() => { app.classList.remove('leave'); ui.tab = tab; if (tab === 'today') ui.date = null; render(); window.scrollTo(0, 0); }, 90);
 }
 document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => goTab(b.dataset.tab)));
 
 // Волна (ripple) на всех кнопках
 document.addEventListener('pointerdown', e => {
-  const btn = e.target.closest('button, .btn, .link'); if (!btn || btn.disabled) return;
+  const btn = e.target.closest('button, .btn, .link'); if (!btn || btn.disabled || btn.closest('#nav')) return;
   const r = btn.getBoundingClientRect(); const size = Math.max(r.width, r.height) * 2.2;
   const sp = document.createElement('span'); sp.className = 'ripple';
   sp.style.cssText = `width:${size}px;height:${size}px;left:${e.clientX - r.left - size / 2}px;top:${e.clientY - r.top - size / 2}px`;
@@ -1703,7 +1708,8 @@ function downloadICS(r) {
 }
 
 // Обновляем «Сегодня» раз в минуту (текущий блок и минуты)
-setInterval(() => { if (store.user && ui.tab === 'today' && !document.querySelector('#app :focus') && $('#modal').hidden) { planCache.clear(); render(); } }, 60000);
+let lastScroll = 0; addEventListener('scroll', () => { lastScroll = Date.now(); }, { passive: true });
+setInterval(() => { if (document.visibilityState === 'visible' && store.user && ui.tab === 'today' && Date.now() - lastScroll > 4000 && !document.querySelector('#app :focus') && $('#modal').hidden) { planCache.clear(); render(); } }, 60000);
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
