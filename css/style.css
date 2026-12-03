@@ -1095,3 +1095,23 @@ body::before, body::after { animation: none !important; will-change: auto; }
 /* уход экрана — короче и без сдвига */
 #app.leave > * { animation: fadeq .12s ease forwards !important; }
 @keyframes fadeq { to { opacity: 0; } }
+/* меню не «дрожит»: все кнопки одинаковой ширины, капсула рисуется вокруг иконки */
+@media (max-width: 560px) {
+  .nav button:not(.nav-ai), .nav button.active:not(.nav-ai), .nav button.active-m {
+    flex: 1 1 0 !important; max-width: none !important; width: auto !important; height: auto !important; margin: 0 !important; padding: 0 !important;
+    background: transparent !important; background-image: none !important; border: 0 !important; box-shadow: none !important;
+    -webkit-backdrop-filter: none !important; backdrop-filter: none !important; transform: none !important; }
+  .nav button:not(.nav-ai) .ni { width: 56px; height: 46px; border-radius: 999px; border: 1px solid transparent; display: grid; place-items: center;
+    transition: background-color .25s ease, border-color .25s ease, box-shadow .25s ease, color .25s ease; }
+  .nav button.active:not(.nav-ai) .ni, .nav button.active-m .ni {
+    background: radial-gradient(120% 90% at 30% 0%, rgba(255, 255, 255, .55), transparent 55%), color-mix(in srgb, #5f9bff 20%, transparent);
+    -webkit-backdrop-filter: blur(12px) saturate(1.8); backdrop-filter: blur(12px) saturate(1.8);
+    border-color: rgba(255, 255, 255, .7); color: var(--accent);
+    box-shadow: 0 6px 18px -8px rgba(47, 107, 240, .55), inset 0 1px 0 rgba(255, 255, 255, .8), inset 0 -1px 2px rgba(47, 107, 240, .15); }
+  .nav button.active:not(.nav-ai), .nav button.active-m { color: var(--accent) !important; }
+  .nav button.active:not(.nav-ai)::after, .nav button.active-m::after { bottom: 3px !important; }
+}
+@media (max-width: 560px) and (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .nav button.active:not(.nav-ai) .ni, :root:not([data-theme="light"]) .nav button.active-m .ni {
+  background: radial-gradient(120% 90% at 30% 0%, rgba(255, 255, 255, .18), transparent 55%), rgba(108, 156, 255, .18); border-color: rgba(255, 255, 255, .25); color: #a8c8ff; } }
+@media (max-width: 560px) { :root[data-theme="dark"] .nav button.active:not(.nav-ai) .ni, :root[data-theme="dark"] .nav button.active-m .ni {
+  background: radial-gradient(120% 90% at 30% 0%, rgba(255, 255, 255, .18), transparent 55%), rgba(108, 156, 255, .18); border-color: rgba(255, 255, 255, .25); color: #a8c8ff; } }
