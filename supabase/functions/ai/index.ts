@@ -97,7 +97,7 @@ const TOOLS = [{
       day_types: { type: 'ARRAY', items: { type: 'STRING', enum: ['weekday', 'saturday', 'sunday'] } }, ...BLOCK_ITEM.properties }, required: ['day_types', 'start_time', 'end_time', 'title'] } },
     { name: 'change_days', description: 'Изменить блоки ТОЛЬКО на конкретные даты (сегодня, завтра, послезавтра, несколько дней, неделю). Постоянный распорядок НЕ меняется. Следующие блоки сами сдвигаются, время берётся из «Свободного времени».', parameters: { type: 'OBJECT', properties: {
       dates: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Все даты YYYY-MM-DD, на которые действует изменение (например 7 дат для недели)' },
-      changes: { type: 'ARRAY', items: { type: 'OBJECT', properties: { block_id: S('id блока из распорядка'), start_time: S('новое начало HH:MM'), end_time: S('новый конец HH:MM'), title: S('новое название'), delete: { type: 'BOOLEAN', description: 'убрать блок в эти дни' } }, required: ['block_id'] } },
+      changes: { type: 'ARRAY', items: { type: 'OBJECT', properties: { block_id: S('id блока из распорядка'), start_time: S('новое начало HH:MM'), end_time: S('новый конец HH:MM'), title: S('новое название'), delete: { type: 'BOOLEAN', description: 'убрать блок в эти дни' }, replace: S('Новое занятие ВМЕСТО этого блока, на том же месте (например «Speaking 30 минут»)') }, required: ['block_id'] } },
       add_blocks: { type: 'ARRAY', items: BLOCK_ITEM, description: 'Новые блоки только на эти даты' },
       fit: { type: 'BOOLEAN', description: 'Сдвигать соседние блоки, чтобы не было наложений (по умолчанию да)' }, note: S('Заметка') }, required: ['dates'] } },
     { name: 'update_block', description: 'Изменить блок ПОСТОЯННОГО распорядка навсегда (на все такие дни впредь). Только если человек явно сказал «всегда», «навсегда», «постоянно», «в расписании», «каждый день теперь».', parameters: { type: 'OBJECT', properties: {
@@ -161,7 +161,8 @@ async function findFreeSlot(db: any, date: string, minutes: number): Promise<str
   const tasks = (tk.data || []).filter((t: { start_time: string }) => t && isTime(t.start_time)).map((t: { start_time: string; end_time: string }) => [toM(t.start_time), toM(t.end_time)]);
   const now = nowTZ(); const earliest = date === now.date ? Math.ceil((toM(now.time) + 10) / 5) * 5 : 7 * 60;
   const isFree = (b: { kind: string; title: string }) => b.kind === 'free' || /свобод|free/i.test(b.title);
-  const busy = [...blocks.filter(b => !isFree(b) && b.kind !== 'rest').map(b => [toM(b.start_time), toM(b.end_time)]), ...tasks];
+  // еда и отдых — тоже заняты: дела ставим в «Свободное время» или в окна между блоками
+  const busy = [...blocks.filter(b => !isFree(b)).map(b => [toM(b.start_time), toM(b.end_time)]), ...tasks];
   const fits = (s: number, e: number, list: number[][]) => list.every(([a, b]) => e <= a || s >= b);
   const tryWindow = (ws: number, we: number, list: number[][]) => { for (let s = Math.max(ws, earliest); s + minutes <= we; s += 5) if (fits(s, s + minutes, list)) return s; return -1; };
   for (const b of blocks.filter(isFree).sort((x, y) => x.start_time.localeCompare(y.start_time))) {
@@ -224,7 +225,7 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
       const dates = [...new Set((Array.isArray(a.dates) ? a.dates : []).filter(isDate))].sort().slice(0, 31) as string[];
       if (!dates.length) return fail('нет дат');
       const changes = (Array.isArray(a.changes) ? a.changes : []).filter((c: { block_id?: string }) => c && c.block_id)
-        .map((c: { block_id: string; start_time?: string; end_time?: string; title?: string; delete?: boolean }) => ({ block_id: String(c.block_id), start_time: isTime(c.start_time) ? c.start_time : undefined, end_time: isTime(c.end_time) ? c.end_time : undefined, title: c.title, delete: !!c.delete }));
+        .map((c: { block_id: string; start_time?: string; end_time?: string; title?: string; delete?: boolean; replace?: string }) => ({ block_id: String(c.block_id), start_time: isTime(c.start_time) ? c.start_time : undefined, end_time: isTime(c.end_time) ? c.end_time : undefined, title: c.title, delete: !!c.delete, replace: c.replace ? String(c.replace) : undefined }));
       const adds = (Array.isArray(a.add_blocks) ? a.add_blocks : []).filter((b: { start_time: unknown; end_time: unknown }) => isTime(b.start_time) && isTime(b.end_time));
       if (!changes.length && !adds.length) return fail('нечего менять');
       const [perm, ovs] = await Promise.all([
@@ -242,8 +243,8 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
         const base: Block[] = ov?.mode === 'custom'
           ? (ov.blocks || []).map((b, i) => ({ id: `ov-${date}-${i}`, kind: 'custom', ...b }))
           : all.filter(b => b.day_type === dt).map(({ day_type: _d, ...b }) => b);
-        const r = applyDayChanges(base, changes, refs, a.fit !== false);
-        for (const nb of adds) r.blocks.push({ id: `ov-${date}-n${r.blocks.length}`, kind: 'custom', start_time: nb.start_time, end_time: nb.end_time, title: String(nb.title || 'Блок').slice(0, 80), area: area(nb.area), steps_text: steps(nb.steps) });
+        const addBlocks: Block[] = adds.map((nb: { start_time: string; end_time: string; title?: string; area?: string; steps?: string[] }, i: number) => ({ id: `ov-${date}-n${Date.now() % 100000}${i}`, kind: 'custom', start_time: nb.start_time, end_time: nb.end_time, title: String(nb.title || 'Блок').slice(0, 80), area: area(nb.area), steps_text: steps(nb.steps) }));
+        const r = applyDayChanges(base, changes, refs, a.fit !== false, addBlocks);
         if (r.missing.length && r.missing.length === changes.length && !adds.length) { skipped.push(`${date}: нет блока «${r.missing.join('», «')}»`); continue; }
         r.blocks.sort((x, y) => x.start_time.localeCompare(y.start_time));
         const rows = r.blocks.map(b => ({ id: b.id, kind: b.kind || 'custom', start_time: b.start_time, end_time: b.end_time, title: b.title, area: b.area || 'other', steps_text: b.steps_text || null }));
@@ -457,6 +458,9 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
   • «сегодня», «сегодняшний», «завтра», «послезавтра», «в пятницу», «на 2/3 дня», «на неделю», «до воскресенья», «эту неделю» → change_days со СПИСКОМ всех этих дат (неделя = 7 дат подряд начиная с сегодня, если не сказано иначе). Постоянный распорядок при этом НЕ трогай.
   • «всегда», «навсегда», «постоянно», «теперь каждый день», «измени в расписании» → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday). Следи, чтобы блоки не накладывались: если новое время налезает на соседний блок — сдвинь и его (update_block) и скажи об этом.
   • Срок не назван («перенеси спорт на 19:00») → сначала коротко спроси: «Только на сегодня или навсегда?» и ничего не меняй.
+  • «Вместо X поставь Y», «замени X на Y» → change_days с changes [{block_id: X, replace: "Y"}] (Y встанет на то же место; если назвали длительность — добавь start_time/end_time). Не удаляй и не добавляй отдельно.
+  • Новый блок на сегодня (доделать, повторить, позаниматься) → change_days с add_blocks; он сам впишется, соседние блоки сдвинутся, время возьмётся из «Свободного времени».
+  • Не пиши, что сдвинул или изменил что-то, чего нет в результате функции: перескажи именно то, что вернула функция.
   • «Возьми время из свободного» — change_days сам сдвинет следующие блоки и сожмёт «Свободное время»; просто передай новое время блока. После изменения перечисли, что сдвинулось.
   • Совсем новый план на день (появилась работа на весь день) → set_day_plan с ПОЛНЫМ списком блоков. Вернуть обычный день(и) → clear_day_override.
 - Напоминания → add_reminder / update_reminder / delete_reminder. «Напомни …» без слов «каждый день/по будням» — это РАЗОВОЕ напоминание: передай date (сегодня или названный день). Если время не названо — выбери разумное свободное время и скажи какое.
@@ -466,6 +470,7 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
 - Дневник → write_journal; баллы пробника → add_mock_test; новый вуз → add_university; имя → set_name.
 - Новое дополнительное дело («попробовать программу из видео», «посмотреть лекцию», «сходить в банк») → add_task. В note коротко объясни, что это и зачем и с чего начать; если пользователь не объяснил, что за программа, — объясни сам по своим знаниям (не выдумывай, если не знаешь — так и скажи). Ссылку передай в url. Если время не названо — не передавай start_time: дело само встанет в свободное время. После добавления скажи, на какое время поставил.
 - Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
+- НИКОГДА не пиши в будущем времени «изменю», «перенесу», «поставлю», «добавлю», «давай перенесём» без вызова функции в этом же ответе. Либо делаешь сразу (функцией), либо предлагаешь и спрашиваешь: «Перенести спорт на 21:00 только на сегодня?». Когда человек отвечает «да», «давай», «делай», «ок» — сразу вызывай функцию с тем, что ты предложил в прошлом сообщении.
 - После изменений кратко перечисли, что сделал. Время в формате HH:MM. Не выдумывай id — бери их из данных.
 - В КАЖДОМ вызове функции заполняй reason: коротко и по-человечески, почему ты это меняешь (это видно в истории).
 ${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Экзамен 10 января — ЕДИНСТВЕННЫЙ шанс, пересдачи не будет: никогда не предлагай «пересдать позже» или «хватит 6.0» — помогай дойти именно до 6.5. Помогай с IELTS, учёбой и поступлением.' : ''}
@@ -476,11 +481,13 @@ ${JSON.stringify(o.snapshot).slice(0, 12000)}
 ${o.context ? `План на сегодня и завтра, как его видит пользователь в приложении:\n${String(o.context).slice(0, 16000)}` : ''}`;
 }
 
+// Обещания изменить что-то в приложении (будущее время / «давай …»)
+const PROMISE_RE = /(^|[^а-яё])(я\s+)?(изменю|перенесу|поставлю|добавлю|сдвину|уберу|отмечу|запишу|удалю|создам|передвину|освобожу|заменю|внесу)([^а-яё]|$)|давай(те)?\s+(перенес|сдвин|постав|добав|измен|убер|передвин)|сейчас\s+(перенес|измен|постав|добав|сдвин)/i;
 // Диалог с Gemini: до 5 раундов вызова функций
 // deno-lint-ignore no-explicit-any
 async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any> } = {}) {
-  const actions: string[] = []; const failed: string[] = []; const tctx: { steps?: Record<string, any>; sources?: { title: string; url: string }[] } = { steps: meta.steps, sources: [] }; const log: string[] = []; let reply = ''; let model = first || MODEL;
-  for (let round = 0; round < 5; round++) {
+  const actions: string[] = []; const failed: string[] = []; const tctx: { steps?: Record<string, any>; sources?: { title: string; url: string }[] } = { steps: meta.steps, sources: [] }; const log: string[] = []; let reply = ''; let model = first || MODEL; let nudged = false;
+  for (let round = 0; round < 6; round++) {
     const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 8192 } }, log, round === 0 ? first : model);
     model = r.model;
     const cand = r.data.candidates?.[0]; const content = cand?.content;
@@ -490,7 +497,15 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
     const calls = content.parts.filter((p: any) => p.functionCall);
     // deno-lint-ignore no-explicit-any
     const text = content.parts.filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('').trim();
-    if (!calls.length) { reply = text; break; }
+    if (!calls.length) {
+      // пообещал изменить, но ничего не вызвал — даём ещё один шанс: сделать или спросить
+      if (!nudged && !actions.length && PROMISE_RE.test(text)) {
+        nudged = true; log.push('nudge: обещание без действия');
+        contents.push({ role: 'user', parts: [{ text: 'СИСТЕМНАЯ ПРОВЕРКА (пользователь её не видит): в своём ответе ты пообещал изменить данные, но НЕ вызвал ни одной функции, поэтому НИЧЕГО не изменилось. Если пользователь просил это сделать или согласился — вызови нужную функцию прямо сейчас и потом напиши, что сделано. Если это было только твоё предложение — не обещай, а закончи коротким вопросом-подтверждением (например: «Перенести спорт на 21:00 только на сегодня?»). Ответь заново полностью, без упоминания этой проверки.' }] });
+        continue;
+      }
+      reply = text; break;
+    }
     // deno-lint-ignore no-explicit-any
     const responses: any[] = [];
     for (const c of calls) {
@@ -525,7 +540,7 @@ function fakeDb(log: string[], fixtures: Record<string, unknown[]> = {}) {
   return { from: (t: string) => mk(t) };
 }
 
-async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<string, any> } = {}) {
+async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<string, any>; model?: string; dialog?: boolean } = {}) {
   const now = nowTZ();
   const schedule = [
     ['b1', 'weekday', '07:00', '07:30', 'Утро без телефона', 'morning', 'mind'], ['b2', 'weekday', '08:00', '15:00', 'Школа', 'school', 'other'],
@@ -538,10 +553,17 @@ async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<
   const system = buildSystem({ name: 'Тест', now, owner: true, memory: [], snapshot, context: opt.context });
   const prompts = Array.isArray(opt.prompts) && opt.prompts.length ? opt.prompts.map(String).slice(0, 8) : ['Привет', 'Сегодня я занят. Переведи мои дела на завтра, чтоб сегодня был свободный день'];
   const out = [];
+  // deno-lint-ignore no-explicit-any
+  const dialogHist: any[] = []; const prevTurns: any[] = [];
   for (const q of prompts) {
     const writes: string[] = []; const t0 = Date.now();
     try {
-      const r = await converse(system, [{ role: 'user', parts: [{ text: q }] }], fakeDb(writes, { schedule_blocks: full, day_overrides: [] }), '00000000-0000-0000-0000-000000000000', undefined, { steps: opt.steps || {} });
+      const contents = opt.dialog ? dialogHist : [];
+      contents.push({ role: 'user', parts: [{ text: q }] });
+      const r = await converse(system, contents, fakeDb(writes, { schedule_blocks: full, day_overrides: [] }), '00000000-0000-0000-0000-000000000000', opt.model, { steps: opt.steps || {} });
+      if (opt.dialog) { // в истории оставляем только реплики, как в настоящем чате
+        dialogHist.length = 0; dialogHist.push(...prevTurns, { role: 'user', parts: [{ text: q }] }, { role: 'model', parts: [{ text: r.reply }] }); prevTurns.length = 0; prevTurns.push(...dialogHist);
+      }
       out.push({ q, ms: Date.now() - t0, model: r.model, reply: r.reply, actions: r.actions, failed: r.failed, sources: r.sources, writes, log: r.log });
     } catch (e) { out.push({ q, ms: Date.now() - t0, error: String((e as Error).message || e).slice(0, 300), log: (e as { log?: string[] }).log }); }
   }
@@ -646,7 +668,7 @@ Deno.serve(async req => {
       }
       return json(out);
     }
-    return json(await diag({ prompts: body.prompts, context: body.context, steps: body.steps }));
+    return json(await diag({ prompts: body.prompts, context: body.context, steps: body.steps, model: body.model, dialog: !!body.dialog }));
   }
   const auth = req.headers.get('Authorization');
   if (!auth) return json({ error: 'auth' }, 401);

@@ -91,15 +91,15 @@ const isDone = (date, key) => !!checks().get(`${date}|${key}`)?.done;
 
 const planCache = new Map();
 // Свободное время для нового дела: сначала «Свободное время», потом окно между блоками (07:00–22:30)
-function freeSlot(date, minutes) {
+function freeSlot(date, minutes, strict = false) {
   const now = nowInTZ(); const earliest = date === now.date ? Math.ceil((now.minutes + 10) / 5) * 5 : 7 * 60;
   const blocks = blocksBase(date); const tasks = tasksFor(date).map(t => [toMin(t.start_time), toMin(t.end_time)]);
   const isFree = b => b.kind === 'free' || /свобод/i.test(b.title);
-  const busy = [...blocks.filter(b => !isFree(b) && b.kind !== 'rest').map(b => [toMin(b.start_time), toMin(b.end_time)]), ...tasks];
+  const busy = [...blocks.filter(b => !isFree(b)).map(b => [toMin(b.start_time), toMin(b.end_time)]), ...tasks]; // еда и отдых тоже заняты
   const fits = (s, e, list) => list.every(([a, b]) => e <= a || s >= b);
   const win = (ws, we, list) => { for (let s = Math.max(ws, earliest); s + minutes <= we; s += 5) if (fits(s, s + minutes, list)) return s; return -1; };
   for (const b of blocks.filter(isFree)) { const s = win(toMin(b.start_time), toMin(b.end_time), tasks); if (s >= 0) return s; }
-  const s = win(7 * 60, 22 * 60 + 30, busy); return s >= 0 ? s : Math.max(earliest, 20 * 60);
+  const s = win(7 * 60, 22 * 60 + 30, busy); return s >= 0 ? s : strict ? -1 : Math.max(earliest, 20 * 60);
 }
 const hm = m => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 
@@ -107,6 +107,21 @@ const hm = m => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m 
 const CARRY_KINDS = new Set(['ielts1', 'ielts2', 'mock', 'mistakes', 'uni']);
 const CARRY_DAYS = 7;
 const shortDay = d => { const x = parseD(d); return `${x.getUTCDate()} ${['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'][x.getUTCMonth()]}`; };
+// «Свободное время» уступает место делам, «Догоняем» и вставкам: делится на оставшиеся куски (короче 10 минут — не показываем)
+function trimFree(items) {
+  const isFree = it => !it.block.task && (it.block.kind === 'free' || /свобод/i.test(it.block.title || ''));
+  const others = items.filter(it => !isFree(it)).map(it => [toMin(it.block.start_time), toMin(it.block.end_time)]);
+  const out = [];
+  for (const it of items) {
+    if (!isFree(it)) { out.push(it); continue; }
+    let segs = [[toMin(it.block.start_time), toMin(it.block.end_time)]];
+    for (const [a, b] of others) segs = segs.flatMap(([s, e]) => (b <= s || a >= e) ? [[s, e]] : [[s, Math.min(a, e)], [Math.max(b, s), e]]).filter(([s, e]) => e - s >= 10);
+    if (segs.length === 1 && segs[0][0] === toMin(it.block.start_time) && segs[0][1] === toMin(it.block.end_time)) { out.push(it); continue; }
+    const big = segs.reduce((m, sg, k) => (sg[1] - sg[0] > segs[m][1] - segs[m][0] ? k : m), 0);
+    segs.forEach(([a, b], k) => out.push({ ...it, block: { ...it.block, id: k === big ? it.block.id : `${it.block.id}~${k}`, start_time: hm(a), end_time: hm(b) }, steps: k === big ? it.steps : [] }));
+  }
+  return out.sort((a, b) => a.block.start_time.localeCompare(b.block.start_time));
+}
 function dayPlan(date) {
   if (planCache.has(date)) return planCache.get(date);
   const ctx = { skills: store.data.skills.filter(s => s.active), firstDay: date === PLAN_START, own: !isIelts() };
@@ -149,8 +164,11 @@ function dayPlan(date) {
     const undone = carried.filter(c => !isDone(date, c.key)).sort((a, b) => prio(a) - prio(b) || b.origDate.localeCompare(a.origDate) || b.min - a.min);
     const pick = [...doneHere, ...undone].slice(0, quota);
     if (pick.length) {
-      const mins = Math.min(60, Math.max(15, pick.reduce((t, c) => t + (c.min || 15), 0)));
-      const st = freeSlot(date, mins);
+      let mins = Math.min(60, Math.max(15, pick.reduce((t, c) => t + (c.min || 15), 0)));
+      // ищем окно без наложений; если целиком не влезает — укорачиваем до 30/20/15 минут
+      let st = -1;
+      for (const m of [mins, 30, 20, 15].filter(m => m <= mins)) { st = freeSlot(date, m, true); if (st >= 0) { mins = m; break; } }
+      if (st < 0) st = freeSlot(date, mins);
       catchup = { block: { id: 'catchup', start_time: hm(st), end_time: hm(Math.min(st + mins, 23 * 60 + 55)), title: 'Догоняем', kind: 'catchup', area: 'ielts' },
         title: 'Догоняем пропущенное', area: pick[0].area || 'ielts', note: `${quota === 1 ? 'Одно самое важное дело' : 'Два самых важных дела'} из прошлых дней. Сделаешь — пропущенный день будет отработан, серия сохранится.`, steps: pick };
       items = [...items, catchup].sort((a, b) => a.block.start_time.localeCompare(b.block.start_time));
@@ -158,6 +176,8 @@ function dayPlan(date) {
       shownCarried = shownCarried.filter(c => !picked.has(c.key));
     }
   }
+  items = trimFree(items);
+
   const all = [...top, ...rems, ...items.flatMap(i => i.steps)];
   const done = all.filter(s => isDone(date, s.key)).length;
   const res = { items, top, rems, carried: shownCarried, catchup, carryOut, off, light, all, total: all.length, done, ratio: all.length ? done / all.length : 0 };
