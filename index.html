@@ -18,7 +18,7 @@
   <link rel="stylesheet" href="css/style.css">
   <script>try { if (sessionStorage.getItem('myday:splash') === '1') document.documentElement.classList.add('no-splash'); } catch (e) {}</script>
   <style>.no-splash #splash { display: none !important; }</style>
-  <script>window.APP_VERSION = '2.7.1';</script>
+  <script>window.APP_VERSION = '2.7.2';</script>
 </head>
 <body>
   <div class="bgfx" aria-hidden="true"></div>
@@ -109,7 +109,12 @@
       function done() { if (!sp) return; sp.classList.add('sp-out'); finish(); setTimeout(function () { sp && sp.remove(); sp = null; }, 380); }
       if (reduce || shown) { sp.remove(); sp = null; finish(); return; }
       sp.addEventListener('click', done);
-      setTimeout(done, 3300);
+      // ждём конца анимации ручки (последней строчки), а не фиксированный таймер:
+      // на телефоне анимация может начаться позже, пока грузятся стили
+      var pen = sp.querySelector('.pn'), last = sp.querySelector('.i4'), ended = 0;
+      function onEnd(e) { if (e.target === pen || e.target === last) { ended++; if (ended >= 2) setTimeout(done, 550); } }
+      sp.addEventListener('animationend', onEnd);
+      setTimeout(done, 7000); // запасной вариант
     })();
   </script>
   <main id="app"><div class="loading"><img src="icons/logo-256.png" alt="" width="88" height="88"></div></main>
