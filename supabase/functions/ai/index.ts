@@ -3,6 +3,7 @@
 // Все изменения данных идут от имени вошедшего пользователя через Row Level Security —
 // ИИ физически не может прочитать или изменить чужие данные.
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
+import { applyDayChanges, type Block } from './shift.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const ANON = Deno.env.get('SUPABASE_ANON_KEY')!;
@@ -94,13 +95,18 @@ const TOOLS = [{
   functionDeclarations: [
     { name: 'add_block', description: 'Добавить блок в ПОСТОЯННЫЙ распорядок для выбранных типов дней.', parameters: { type: 'OBJECT', properties: {
       day_types: { type: 'ARRAY', items: { type: 'STRING', enum: ['weekday', 'saturday', 'sunday'] } }, ...BLOCK_ITEM.properties }, required: ['day_types', 'start_time', 'end_time', 'title'] } },
-    { name: 'update_block', description: 'Изменить блок постоянного распорядка по id (время, название, направление, шаги).', parameters: { type: 'OBJECT', properties: {
+    { name: 'change_days', description: 'Изменить блоки ТОЛЬКО на конкретные даты (сегодня, завтра, послезавтра, несколько дней, неделю). Постоянный распорядок НЕ меняется. Следующие блоки сами сдвигаются, время берётся из «Свободного времени».', parameters: { type: 'OBJECT', properties: {
+      dates: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Все даты YYYY-MM-DD, на которые действует изменение (например 7 дат для недели)' },
+      changes: { type: 'ARRAY', items: { type: 'OBJECT', properties: { block_id: S('id блока из распорядка'), start_time: S('новое начало HH:MM'), end_time: S('новый конец HH:MM'), title: S('новое название'), delete: { type: 'BOOLEAN', description: 'убрать блок в эти дни' } }, required: ['block_id'] } },
+      add_blocks: { type: 'ARRAY', items: BLOCK_ITEM, description: 'Новые блоки только на эти даты' },
+      fit: { type: 'BOOLEAN', description: 'Сдвигать соседние блоки, чтобы не было наложений (по умолчанию да)' }, note: S('Заметка') }, required: ['dates'] } },
+    { name: 'update_block', description: 'Изменить блок ПОСТОЯННОГО распорядка навсегда (на все такие дни впредь). Только если человек явно сказал «всегда», «навсегда», «постоянно», «в расписании», «каждый день теперь».', parameters: { type: 'OBJECT', properties: {
       id: S('id блока'), start_time: S('HH:MM'), end_time: S('HH:MM'), title: S('Название'), area: S('Направление', { enum: AREAS }), steps: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['id'] } },
     { name: 'delete_block', description: 'Удалить блок постоянного распорядка по id.', parameters: { type: 'OBJECT', properties: { id: S('id блока') }, required: ['id'] } },
     { name: 'set_day_off', description: 'Сделать конкретную дату днём отдыха (обычный распорядок не удаляется; день НЕ засчитывается как выполненный; невыполненные дела автоматически перенесутся на следующий день).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD'), note: S('Причина/заметка') }, required: ['date'] } },
     { name: 'set_day_plan', description: 'Задать ОСОБОЕ расписание только на одну дату (например, появилась работа). Передай ПОЛНЫЙ список блоков на этот день.', parameters: { type: 'OBJECT', properties: {
       date: S('YYYY-MM-DD'), note: S('Заметка'), blocks: { type: 'ARRAY', items: BLOCK_ITEM } }, required: ['date', 'blocks'] } },
-    { name: 'clear_day_override', description: 'Вернуть обычный распорядок на дату (убрать отдых/особое расписание).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD') }, required: ['date'] } },
+    { name: 'clear_day_override', description: 'Вернуть обычный распорядок на дату или даты (убрать отдых/особое расписание).', parameters: { type: 'OBJECT', properties: { date: S('YYYY-MM-DD'), dates: { type: 'ARRAY', items: { type: 'STRING' } } } } },
     { name: 'add_reminder', description: 'Добавить напоминание. По умолчанию РАЗОВОЕ: передай date (сегодня, если день не назван). days (0=вс…6=сб) — ТОЛЬКО если человек явно сказал «каждый день», «по будням», «по понедельникам» и т. п.', parameters: { type: 'OBJECT', properties: {
       title: S('Текст'), time: S('HH:MM'), days: { type: 'ARRAY', items: { type: 'INTEGER' } }, date: S('YYYY-MM-DD') }, required: ['title', 'time'] } },
     { name: 'update_reminder', description: 'Изменить напоминание по id.', parameters: { type: 'OBJECT', properties: {
@@ -173,7 +179,7 @@ const area = (a: unknown) => (AREAS.includes(String(a)) ? String(a) : 'other');
 const steps = (s: unknown) => Array.isArray(s) ? s.map(String).filter(Boolean).slice(0, 15).join('\n') : null;
 
 // deno-lint-ignore no-explicit-any
-async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any> } = {}): Promise<{ ok: boolean; info: string }> {
+async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any>; lastNotes?: string[] } = {}): Promise<{ ok: boolean; info: string }> {
   const fail = (info: string) => ({ ok: false, info });
   const check = (r: { error: unknown }, info: string) => (r.error ? fail(String((r.error as { message?: string }).message || r.error)) : { ok: true, info });
   switch (name) {
@@ -208,8 +214,46 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
         .map((b: { start_time: string; end_time: string; title: string; area?: string; steps?: string[] }) => ({ start_time: b.start_time, end_time: b.end_time, title: String(b.title || 'Блок').slice(0, 80), area: area(b.area), steps_text: steps(b.steps) }));
       return check(await db.from('day_overrides').upsert({ user_id: uid, date: a.date, mode: 'custom', note: a.note || null, blocks, updated_at: new Date().toISOString() }), `${a.date} — особое расписание (${blocks.length} блоков)`);
     }
-    case 'clear_day_override':
-      return check(await db.from('day_overrides').delete().eq('date', a.date), `${a.date} — обычный распорядок`);
+    case 'clear_day_override': {
+      const dates = [...(Array.isArray(a.dates) ? a.dates : []), a.date].filter(isDate);
+      if (!dates.length) return fail('неверная дата');
+      return check(await db.from('day_overrides').delete().in('date', dates), `${dates.join(', ')} — обычный распорядок`);
+    }
+    case 'change_days': {
+      const dates = [...new Set((Array.isArray(a.dates) ? a.dates : []).filter(isDate))].sort().slice(0, 31) as string[];
+      if (!dates.length) return fail('нет дат');
+      const changes = (Array.isArray(a.changes) ? a.changes : []).filter((c: { block_id?: string }) => c && c.block_id)
+        .map((c: { block_id: string; start_time?: string; end_time?: string; title?: string; delete?: boolean }) => ({ block_id: String(c.block_id), start_time: isTime(c.start_time) ? c.start_time : undefined, end_time: isTime(c.end_time) ? c.end_time : undefined, title: c.title, delete: !!c.delete }));
+      const adds = (Array.isArray(a.add_blocks) ? a.add_blocks : []).filter((b: { start_time: unknown; end_time: unknown }) => isTime(b.start_time) && isTime(b.end_time));
+      if (!changes.length && !adds.length) return fail('нечего менять');
+      const [perm, ovs] = await Promise.all([
+        db.from('schedule_blocks').select('id,day_type,start_time,end_time,title,kind,area,steps_text').eq('deleted', false),
+        db.from('day_overrides').select('date,mode,blocks').in('date', dates),
+      ]);
+      const all = (perm.data || []) as (Block & { day_type: string })[];
+      const refs: Record<string, Block> = Object.fromEntries(all.map(b => [b.id, b]));
+      const ovBy: Record<string, { mode: string; blocks: Block[] }> = Object.fromEntries((ovs.data || []).map((o: { date: string; mode: string; blocks: Block[] }) => [o.date, o]));
+      const done: string[] = []; const skipped: string[] = [];
+      for (const date of dates) {
+        const ov = ovBy[date];
+        if (ov?.mode === 'off') { skipped.push(`${date}: день отдыха`); continue; }
+        const dow = new Date(date + 'T00:00:00Z').getUTCDay(); const dt = dow === 0 ? 'sunday' : dow === 6 ? 'saturday' : 'weekday';
+        const base: Block[] = ov?.mode === 'custom'
+          ? (ov.blocks || []).map((b, i) => ({ id: `ov-${date}-${i}`, kind: 'custom', ...b }))
+          : all.filter(b => b.day_type === dt).map(({ day_type: _d, ...b }) => b);
+        const r = applyDayChanges(base, changes, refs, a.fit !== false);
+        for (const nb of adds) r.blocks.push({ id: `ov-${date}-n${r.blocks.length}`, kind: 'custom', start_time: nb.start_time, end_time: nb.end_time, title: String(nb.title || 'Блок').slice(0, 80), area: area(nb.area), steps_text: steps(nb.steps) });
+        if (r.missing.length && r.missing.length === changes.length && !adds.length) { skipped.push(`${date}: нет блока «${r.missing.join('», «')}»`); continue; }
+        r.blocks.sort((x, y) => x.start_time.localeCompare(y.start_time));
+        const rows = r.blocks.map(b => ({ id: b.id, kind: b.kind || 'custom', start_time: b.start_time, end_time: b.end_time, title: b.title, area: b.area || 'other', steps_text: b.steps_text || null }));
+        const w = await db.from('day_overrides').upsert({ user_id: uid, date, mode: 'custom', note: a.note ? String(a.note).slice(0, 200) : (ov?.mode === 'custom' ? undefined : 'Изменено помощником'), blocks: rows, updated_at: new Date().toISOString() });
+        if (w.error) skipped.push(`${date}: ${w.error.message}`); else done.push(date);
+        if (date === dates[0]) ctx.lastNotes = r.notes;
+      }
+      if (!done.length) return fail(skipped.join('; ') || 'ничего не изменено');
+      const fmt = (d: string) => { const x = new Date(d + 'T00:00:00Z'); return `${x.getUTCDate()}.${String(x.getUTCMonth() + 1).padStart(2, '0')}`; };
+      return { ok: true, info: `только на ${done.length === 1 ? fmt(done[0]) : `${done.length} дн. (${done.map(fmt).join(', ')})`}: ${(ctx.lastNotes || []).slice(0, 6).join('; ')}${skipped.length ? ` · пропущено: ${skipped.join('; ')}` : ''}` };
+    }
     case 'add_reminder': {
       if (!isTime(a.time)) return fail('неверное время');
       const days = Array.isArray(a.days) ? a.days.map(Number).filter((d: number) => d >= 0 && d <= 6) : [];
@@ -339,10 +383,16 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
 const DIAG_TOKEN = Deno.env.get('AI_DIAG_TOKEN'); // временная самопроверка (секрет задаёт разработчик; без него режим выключен)
 
 // deno-lint-ignore no-explicit-any
+function calendar(from: string) {
+  const names = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб']; const out: string[] = [];
+  for (let i = 0; i < 15; i++) { const d = new Date(from + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + i); out.push(`${d.toISOString().slice(0, 10)} ${names[d.getUTCDay()]}${i === 0 ? ' (сегодня)' : i === 1 ? ' (завтра)' : i === 2 ? ' (послезавтра)' : ''}`); }
+  return out.join(', ');
+}
 function buildSystem(o: { why?: string; name?: string; now: ReturnType<typeof nowTZ>; owner: boolean; memory: any[]; snapshot: unknown; context?: string; otherChats?: string }) {
   return `Ты — ИИ-помощник в приложении «Мой день». Пользователь: ${o.name || 'без имени'}.
 Сейчас: ${o.now.date} (${o.now.weekday}), ${o.now.time}, часовой пояс ${TZ}.
-Отвечай сразу, по-русски, дружелюбно, коротко (1–4 предложения) и по делу, без давления. Поддерживай, если день не получился.
+Календарь на 2 недели вперёд: ${calendar(o.now.date)}.
+О себе говори в мужском роде («сделал», «перенёс»). Отвечай сразу, по-русски, дружелюбно, коротко (1–4 предложения) и по делу, без давления. Поддерживай, если день не получился.
 ${o.why ? `Его главное «зачем» (напоминай об этом, когда нужна мотивация): ${o.why}` : ''}
 Как психолог: дели большое на маленькие шаги, предлагай начать с 5 минут, хвали за прогресс, а не за идеал; если человек устал — предложи режим минимума, а не отказ от всего.
 Ты — главный помощник приложения и управляешь ВСЕМИ его данными: распорядком, днями, шагами и галочками, делами, напоминаниями, дневником, пробниками, вузами, навыками, настройками и памятью. Если человек просит что-то сделать в приложении — СДЕЛАЙ это вызовом функции, а не советом «сделай сам».
@@ -350,8 +400,12 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
 Ты можешь МЕНЯТЬ данные пользователя только через функции. Правила:
 - «Сегодня/в такой-то день не могу заниматься», «сегодня занят, освободи день» → set_day_off на эту дату (распорядок не удаляй).
 - Невыполненные дела приложение САМО переносит на следующий день (карточка «Перенесено»), поэтому для «перенеси дела на завтра» достаточно set_day_off на сегодня (и, если просят, set_tasks_for_day на завтра).
-- Разовое изменение одного дня (появилась работа, перенести блок только сегодня) → set_day_plan с ПОЛНЫМ списком блоков на этот день: возьми обычный распорядок этого типа дня и измени нужное.
-- Постоянные изменения → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday).
+- ИЗМЕНЕНИЯ РАСПОРЯДКА — САМОЕ ВАЖНОЕ ПРАВИЛО: сначала определи, на какие даты действует просьба.
+  • «сегодня», «сегодняшний», «завтра», «послезавтра», «в пятницу», «на 2/3 дня», «на неделю», «до воскресенья», «эту неделю» → change_days со СПИСКОМ всех этих дат (неделя = 7 дат подряд начиная с сегодня, если не сказано иначе). Постоянный распорядок при этом НЕ трогай.
+  • «всегда», «навсегда», «постоянно», «теперь каждый день», «измени в расписании» → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday). Следи, чтобы блоки не накладывались: если новое время налезает на соседний блок — сдвинь и его (update_block) и скажи об этом.
+  • Срок не назван («перенеси спорт на 19:00») → сначала коротко спроси: «Только на сегодня или навсегда?» и ничего не меняй.
+  • «Возьми время из свободного» — change_days сам сдвинет следующие блоки и сожмёт «Свободное время»; просто передай новое время блока. После изменения перечисли, что сдвинулось.
+  • Совсем новый план на день (появилась работа на весь день) → set_day_plan с ПОЛНЫМ списком блоков. Вернуть обычный день(и) → clear_day_override.
 - Напоминания → add_reminder / update_reminder / delete_reminder. «Напомни …» без слов «каждый день/по будням» — это РАЗОВОЕ напоминание: передай date (сегодня или названный день). Если время не названо — выбери разумное свободное время и скажи какое.
 - «Я сделал …», «отметь …», «сними галочку» → mark_steps с номерами шагов (s1, s2…) из плана ниже. Можно отметить сразу несколько.
 - Перенести/изменить дополнительное дело → update_task; удалить → delete_task. Вузы → add_university / update_university / delete_university. Пробник → add_mock_test / delete_mock_test. Навык на паузу → set_skill_active. Мотивация «зачем» → set_goal. Тема и письма → set_settings.
@@ -405,11 +459,11 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
 }
 
 // Поддельная база для самопроверки: принимает любые запросы и ничего не пишет
-function fakeDb(log: string[]) {
+function fakeDb(log: string[], fixtures: Record<string, unknown[]> = {}) {
   // deno-lint-ignore no-explicit-any
   const mk = (path: string): any => new Proxy(function () {}, {
     get(_t, k) {
-      if (k === 'then') return (res: (v: unknown) => void) => res({ data: [{ id: 'fake' }], error: null });
+      if (k === 'then') { const t = path.split('.')[0]; const write = /\.(insert|upsert|update|delete)/.test(path); return (res: (v: unknown) => void) => res({ data: !write && fixtures[t] ? fixtures[t] : [{ id: 'fake' }], error: null }); }
       return (...a: unknown[]) => { if (['insert', 'upsert', 'update', 'delete'].includes(String(k))) log.push(`${path}.${String(k)} ${JSON.stringify(a[0] ?? '').slice(0, 220)}`); return mk(`${path}.${String(k)}`); };
     },
   });
@@ -423,14 +477,16 @@ async function diag(opt: { prompts?: string[]; context?: string; steps?: Record<
     ['b3', 'weekday', '16:00', '17:50', 'IELTS блок 1', 'ielts1', 'ielts'], ['b4', 'weekday', '17:50', '18:30', 'Спорт', 'sport', 'sport'],
     ['b5', 'weekday', '19:00', '20:40', 'IELTS блок 2', 'ielts2', 'ielts'], ['b6', 'weekday', '21:40', '22:10', 'Книга', 'book', 'books'],
   ].map(([id, day_type, start_time, end_time, title, kind, area]) => ({ id, day_type, start_time, end_time, title, kind, area }));
-  const snapshot = { profile: { name: 'Тест' }, schedule, reminders: [], day_overrides_next_14_days: [] };
+  const full = [...schedule, { id: 'b0', day_type: 'weekday', start_time: '15:00', end_time: '16:00', title: 'Обед и отдых', kind: 'rest', area: 'rest' }, { id: 'b45', day_type: 'weekday', start_time: '18:30', end_time: '19:00', title: 'Душ и ужин', kind: 'rest', area: 'rest' }, { id: 'b55', day_type: 'weekday', start_time: '20:40', end_time: '21:40', title: 'Свободное время', kind: 'free', area: 'rest' },
+    { id: 's1', day_type: 'saturday', start_time: '09:00', end_time: '12:00', title: 'Пробный тест', kind: 'mock', area: 'ielts' }, { id: 's2', day_type: 'sunday', start_time: '10:00', end_time: '12:00', title: 'IELTS: разбор ошибок', kind: 'mistakes', area: 'ielts' }];
+  const snapshot = { profile: { name: 'Тест' }, schedule: full, reminders: [], day_overrides_next_14_days: [] };
   const system = buildSystem({ name: 'Тест', now, owner: true, memory: [], snapshot, context: opt.context });
   const prompts = Array.isArray(opt.prompts) && opt.prompts.length ? opt.prompts.map(String).slice(0, 8) : ['Привет', 'Сегодня я занят. Переведи мои дела на завтра, чтоб сегодня был свободный день'];
   const out = [];
   for (const q of prompts) {
     const writes: string[] = []; const t0 = Date.now();
     try {
-      const r = await converse(system, [{ role: 'user', parts: [{ text: q }] }], fakeDb(writes), '00000000-0000-0000-0000-000000000000', undefined, { steps: opt.steps || {} });
+      const r = await converse(system, [{ role: 'user', parts: [{ text: q }] }], fakeDb(writes, { schedule_blocks: full, day_overrides: [] }), '00000000-0000-0000-0000-000000000000', undefined, { steps: opt.steps || {} });
       out.push({ q, ms: Date.now() - t0, model: r.model, reply: r.reply, actions: r.actions, failed: r.failed, writes, log: r.log });
     } catch (e) { out.push({ q, ms: Date.now() - t0, error: String((e as Error).message || e).slice(0, 300), log: (e as { log?: string[] }).log }); }
   }
