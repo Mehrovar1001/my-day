@@ -283,7 +283,7 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
 - Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
 - После изменений кратко перечисли, что сделал. Время в формате HH:MM. Не выдумывай id — бери их из данных.
 - В КАЖДОМ вызове функции заполняй reason: коротко и по-человечески, почему ты это меняешь (это видно в истории).
-${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Помогай с IELTS, учёбой и поступлением.' : ''}
+${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Экзамен 10 января — ЕДИНСТВЕННЫЙ шанс, пересдачи не будет: никогда не предлагай «пересдать позже» или «хватит 6.0» — помогай дойти именно до 6.5. Помогай с IELTS, учёбой и поступлением.' : ''}
 Долгая память о пользователе:
 ${(o.memory || []).map((m: { id: string; fact: string }) => `- [${m.id}] ${m.fact}`).join('\n') || '(пока пусто)'}
 ${o.otherChats ? `Недавние разговоры в других чатах (для связи между чатами):\n${o.otherChats}\n` : ''}Данные пользователя (JSON):
@@ -364,7 +364,7 @@ async function diag() {
 
 async function makeLetters(o: { why?: string; name?: string; owner: boolean; date: string; facts: string[]; plan: string }) {
   const sys = `Ты — тёплый, умный наставник в приложении «Мой день». Пиши по-русски, на «ты», живо и по-человечески, без пафоса и штампов.
-Имя: ${o.name || 'друг'}. Дата: ${o.date}. ${o.owner ? 'Главная цель: IELTS 6.5 к 10 января, потом программирование и поступление на Computer Science.' : ''}
+Имя: ${o.name || 'друг'}. Дата: ${o.date}. ${o.owner ? 'Главная цель: IELTS 6.5 10 января — единственный шанс, пересдачи не будет. Потом программирование и поступление на Computer Science.' : ''}
 Что известно о человеке: ${o.facts.join('; ') || 'пока немного'}.
 ${o.why ? `Его «зачем»: ${o.why}. Опирайся на это.` : ''}
 Напиши мотивационные письма на этот день по его плану:
@@ -395,6 +395,38 @@ ${o.why ? `Его «зачем»: ${o.why}. Опирайся на это.` : ''}
   return letters;
 }
 
+async function makeWeekly(o: { name?: string; why?: string; owner: boolean; week: string; stats: string; facts: string[] }) {
+  const sys = `Ты — профессиональный коуч и психолог в приложении «Мой день». Пиши по-русски, на «ты», тепло, честно и конкретно, без упрёков и общих фраз.
+Имя: ${o.name || 'друг'}. ${o.why ? `Его «зачем»: ${o.why}.` : ''} ${o.owner ? 'Цель: IELTS 6.5 10 января — единственный шанс, пересдачи не будет. Потом программирование и поступление на Computer Science.' : ''}
+Что известно: ${o.facts.join('; ') || '—'}.
+Проанализируй неделю, начинающуюся ${o.week}, по данным ниже. Правила:
+- Опирайся ТОЛЬКО на цифры и записи из данных, ничего не выдумывай. Если данных мало — так и скажи и дай мягкий план старта.
+- Хвали за прогресс и усилия, а не за идеал. Пропуски называй спокойно и показывай, как вернуться (правило «не два раза подряд», режим минимума, старт с 5 минут).
+- Ищи закономерности: какие дни недели проседают, какие направления отстают, что помогает.
+- next — ровно 3 конкретных, маленьких и измеримых шага на следующую неделю (до 80 символов каждый, начни с глагола).
+- score — честная оценка недели 0–10 (дробная не нужна).`;
+  const r = await gemini({
+    systemInstruction: { parts: [{ text: sys }] },
+    contents: [{ role: 'user', parts: [{ text: `Данные недели:\n${o.stats.slice(0, 9000)}` }] }],
+    generationConfig: { temperature: 0.6, maxOutputTokens: 2500, responseMimeType: 'application/json', responseSchema: {
+      type: 'OBJECT', properties: {
+        score: { type: 'INTEGER' }, title: { type: 'STRING' }, summary: { type: 'STRING' },
+        wins: { type: 'ARRAY', items: { type: 'STRING' } }, struggles: { type: 'ARRAY', items: { type: 'STRING' } },
+        insights: { type: 'ARRAY', items: { type: 'STRING' } }, next: { type: 'ARRAY', items: { type: 'STRING' } },
+        focus: { type: 'STRING' }, message: { type: 'STRING' },
+      }, required: ['score', 'title', 'summary', 'wins', 'struggles', 'insights', 'next', 'focus', 'message'] } },
+  });
+  // deno-lint-ignore no-explicit-any
+  const txt = (r.data.candidates?.[0]?.content?.parts || []).filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('');
+  const j = JSON.parse(txt);
+  const arr = (x: unknown, n: number, len = 220) => (Array.isArray(x) ? x : []).map(String).filter(Boolean).slice(0, n).map(t => t.slice(0, len));
+  const out = { score: Math.max(0, Math.min(10, Math.round(Number(j.score) || 0))), title: String(j.title || 'Итоги недели').slice(0, 80), summary: String(j.summary || '').slice(0, 900),
+    wins: arr(j.wins, 5), struggles: arr(j.struggles, 4), insights: arr(j.insights, 4), next: arr(j.next, 3, 100), focus: String(j.focus || '').slice(0, 80),
+    message: String(j.message || '').slice(0, 600), model: r.model, ai: true, created: new Date().toISOString() };
+  if (!out.summary) throw new Error('empty report');
+  return out;
+}
+
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   if (req.method !== 'POST') return json({ error: 'method' }, 405);
@@ -423,6 +455,25 @@ Deno.serve(async req => {
 
   if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY, email: user.email, models: CHOOSABLE, default: MODEL });
   if (!GEMINI_KEY) return json({ error: 'no_key', owner, used, limit }, 503);
+  // ---- Недельный отчёт: кэш на неделю; повторная генерация для не-владельца — в лимит ----
+  if (body.action === 'weekly') {
+    const week = typeof body.week === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.week) ? body.week : null;
+    if (!week) return json({ error: 'empty' }, 400);
+    const ex = await db.from('ai_reports').select('data').eq('week_start', week).maybeSingle();
+    if (ex.data?.data?.summary && !body.force) return json({ report: ex.data.data, cached: true });
+    if (body.force && !owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
+    const [p2, m2] = await Promise.all([db.from('profiles').select('name,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
+    try {
+      const report = await makeWeekly({ name: p2.data?.name, why: p2.data?.settings?.why, owner, week, stats: String(body.stats || ''), facts: (m2.data || []).map((m: { fact: string }) => m.fact) });
+      await db.from('ai_reports').upsert({ user_id: user.id, week_start: week, data: report });
+      if (body.force && !owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
+      return json({ report });
+    } catch (e) {
+      const msg = String((e as Error).message || e);
+      return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg.slice(0, 200) }, 502);
+    }
+  }
+
   // ---- Мотивационные письма на день: один запрос в день, в лимит не входит ----
   if (body.action === 'letters') {
     const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : now.date;

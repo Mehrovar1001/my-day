@@ -540,8 +540,9 @@ function journalCard(date, now) {
 
 // ---------- Прогресс ----------
 function progressView() {
-  const tabs = `<header class="top"><h1>Прогресс</h1><div class="seg">${[['stats', 'progress', 'Статистика'], ['history', 'calendar', 'История']].map(([k, ic, v]) => `<button class="${(ui.progTab || 'stats') === k ? 'on' : ''}" data-act="prog-tab" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></header>`;
-  return tabs + ((ui.progTab || 'stats') === 'history' ? historyView() : statsView());
+  const tabs = `<header class="top"><h1>Прогресс</h1><div class="seg">${[['stats', 'progress', 'Статистика'], ['badges', 'star', 'Значки'], ['report', 'clipboard', 'Отчёт'], ['history', 'calendar', 'История']].map(([k, ic, v]) => `<button class="${(ui.progTab || 'stats') === k ? 'on' : ''}" data-act="prog-tab" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></header>`;
+  const t = ui.progTab || 'stats';
+  return tabs + (t === 'history' ? historyView() : t === 'badges' ? badgesView() : t === 'report' ? reportView() : statsView());
 }
 function statsView() {
   const t = today(); const mon = mondayOf(t); const sun = addDays(mon, 6);
@@ -677,7 +678,7 @@ function planView() {
     <div class="card"><h3>6 месяцев</h3>
       ${SIX_MONTHS.map((m, i) => `<details class="month ${i === curMonth ? 'cur' : ''}" ${i === curMonth ? 'open' : ''}><summary><b>${m.m}</b> — ${esc(m.main)}</summary>
         <div class="kv"><span>${icon('code', 'sm')} Программирование</span><span>${esc(m.code)}</span><span>${icon('unis', 'sm')} Университеты</span><span>${esc(m.uni)}</span><span>${icon('book', 'sm')} Книги</span><span>${esc(m.books)}</span></div></details>`).join('')}
-      <p class="muted small">Если 10 января будет ниже 6.5 — это не конец: в феврале ещё одна попытка, а часть вузов принимает и 6.0.</p>
+      <p class="small goal-line">🎯 Цель одна — <b>6.5 10 января</b>. Это твой шанс, и план построен так, чтобы к концу декабря ты уже стабильно брал 6.5 на пробниках и пришёл на экзамен с запасом.</p>
     </div>` : ''}
     <div class="card"><div class="row"><h3 class="grow">Мои навыки</h3><button class="btn small primary" data-act="skill-new">${icon('plus')} Новый навык</button></div>
       ${skills.length ? skills.map(s => { const d = diffDays(t, s.start_date); const total = (s.plan?.days || s.months * 30); const h = Math.max(0, Math.min(d, total)) * s.daily_minutes / 60;
@@ -793,6 +794,190 @@ function historyView() {
     <div class="hist-main"><div class="seg hist-filter">${[['all', 'Всё'], ['done', 'Сделано'], ['ai', 'Изменения ИИ'], ['user', 'Мои изменения']].map(([k, v]) => `<button class="${f === k ? 'on' : ''}" data-act="hist-filter" data-f="${k}">${v}</button>`).join('')}</div>
     <div class="hist-list">${dayCards || '<p class="muted center small">Здесь пока пусто.</p>'}</div>
     ${moreLeft ? `<button class="btn wide" data-act="hist-more">Показать ещё 14 дней</button>` : ''}</div></div>`;
+}
+
+
+// ---------- Достижения-значки ----------
+const TIERS = [['bronze', 'Бронза'], ['silver', 'Серебро'], ['gold', 'Золото'], ['diamond', 'Бриллиант']];
+const BADGES = [
+  { id: 'streak', cat: 'Серия', icon: 'flame', title: 'Огонь серии', hint: 'Дней подряд без двух пропусков', tiers: [3, 7, 21, 50], v: s => s.bestStreak },
+  { id: 'days', cat: 'Серия', icon: 'calendar', title: 'Дни в копилку', hint: 'Засчитанных дней всего', tiers: [5, 20, 50, 100], v: s => s.okDays },
+  { id: 'steps', cat: 'Шаги', icon: 'check', title: 'Шаг за шагом', hint: 'Отмеченных шагов', tiers: [25, 100, 500, 1500], v: s => s.steps },
+  { id: 'perfect', cat: 'Шаги', icon: 'star', title: 'Идеальный день', hint: 'Дней, закрытых на 100%', tiers: [1, 5, 15, 40], v: s => s.perfect },
+  { id: 'essay', cat: 'IELTS', icon: 'edit', title: 'Писатель', hint: 'Написанных эссе', tiers: [1, 5, 15, 30], v: s => s.essays, ielts: true },
+  { id: 'speak', cat: 'IELTS', icon: 'mic', title: 'Голос', hint: 'Тренировок Speaking', tiers: [3, 15, 40, 80], v: s => s.speaking, ielts: true },
+  { id: 'listen', cat: 'IELTS', icon: 'bell', title: 'Чуткое ухо', hint: 'Секций Listening', tiers: [5, 20, 50, 100], v: s => s.listening, ielts: true },
+  { id: 'read', cat: 'IELTS', icon: 'book', title: 'Читатель', hint: 'Текстов Reading', tiers: [5, 20, 50, 100], v: s => s.reading, ielts: true },
+  { id: 'mock', cat: 'IELTS', icon: 'clipboard', title: 'Экзаменатор', hint: 'Пробных тестов', tiers: [1, 3, 6, 10], v: s => s.mocks, ielts: true },
+  { id: 'band', cat: 'IELTS', icon: 'target', title: 'Цель 6.5', hint: 'Лучший общий балл пробника (×10)', tiers: [55, 60, 65, 70], v: s => Math.round(s.bestBand * 10), fmt: v => (v / 10).toFixed(1), ielts: true },
+  { id: 'pomo', cat: 'Фокус', icon: 'timer', title: 'Помидорный мастер', hint: 'Помидорок 25/5', tiers: [5, 25, 75, 200], v: s => s.pomodoros },
+  { id: 'early', cat: 'Фокус', icon: 'sunSmall', title: 'Ранняя пташка', hint: 'Дней с шагом до 8:00', tiers: [1, 7, 20, 50], v: s => s.earlyDays },
+  { id: 'journal', cat: 'Привычки', icon: 'moon', title: 'Дневник', hint: 'Дней с записью в дневнике', tiers: [3, 10, 30, 60], v: s => s.journal },
+  { id: 'sport', cat: 'Привычки', icon: 'flame', title: 'Сильное тело', hint: 'Выполненных шагов спорта', tiers: [5, 25, 60, 120], v: s => s.sport },
+  { id: 'books', cat: 'Привычки', icon: 'book', title: 'Книжный червь', hint: 'Шагов чтения книг', tiers: [5, 20, 50, 100], v: s => s.books },
+  { id: 'phoenix', cat: 'Восстановление', icon: 'refresh', title: 'Феникс', hint: 'Отработанных пропусков', tiers: [1, 3, 7, 15], v: s => s.repaired },
+  { id: 'comeback', cat: 'Восстановление', icon: 'play', title: 'Возвращение', hint: 'Возвращений после двух пропусков', tiers: [1, 2, 4, 8], v: s => s.comebacks },
+  { id: 'small', cat: 'Восстановление', icon: 'auto', title: 'Маленький шаг', hint: 'Засчитанных дней в режиме минимума', tiers: [1, 3, 7, 15], v: s => s.lightDone },
+  { id: 'dirs', cat: 'Мандала', icon: 'target', title: 'Все направления', hint: 'Направлений мандалы, где есть отметки', tiers: [2, 4, 6, 8], v: s => s.dirs },
+  { id: 'cells', cat: 'Мандала', icon: 'star', title: 'Мастер мандалы', hint: 'Клеток мандалы с отметками (из 64)', tiers: [8, 24, 40, 64], v: s => s.cells },
+  { id: 'tasks', cat: 'Дела', icon: 'plus', title: 'Делатель', hint: 'Выполненных дополнительных дел', tiers: [1, 5, 15, 40], v: s => s.tasks },
+  { id: 'ai', cat: 'Дела', icon: 'sparkles', title: 'В команде с ИИ', hint: 'Изменений через помощника', tiers: [1, 5, 15, 30], v: s => s.aiChanges },
+];
+let badgeCache = null;
+store.onChange(() => { badgeCache = null; });
+function badgeStats() {
+  if (badgeCache) return badgeCache;
+  const t = today(); const start = historyStart();
+  const done = store.data.checks.filter(c => c.done);
+  const s = { steps: done.filter(c => !c.step_key.startsWith('mandala:')).length, okDays: 0, bestStreak: 0, perfect: 0, repaired: 0, comebacks: 0, lightDone: 0 };
+  let run = 0, misses = 0;
+  for (let d = start; d <= t; d = addDays(d, 1)) {
+    const p = dayPlan(d); const ok = d < t ? dayOk(d) : dayCounts(d);
+    if (dayCounts(d)) { s.okDays++; if (p.light) s.lightDone++; if (misses >= 2) s.comebacks++; }
+    if (p.total && p.done === p.total && !p.off) s.perfect++;
+    if (d < t && !dayCounts(d) && repairInfo(d).repaired) s.repaired++;
+    if (ok) { run++; misses = 0; s.bestStreak = Math.max(s.bestStreak, run); } else if (d < t) { misses++; if (misses >= 2) run = 0; }
+  }
+  const m = id => done.filter(c => c.mandala === id).length;
+  s.essays = m('W1'); s.speaking = m('S1') + m('S2') + m('S3'); s.listening = m('L1') + m('L8'); s.reading = m('R1') + m('R7');
+  s.mocks = store.data.mock_tests.length;
+  s.bestBand = Math.max(0, ...store.data.mock_tests.map(x => Number(overall(x)) || 0));
+  s.pomodoros = store.data.pomodoros.length;
+  s.earlyDays = new Set(done.filter(c => c.updated_at && c.date === tzDate(c.updated_at) && Number(tzTime(c.updated_at).slice(0, 2)) < 8).map(c => c.date)).size;
+  s.journal = store.data.journal.filter(j => (j.went_well || '').trim() || (j.went_bad || '').trim()).length;
+  s.sport = done.filter(c => c.area === 'sport').length; s.books = done.filter(c => c.area === 'books').length;
+  const cnt = mandalaCounts(); s.cells = Object.keys(cnt).filter(k => cnt[k] > 0).length; s.dirs = new Set(Object.keys(cnt).filter(k => cnt[k] > 0).map(k => k[0])).size;
+  s.tasks = done.filter(c => c.step_key.startsWith('task-')).length;
+  s.aiChanges = store.data.change_log.filter(c => c.source === 'ai').length;
+  return (badgeCache = s);
+}
+function badgeList() {
+  const st = badgeStats();
+  return BADGES.filter(b => !b.ielts || isIelts()).map(b => {
+    const v = b.v(st); const level = b.tiers.filter(x => v >= x).length; const next = b.tiers[level];
+    const prev = level ? b.tiers[level - 1] : 0;
+    return { ...b, value: v, level, next, prog: next ? Math.max(0, Math.min(1, (v - prev) / (next - prev))) : 1 };
+  });
+}
+const fmtV = (b, v) => (b.fmt ? b.fmt(v) : v);
+function medal(b, level, size = '') {
+  const tier = level ? TIERS[level - 1][0] : 'locked';
+  return `<span class="medal ${tier} ${size}"><span class="medal-in">${icon(b.icon)}</span>${level ? `<i class="medal-lv">${'★'.repeat(level)}</i>` : ''}</span>`;
+}
+function badgesView() {
+  const list = badgeList(); const got = list.reduce((a, b) => a + b.level, 0); const max = list.length * 4;
+  const near = list.filter(b => b.next).sort((a, b) => b.prog - a.prog)[0];
+  const cats = [...new Set(list.map(b => b.cat))];
+  return `<div class="card badges-top">
+      <div class="row gap"><div class="bt-ring" style="--p:${got / max}"><span>${got}</span></div>
+      <div class="grow"><b>Уровней открыто: ${got} из ${max}</b><div class="small muted">${list.filter(b => b.level).length} из ${list.length} значков. Каждый значок — 4 уровня: бронза, серебро, золото, бриллиант.</div></div></div>
+      ${near ? `<div class="bt-near">${medal(near, near.level, 'sm')}<div class="grow"><div class="small muted">Ближе всего</div><b>${esc(near.title)} — ${TIERS[near.level][1].toLowerCase()}</b>
+        <div class="bprog"><i style="width:${Math.round(near.prog * 100)}%"></i></div><div class="small muted">${esc(near.hint)}: ${fmtV(near, near.value)} / ${fmtV(near, near.next)}</div></div></div>` : ''}
+    </div>
+    ${cats.map(c => `<div class="card"><h3>${esc(c)}</h3><div class="bgrid">${list.filter(b => b.cat === c).map(b => `
+      <button class="badge ${b.level ? 'got' : 'locked'}" data-act="badge" data-id="${b.id}">
+        ${medal(b, b.level)}
+        <b>${esc(b.title)}</b>
+        <span class="small muted">${b.level ? TIERS[b.level - 1][1] : 'Не открыт'}</span>
+        ${b.next ? `<span class="bprog"><i style="width:${Math.round(b.prog * 100)}%"></i></span><span class="tiny muted">${fmtV(b, b.value)} / ${fmtV(b, b.next)}</span>` : '<span class="tiny max">Максимум 💎</span>'}
+      </button>`).join('')}</div></div>`).join('')}`;
+}
+// открытие новых уровней: праздник один раз, значок остаётся навсегда
+let badgeTimer = null;
+function checkBadges() {
+  clearTimeout(badgeTimer);
+  badgeTimer = setTimeout(() => {
+    if (!store.user || !store.loaded) return;
+    const st = { ...(profile().settings || {}) }; const saved = { ...(st.badges || {}) };
+    const first = !st.badges; let changed = false; const fresh = [];
+    for (const b of badgeList()) {
+      const was = saved[b.id]?.l || 0;
+      if (b.level > was) { saved[b.id] = { l: b.level, d: today() }; changed = true; if (!first) fresh.push(b); }
+    }
+    if (!changed) return;
+    save('profiles', { ...profile(), id: store.user.id, settings: { ...st, badges: saved } });
+    fresh.sort((a, b) => b.level - a.level).slice(0, 2).forEach(b => queueLetter({ badge: b }));
+  }, 1500);
+}
+store.onChange(() => { if (store.user) checkBadges(); });
+
+// ---------- Недельный отчёт ----------
+const rep = { cache: {}, loading: null, checked: new Set() };
+function weekStatsText(ws) {
+  const t = today(); const days = Array.from({ length: 7 }, (_, i) => addDays(ws, i)).filter(d => d <= t);
+  const lines = [];
+  let sum = 0;
+  for (const d of days) {
+    const p = dayPlan(d); const [, label] = dayStatus(d); sum += p.ratio;
+    lines.push(`${d} ${DOW_SHORT[parseD(d).getUTCDay()]}: ${label}, ${pct(p.ratio)} (${p.done}/${p.total})${p.light ? ', режим минимума' : ''}${p.off ? ', отдых' : ''}`);
+  }
+  const done = store.data.checks.filter(c => c.done && c.date >= ws && c.date <= addDays(ws, 6));
+  const hours = {}; done.forEach(c => { hours[c.area || 'other'] = (hours[c.area || 'other'] || 0) + (c.minutes || 0); });
+  const mocks = store.data.mock_tests.filter(m => m.date >= ws && m.date <= addDays(ws, 6));
+  const js = store.data.journal.filter(j => j.date >= ws && j.date <= addDays(ws, 6) && (j.went_well || j.went_bad));
+  const rv = store.data.weekly_reviews.find(r => r.week_start === ws);
+  const newBadges = Object.entries(profile().settings?.badges || {}).filter(([, v]) => v.d >= ws && v.d <= addDays(ws, 6)).map(([k, v]) => `${BADGES.find(b => b.id === k)?.title || k} (${TIERS[v.l - 1]?.[1]})`);
+  return [`Неделя с ${ws}${days.length < 7 ? ` (идёт, прошло дней: ${days.length})` : ''}. Средний процент: ${pct(days.length ? sum / days.length : 0)}.`, 'По дням:', ...lines,
+    `Часы по направлениям: ${Object.entries(hours).map(([k, v]) => `${AREAS[k]?.name || k} ${(v / 60).toFixed(1)} ч`).join(', ') || 'нет'}.`,
+    `Шагов отмечено: ${done.length}. Помидорок: ${store.data.pomodoros.filter(p => p.date >= ws && p.date <= addDays(ws, 6)).length}.`,
+    mocks.length ? `Пробники: ${mocks.map(m => `${m.date} L${m.listening ?? '–'} R${m.reading ?? '–'} W${m.writing ?? '–'} S${m.speaking ?? '–'} = ${overall(m) ?? '–'}`).join('; ')}.` : 'Пробников не было.',
+    js.length ? `Дневник: ${js.map(j => `${j.date}: «+ ${(j.went_well || '').slice(0, 120)}» «− ${(j.went_bad || '').slice(0, 120)}»`).join(' | ')}` : 'Дневник не заполнялся.',
+    rv ? `Обзор недели от пользователя: мешало — «${rv.obstacles || ''}», хочет изменить — «${rv.changes || ''}».` : '',
+    newBadges.length ? `Новые значки: ${newBadges.join(', ')}.` : '', `Текущая серия: ${streakInfo().streak}.`].filter(Boolean).join('\n');
+}
+function localReport(ws) {
+  const t = today(); const days = Array.from({ length: 7 }, (_, i) => addDays(ws, i)).filter(d => d <= t);
+  const ps = days.map(d => [d, dayPlan(d)]); const avg = ps.reduce((a, [, p]) => a + p.ratio, 0) / (ps.length || 1);
+  const best = ps.slice().sort((a, b) => b[1].ratio - a[1].ratio)[0]; const ok = days.filter(d => dayCounts(d)).length;
+  return { score: Math.round(avg * 10), title: 'Итоги недели', ai: false,
+    summary: `Засчитано дней: ${ok} из ${days.length}, средний процент ${pct(avg)}. ${avg >= .6 ? 'Хороший темп — держи ритм.' : 'Неделя была непростой — это нормально, главное вернуться.'}`,
+    wins: best && best[1].ratio > 0 ? [`Лучший день — ${humanDate(best[0]).split(',')[0]}: ${pct(best[1].ratio)}`] : [], struggles: avg < .5 ? ['Много пропущенных шагов'] : [],
+    insights: [], next: ['Начинай каждый день с правила 5 минут', 'Ставь 3 главные задачи вечером', 'Не пропускай два дня подряд'], focus: 'Ритм', message: 'ИИ сейчас недоступен — это краткий отчёт по твоим цифрам.' };
+}
+async function loadReport(ws, force) {
+  rep.loading = ws; render();
+  let r = null;
+  if (!force) { const x = await sb.from('ai_reports').select('data').eq('week_start', ws).maybeSingle(); if (x.data?.data?.summary) r = x.data.data; }
+  if (!r) { const res = await aiCall({ action: 'weekly', week: ws, stats: weekStatsText(ws), force: !!force }); r = res.report || null;
+    if (!r) { rep.cache[ws] = { ...localReport(ws), err: res.error }; rep.loading = null; render(); return; } }
+  rep.cache[ws] = r; rep.loading = null; render();
+}
+function reportView() {
+  const t = today(); const cur = mondayOf(t); const ws = ui.repWeek || (parseD(t).getUTCDay() === 1 && dayPlan(addDays(t, -1)).total ? addDays(cur, -7) : cur);
+  const weeks = Array.from({ length: 6 }, (_, i) => addDays(cur, -7 * i)).filter(w => addDays(w, 6) >= historyStart());
+  const r = rep.cache[ws];
+  if (!r && rep.loading !== ws && navigator.onLine && !rep.checked.has(ws)) { rep.checked.add(ws); setTimeout(() => { if (!rep.cache[ws] && rep.loading !== ws) sb.from('ai_reports').select('data').eq('week_start', ws).maybeSingle().then(x => { if (x.data?.data) { rep.cache[ws] = x.data.data; render(); } }); }, 0); }
+  const sunday = addDays(ws, 6);
+  const wk = `<div class="rep-weeks">${weeks.map(w => `<button class="chip ${w === ws ? 'on' : ''}" data-act="rep-week" data-w="${w}">${w === cur ? 'Эта неделя' : `${shortDay(w)} – ${shortDay(addDays(w, 6))}`}</button>`).join('')}</div>`;
+  if (rep.loading === ws) return wk + `<div class="card center rep-loading"><div class="ai-big">${icon('sparkles')}</div><b>Помощник анализирует неделю…</b><p class="small muted">Смотрю на дни, часы, пропуски, дневник и пробники.</p><div class="typing"><i></i><i></i><i></i></div></div>`;
+  if (!r) return wk + `<div class="card center"><div class="ai-big">${icon('clipboard')}</div><h3>Отчёт за неделю ${shortDay(ws)} – ${shortDay(sunday)}</h3>
+    <p class="small muted">Помощник посмотрит, как прошла неделя: победы, что мешало, закономерности и 3 конкретных шага на следующую неделю.${ws === cur ? ' Неделя ещё идёт — отчёт будет по прошедшим дням.' : ''}</p>
+    <button class="btn primary" data-act="rep-make" data-w="${ws}">${icon('sparkles')} Сформировать отчёт</button></div>`;
+  const li = (arr, ic, cls) => arr?.length ? arr.map(x => `<li class="${cls}">${icon(ic, 'sm')}<span>${esc(x)}</span></li>`).join('') : '';
+  return wk + `<div class="card rep-head">
+      <div class="row gap"><div class="rep-score" style="--p:${(r.score || 0) / 10}"><span>${r.score ?? '–'}<small>/10</small></span></div>
+      <div class="grow"><div class="small muted">Неделя ${shortDay(ws)} – ${shortDay(sunday)}</div><h2>${esc(r.title)}</h2>${r.focus ? `<span class="pill focus">${icon('target', 'sm')} Фокус: ${esc(r.focus)}</span>` : ''}</div></div>
+      <p class="rep-sum">${esc(r.summary)}</p>
+      ${r.err ? `<p class="small muted">⚠︎ ИИ сейчас недоступен — показан краткий отчёт по цифрам. Попробуй «Обновить» позже.</p>` : ''}
+    </div>
+    ${r.wins?.length ? `<div class="card"><h3 class="h-ic">${icon('star')} Победы</h3><ul class="rep-list">${li(r.wins, 'check', 'win')}</ul></div>` : ''}
+    ${r.struggles?.length ? `<div class="card"><h3 class="h-ic">${icon('auto')} Что мешало</h3><ul class="rep-list">${li(r.struggles, 'chevR', 'str')}</ul></div>` : ''}
+    ${r.insights?.length ? `<div class="card"><h3 class="h-ic">${icon('brain')} Наблюдения</h3><ul class="rep-list">${li(r.insights, 'sparkles', 'ins')}</ul></div>` : ''}
+    ${r.next?.length ? `<div class="card rep-next"><h3 class="h-ic">${icon('target')} 3 шага на следующую неделю</h3><ol class="rep-steps">${r.next.map(x => `<li>${esc(x)}</li>`).join('')}</ol>
+      <button class="btn primary wide" data-act="rep-take" data-w="${ws}">${icon('plus')} Взять в «3 задачи» на понедельник</button></div>` : ''}
+    ${r.message ? `<div class="card rep-msg"><p>${esc(r.message)}</p><div class="l-sign">— твой помощник ✨${r.model ? ` · ${esc(modelName(r.model))}` : ''}</div></div>` : ''}
+    <button class="btn wide" data-act="rep-make" data-w="${ws}" data-force="1">${icon('refresh')} Обновить отчёт</button>`;
+}
+// воскресенье вечером (или понедельник) — письмо «отчёт готов»
+async function checkWeekly() {
+  if (!store.user || !navigator.onLine) return;
+  const now = nowInTZ(); const wd = parseD(now.date).getUTCDay();
+  let ws = null;
+  if (wd === 0 && now.minutes >= 18 * 60) ws = mondayOf(now.date); else if (wd === 1) ws = addDays(mondayOf(now.date), -7);
+  if (!ws || addDays(ws, 6) < historyStart()) return;
+  const k = `myday:weekly:${store.user.id}:${ws}`; if (lsGet(k, false)) return; lsSet(k, true);
+  const res = await aiCall({ action: 'weekly', week: ws, stats: weekStatsText(ws) });
+  if (res.report) { rep.cache[ws] = res.report; queueLetter({ title: 'Твой отчёт за неделю готов 📊', sub: `${shortDay(ws)} – ${shortDay(addDays(ws, 6))} · оценка ${res.report.score}/10`, text: `${res.report.summary}\n\nОткрой «Прогресс → Отчёт»: там победы, наблюдения и 3 шага на следующую неделю.`, icon: 'clipboard' }); }
 }
 
 // ---------- Вузы ----------
@@ -1022,6 +1207,16 @@ document.addEventListener('click', async e => {
         fd => { save('profiles', { ...profile(), id: store.user.id, settings: { ...st, why: String(fd.get('why') || '').trim().slice(0, 300) } }); closeModal(); toast('Сохранено. Помощник будет напоминать об этом 💙'); });
       break;
     }
+    case 'badge': { const b = badgeList().find(x => x.id === el.dataset.id); if (!b) break;
+      modal(b.title, `<div class="center">${medal(b, b.level, 'xl')}</div><p class="center"><b>${b.level ? TIERS[b.level - 1][1] : 'Ещё не открыт'}</b></p><p class="small muted center">${esc(b.hint)}: <b>${fmtV(b, b.value)}</b></p>
+        <div class="tier-list">${b.tiers.map((x, i) => `<div class="tier-row ${b.level > i ? 'got' : ''}">${medal(b, b.level > i ? i + 1 : 0, 'sm')}<span class="grow">${TIERS[i][1]}</span><b>${fmtV(b, x)}</b></div>`).join('')}</div>`, null);
+      break; }
+    case 'rep-week': ui.repWeek = el.dataset.w; render(); break;
+    case 'rep-make': if (!navigator.onLine) { toast('Для отчёта нужен интернет'); break; } loadReport(el.dataset.w, !!el.dataset.force); break;
+    case 'rep-take': { const r = rep.cache[el.dataset.w]; if (!r?.next?.length) break; const sun = addDays(el.dataset.w, 6);
+      const ex = store.data.journal.find(j => j.date === sun) || {}; const tasks = r.next.slice(0, 3); while (tasks.length < 3) tasks.push('');
+      save('journal', { ...ex, date: sun, tomorrow: tasks }); logUser('report_tasks', `Шаги из недельного отчёта поставлены задачами на ${humanDate(addDays(sun, 1)).split(',')[0]}`, addDays(sun, 1));
+      toast(`Готово! Это «3 задачи» на ${humanDate(addDays(sun, 1)).split(',')[0]} 🎯`); break; }
     case 'prog-tab': ui.progTab = el.dataset.t; render(); window.scrollTo(0, 0); break;
     case 'hist-filter': ui.histFilter = el.dataset.f; render(); break;
     case 'hist-all': (ui.histAll ||= new Set()).add(el.dataset.d); render(); break;
@@ -1371,6 +1566,15 @@ function nextLetter() {
   const l = letters.queue.shift(); if (!l) { letters.showing = false; return; }
   if (!$('#modal').hidden || document.getElementById('splash')) { letters.queue.unshift(l); setTimeout(nextLetter, 1200); return; }
   letters.showing = true;
+  if (l.badge) {
+    const b = l.badge; const ov = document.createElement('div'); ov.className = 'letter-ov badge-ov'; ov.id = 'letter';
+    ov.innerHTML = `<div class="bwin" role="dialog" aria-label="Новый значок"><div class="rays"></div>${medal(b, b.level, 'xl')}
+      <div class="small muted">Новый значок!</div><h2>${esc(b.title)}</h2><div class="pill tier ${TIERS[b.level - 1][0]}">${TIERS[b.level - 1][1]}</div>
+      <p class="small">${esc(b.hint)}: <b>${fmtV(b, b.value)}</b>${b.next ? ` · до следующего уровня: ${fmtV(b, b.next)}` : ' · это максимум!'}</p>
+      <button class="btn primary wide" data-act="letter-close">Круто!</button></div>`;
+    document.body.appendChild(ov); requestAnimationFrame(() => ov.classList.add('s1', 's2', 's3')); confetti(); navigator.vibrate?.([40, 60, 40]);
+    return;
+  }
   const name = profile().name;
   const ov = document.createElement('div'); ov.className = 'letter-ov'; ov.id = 'letter';
   ov.innerHTML = `<div class="env" role="dialog" aria-label="${esc(l.title)}">
@@ -1446,6 +1650,7 @@ function checkLetters() {
   }
 }
 setInterval(checkLetters, 30000);
+setInterval(() => checkWeekly(), 10 * 60000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(checkLetters, 800); });
 
 // ---------- Уведомления ----------
@@ -1518,6 +1723,7 @@ async function onAuth(event, session) {
     await initUser(user);
     const th = profile().theme; if (th) applyTheme(th);
     ensureLetters().finally(() => setTimeout(checkLetters, 3600));
+    setTimeout(() => { checkBadges(); checkWeekly(); }, 5000);
   } else if (!user && store.user) { clearUser(); Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false, fresh: false, open: false }); setChat(null); ui.tab = 'today'; }
   render();
 }
