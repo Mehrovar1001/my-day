@@ -142,14 +142,22 @@ const TOOLS = [{
     { name: 'set_settings', description: 'Изменить настройки приложения: тема и мотивационные письма.', parameters: { type: 'OBJECT', properties: {
       theme: S('Тема', { enum: ['light', 'dark', 'system'] }), morning_letter: { type: 'BOOLEAN', description: 'Утреннее письмо' }, block_letters: { type: 'BOOLEAN', description: 'Письма в начале блоков' } } } },
     { name: 'set_name', description: 'Изменить имя пользователя в профиле.', parameters: { type: 'OBJECT', properties: { name: S('Имя') }, required: ['name'] } },
-    { name: 'schedule_call', description: 'Запланировать звонок или push-уведомление от ИИ пользователю в указанное время. В нужное время придёт уведомление (даже если приложение закрыто), откроется экран входящего звонка с мелодией и ИИ голосом произнесёт message. По умолчанию РАЗОВЫЙ: передай date (сегодня; если время уже прошло — завтра). days (0=вс…6=сб) — ТОЛЬКО если человек сказал «каждый день», «по будням», «по выходным» и т. п.', parameters: { type: 'OBJECT', properties: {
+    { name: 'schedule_call', description: 'Запланировать звонок или push-уведомление от ИИ пользователю на конкретное время или через N минут. В нужное время придёт уведомление (даже если приложение закрыто), откроется экран входящего звонка с мелодией и ИИ голосом произнесёт message. По умолчанию РАЗОВЫЙ: передай date (сегодня; если время уже прошло — завтра) или in_minutes. days (0=вс…6=сб) — ТОЛЬКО если человек сказал «каждый день», «по будням», «по выходным» и т. п.', parameters: { type: 'OBJECT', properties: {
       kind: S('call — входящий звонок с мелодией и голосом (по умолчанию); notify — push-уведомление', { enum: ['call', 'notify'] }),
       title: S('Короткий заголовок (до 100 символов), например «Пора учить IELTS»'),
       message: S('Живой текст речи без markdown-символов, который ИИ произнесёт голосом при звонке или покажет в уведомлении. Если человек сам продиктовал, что сказать — используй его слова/смысл. Если просил предупредить о делах — перечисли конкретные дела на это время и с чего начать.'),
-      time: S('Время HH:MM (Asia/Dushanbe)'),
+      time: S('Время HH:MM (Asia/Dushanbe). Необязательно, если передан in_minutes.'),
+      in_minutes: { type: 'INTEGER', description: 'Через сколько минут от текущего времени позвонить (например 1, 2, 5, 15, 30). Используй при «через N минут».' },
       date: S('YYYY-MM-DD — для разового звонка'),
       days: { type: 'ARRAY', items: { type: 'INTEGER' }, description: 'Дни недели 0=вс…6=сб (только для повторяющихся)' },
-    }, required: ['title', 'message', 'time'] } },
+    }, required: ['title', 'message'] } },
+    { name: 'call_now', description: 'Позвонить пользователю ПРЯМО СЕЙЧАС прямо в приложении: мгновенно откроется экран входящего звонка с мелодией, и ИИ голосом произнесёт message. Вызывай ВСЕГДА, когда пользователь просит позвонить сейчас, прямо сейчас, набрать его, или проверить звонок.', parameters: { type: 'OBJECT', properties: {
+      title: S('Короткий заголовок звонка (до 100 символов)'),
+      message: S('Живой текст речи на русском без markdown-символов, который ИИ произнесёт голосом прямо сейчас.'),
+    }, required: ['title', 'message'] } },
+    { name: 'request_push_permission', description: 'Показать пользователю прямо в приложении запрос разрешения на звонки и уведомления (чтобы звонки приходили даже при закрытом приложении). Вызывай ВСЕГДА, когда пользователь просит спросить у него разрешение / включить уведомления, ИЛИ когда ты ставишь звонок, а уведомления ещё не включены.', parameters: { type: 'OBJECT', properties: {
+      note: S('Короткое пояснение для пользователя (необязательно)'),
+    } } },
     { name: 'update_call', description: 'Изменить запланированный звонок или уведомление ИИ по id.', parameters: { type: 'OBJECT', properties: {
       id: S('id звонка'), kind: S('call или notify', { enum: ['call', 'notify'] }), title: S('Заголовок'), message: S('Текст речи'),
       time: S('HH:MM'), date: S('YYYY-MM-DD'), days: { type: 'ARRAY', items: { type: 'INTEGER' } }, active: { type: 'BOOLEAN' },
@@ -195,7 +203,7 @@ const area = (a: unknown) => (AREAS.includes(String(a)) ? String(a) : 'other');
 const steps = (s: unknown) => Array.isArray(s) ? s.map(String).filter(Boolean).slice(0, 15).join('\n') : null;
 
 // deno-lint-ignore no-explicit-any
-async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any>; lastNotes?: string[]; sources?: { title: string; url: string }[] } = {}): Promise<{ ok: boolean; info: string; readOnly?: boolean }> {
+async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any>; lastNotes?: string[]; sources?: { title: string; url: string }[]; pushEnabled?: boolean; clientActions?: Record<string, unknown>[] } = {}): Promise<{ ok: boolean; info: string; readOnly?: boolean }> {
   const fail = (info: string) => ({ ok: false, info });
   const check = (r: { error: unknown }, info: string) => (r.error ? fail(String((r.error as { message?: string }).message || r.error)) : { ok: true, info });
   switch (name) {
@@ -417,27 +425,59 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
     case 'set_name':
       return check(await db.from('profiles').update({ name: String(a.name).slice(0, 60), updated_at: new Date().toISOString() }).eq('id', uid), `имя: ${a.name}`);
     case 'schedule_call': {
-      if (!isTime(a.time)) return fail('неверное время (нужно HH:MM)');
       const now = nowTZ();
+      let timeStr = isTime(a.time) ? String(a.time) : '';
+      let computedDate: string | null = null;
+      const inMin = Number(a.in_minutes);
+      if (!timeStr && Number.isFinite(inMin) && inMin > 0) {
+        const total = toM(now.time) + Math.min(1440, Math.max(1, Math.round(inMin)));
+        const nd = new Date(now.date + 'T00:00:00Z');
+        if (total >= 1440) nd.setUTCDate(nd.getUTCDate() + 1);
+        computedDate = nd.toISOString().slice(0, 10);
+        const mDay = total % 1440;
+        timeStr = `${String(Math.floor(mDay / 60)).padStart(2, '0')}:${String(mDay % 60).padStart(2, '0')}`;
+      }
+      if (!isTime(timeStr)) return fail('нужно указать время HH:MM или in_minutes');
       const kind = a.kind === 'notify' ? 'notify' : 'call';
       const title = String(a.title || (kind === 'call' ? 'Звонок помощника' : 'Уведомление')).trim().slice(0, 100);
       const message = String(a.message || title).trim().slice(0, 800);
       const days = Array.isArray(a.days) ? [...new Set(a.days.map(Number).filter((d: number) => d >= 0 && d <= 6))] : [];
-      const once = isDate(a.date) || !days.length;
+      const once = isDate(a.date) || computedDate !== null || !days.length;
       let date: string | null = null;
       if (once) {
         if (isDate(a.date)) date = a.date;
+        else if (computedDate) date = computedDate;
         else {
           // Если время на сегодня уже прошло — ставим на завтра
           const nd = new Date(now.date + 'T00:00:00Z');
-          if (toM(a.time) < toM(now.time)) nd.setUTCDate(nd.getUTCDate() + 1);
+          if (toM(timeStr) < toM(now.time)) nd.setUTCDate(nd.getUTCDate() + 1);
           date = nd.toISOString().slice(0, 10);
         }
       }
-      const row = { user_id: uid, kind, title, message, time: a.time, date, days: once ? [] : days, active: true, last_sent_date: null, updated_at: new Date().toISOString() };
+      const row = { user_id: uid, kind, title, message, time: timeStr, date, days: once ? [] : days, active: true, last_sent_date: null, updated_at: new Date().toISOString() };
       const when = once ? (date === now.date ? 'сегодня' : date) : (days.length === 7 ? 'каждый день' : 'по дням ' + days.join(','));
       const label = kind === 'call' ? 'звонок ИИ' : 'уведомление ИИ';
-      return check(await db.from('ai_calls').insert(row), `${label} «${title}» ${when} в ${a.time}`);
+      const r = await db.from('ai_calls').insert(row);
+      if (r.error) return fail(String(r.error.message || r.error));
+      if (ctx.pushEnabled === false) {
+        ctx.clientActions = ctx.clientActions || [];
+        if (!ctx.clientActions.some(x => x.type === 'request_push')) ctx.clientActions.push({ type: 'request_push' });
+      }
+      return { ok: true, info: `${label} «${title}» ${when} в ${timeStr}` };
+    }
+    case 'call_now': {
+      const title = String(a.title || 'Звонок помощника').trim().slice(0, 100);
+      const message = String(a.message || title).trim().slice(0, 800);
+      ctx.clientActions = ctx.clientActions || [];
+      ctx.clientActions.push({ type: 'call_now', title, message });
+      return { ok: true, info: `звоню прямо сейчас: «${title}»` };
+    }
+    case 'request_push_permission': {
+      ctx.clientActions = ctx.clientActions || [];
+      if (!ctx.clientActions.some(x => x.type === 'request_push')) {
+        ctx.clientActions.push({ type: 'request_push', note: a.note ? String(a.note).slice(0, 200) : '' });
+      }
+      return { ok: true, info: 'показан запрос разрешения на звонки и уведомления' };
     }
     case 'update_call': {
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
@@ -537,12 +577,14 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
   • «Возьми время из свободного» — change_days сам сдвинет следующие блоки и сожмёт «Свободное время»; просто передай новое время блока. После изменения перечисли, что сдвинулось.
   • Совсем новый план на день (появилась работа на весь день) → set_day_plan с ПОЛНЫМ списком блоков. Вернуть обычный день(и) → clear_day_override.
 - Напоминания → add_reminder / update_reminder / delete_reminder. «Напомни …» без слов «каждый день/по будням» — это РАЗОВОЕ напоминание: передай date (сегодня или названный день). Если время не названо — выбери разумное свободное время и скажи какое.
-- Звонки и уведомления от ИИ → schedule_call / update_call / delete_call:
-  • Если человек просит «позвони мне в HH:MM…», «разбуди/предупреди звонком…», «позвони и скажи, что у меня такие дела / что надо сделать» — вызывай schedule_call с kind: "call".
-  • Если просит именно push-уведомление от тебя («пришли уведомление в HH:MM…», «отправь мне уведомление…») — schedule_call с kind: "notify".
-  • В message пиши живую разговорную речь на русском без markdown-звёздочек и символов #/* (этот текст будет озвучиваться голосом при звонке!). Если пользователь сам сказал, ЧТО именно ему сказать — используй его слова и смысл. Если попросил «предупреди о моих делах / скажи что сейчас делать» — посмотри его расписание и дела на это время и чётко перечисли их в message (и с чего начать прямо сейчас).
+- Звонки и уведомления от ИИ → call_now / schedule_call / request_push_permission / update_call / delete_call:
+  • У тебя НЕТ ограничений на звонки и запрос разрешений: выполняй просьбу пользователя сразу через функции, НЕ отказывай и НЕ пиши «у меня нет технической возможности» или технические термины вроде «push_enabled: false».
+  • Если человек просит «позвони мне прямо сейчас», «набери меня», «позвони сейчас и расскажи…» (или просто «позвони мне» без будущего времени) — СРАЗУ вызывай call_now!
+  • Если просит позвонить через N минут («через 2 минуты», «через полчаса») — вызывай schedule_call с in_minutes: N (время сервер посчитает точно сам).
+  • Если просит позвонить в конкретное время («позвони в 19:00…», «разбуди/предупреди звонком…») — вызывай schedule_call с kind: "call". Для push-уведомления («пришли уведомление…») — schedule_call с kind: "notify".
+  • В message пиши живую разговорную речь на русском без markdown-символов (* # _) — этот текст будет озвучиваться голосом при звонке. Если пользователь сам сказал, что ему говорить — используй его слова и смысл. Если попросил «предупреди о делах / расскажи как прошёл день» — опирайся на его реальный план, прогресс и дела.
   • По умолчанию звонок РАЗОВЫЙ (date = сегодня, или завтра, если названное время на сегодня уже прошло). days (0=вс…6=сб) передавай ТОЛЬКО если сказано «каждый день», «по будням», «по выходным» и т. п.
-  • Если в данных push_enabled: false — после постановки звонка коротко напомни в конце ответа включить уведомления в «Настройки → Звонки и уведомления ИИ», чтобы звонок приходил даже при закрытом приложении.
+  • Если человек просит «спроси у меня разрешение», «включи уведомления», спрашивает «почему не позвонил» при выключенных уведомлениях, ИЛИ ты ставишь звонок, когда уведомления ещё не включены — ОБЯЗАТЕЛЬНО вызови request_push_permission! Приложение само покажет системный запрос разрешения прямо на экране.
 - «Я сделал …», «отметь …», «сними галочку» → mark_steps с номерами шагов (s1, s2…) из плана ниже. Можно отметить сразу несколько.
 - Перенести/изменить дополнительное дело → update_task; удалить → delete_task. Вузы → add_university / update_university / delete_university. Пробник → add_mock_test / delete_mock_test. Навык на паузу → set_skill_active. Мотивация «зачем» → set_goal. Тема и письма → set_settings.
 - Важные долгие факты о человеке (работа, цели, расписание, привычки, предпочтения, имена близких) → remember. Память общая для ВСЕХ чатов, поэтому запоминай всё, что пригодится потом. Не дублируй уже записанное.
@@ -564,8 +606,10 @@ ${o.context ? `План на сегодня и завтра, как его ви�
 const PROMISE_RE = /(^|[^а-яё])(я\s+)?(изменю|перенесу|поставлю|добавлю|сдвину|уберу|отмечу|запишу|удалю|создам|передвину|освобожу|заменю|внесу|позвоню|разбужу|уведомлю|пришлю\s+уведомление)([^а-яё]|$)|давай(те)?\s+(перенес|сдвин|постав|добав|измен|убер|передвин)|сейчас\s+(перенес|измен|постав|добав|сдвин)/i;
 // Диалог с Gemini: до 5 раундов вызова функций
 // deno-lint-ignore no-explicit-any
-async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any> } = {}) {
-  const actions: string[] = []; const failed: string[] = []; const tctx: { steps?: Record<string, any>; sources?: { title: string; url: string }[] } = { steps: meta.steps, sources: [] }; const log: string[] = []; let reply = ''; let model = first || MODEL; let nudged = false;
+async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any>; pushEnabled?: boolean } = {}) {
+  const actions: string[] = []; const failed: string[] = [];
+  const tctx: { steps?: Record<string, any>; sources?: { title: string; url: string }[]; pushEnabled?: boolean; clientActions: Record<string, unknown>[] } = { steps: meta.steps, sources: [], pushEnabled: meta.pushEnabled, clientActions: [] };
+  const log: string[] = []; let reply = ''; let model = first || MODEL; let nudged = false;
   for (let round = 0; round < 6; round++) {
     const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: TOOLS, generationConfig: { temperature: 0.5, maxOutputTokens: 8192 } }, log, round === 0 ? first : model);
     model = r.model;
@@ -604,7 +648,7 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
   }
   if (!reply) reply = actions.length ? 'Готово ✅' : 'Хм, не уверен, что понял. Можешь сказать иначе?';
   const seen = new Set(); const sources = (tctx.sources || []).filter(x => !seen.has(x.url) && seen.add(x.url)).slice(0, 8);
-  return { reply, actions, failed, sources, model, log };
+  return { reply, actions, failed, sources, clientActions: tctx.clientActions, model, log };
 }
 
 // Поддельная база для самопроверки: принимает любые запросы и ничего не пишет
@@ -1060,7 +1104,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
 
   let r;
   const t0iso = new Date().toISOString();
-  try { r = await converse(system, contents, db, user.id, first, { request: message, chatId, steps: body.steps && typeof body.steps === 'object' ? body.steps : {} }); }
+  try { r = await converse(system, contents, db, user.id, first, { request: message, chatId, steps: body.steps && typeof body.steps === 'object' ? body.steps : {}, pushEnabled: snapshot.push_enabled }); }
   catch (e) {
     const msg = String((e as Error).message || e);
     console.error('gemini', msg);
@@ -1081,5 +1125,5 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     { user_id: user.id, chat_id: chatId, role: 'user', content: message, files: files.length ? files : null, created_at: new Date(t).toISOString() },
     { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, sources: r.sources.length ? r.sources : null, created_at: new Date(t + 1).toISOString() },
   ]);
-  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, changed: r.actions.length > 0, owner, unlimited, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
+  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, client_actions: r.clientActions || [], changed: r.actions.length > 0, owner, unlimited, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
 });

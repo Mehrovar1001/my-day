@@ -1241,4 +1241,7 @@ html, body { overflow-x: clip; max-width: 100%; }
 .call-btn.end { background: linear-gradient(135deg, #f25f5c, #c93434); box-shadow: 0 12px 28px -6px rgba(210, 74, 74, .6); }
 .call-btn.sec { width: 56px; height: 56px; background: rgba(255, 255, 255, .14); border: 1px solid rgba(255, 255, 255, .2); }
 .call-btn.sec .ic { width: 22px; height: 22px; }
-
+.call-unmute { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 11px 20px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .35); background: linear-gradient(135deg, #24c98f, #11996c); color: #fff; font-weight: 700; font-size: 14px; cursor: pointer; box-shadow: 0 10px 24px -6px rgba(23, 163, 122, .65); animation: pop-soft .25s ease both; }
+.call-unmute:active { transform: scale(.95); }
+.msg-cta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.msg-cta .btn { font-size: 13px; padding: 8px 12px; }

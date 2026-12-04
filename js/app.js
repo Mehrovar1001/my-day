@@ -774,7 +774,7 @@ const tzDate = iso => { try { return new Intl.DateTimeFormat('en-CA', { timeZone
 const AI_ACTION_NAMES = { add_block: 'Добавил блок', update_block: 'Изменил блок', delete_block: 'Удалил блок', set_day_off: 'День отдыха', set_day_plan: 'Особое расписание', clear_day_override: 'Вернул распорядок',
   add_reminder: 'Напоминание', update_reminder: 'Изменил напоминание', delete_reminder: 'Удалил напоминание', set_tasks_for_day: 'Задачи на день', remember: 'Запомнил', forget: 'Забыл',
   write_journal: 'Дневник', add_mock_test: 'Пробник', add_university: 'Вуз', set_name: 'Имя', add_task: 'Новое дело', delete_task: 'Удалил дело',
-  schedule_call: 'Звонок ИИ', update_call: 'Изменил звонок ИИ', delete_call: 'Отменил звонок ИИ', change_days: 'Изменил дни', mark_steps: 'Отметил шаги' };
+  schedule_call: 'Звонок ИИ', call_now: 'Позвонил сейчас', request_push_permission: 'Запросил разрешение', update_call: 'Изменил звонок ИИ', delete_call: 'Отменил звонок ИИ', change_days: 'Изменил дни', mark_steps: 'Отметил шаги' };
 function historyStart() {
   const ds = [...store.data.checks.filter(c => c.done).map(c => c.date), ...store.data.journal.map(j => j.date), ...store.data.change_log.map(c => tzDate(c.created_at))].filter(Boolean).sort();
   const f = firstDay();
@@ -1117,12 +1117,16 @@ function settingsView() {
             ? '<b>На iPhone сначала установи приложение</b><br><span class="muted">Safari → «Поделиться» → «На экран Домой», затем включи здесь уведомления.</span>'
             : !pushState.supported
               ? '<b>Браузер не поддерживает фоновые push</b><br><span class="muted">Звонки сработают, пока приложение открыто.</span>'
-              : '<b>Фоновые уведомления выключены</b><br><span class="muted">Включи, чтобы ИИ дозванивался даже когда приложение закрыто.</span>'}</span>
+              : notifPerm() === 'denied'
+                ? '<b>Уведомления заблокированы браузером</b><br><span class="muted">Нажми кнопку ниже — покажу, как быстро разрешить их в 2 клика.</span>'
+                : '<b>Фоновые уведомления выключены</b><br><span class="muted">Включи, чтобы ИИ дозванивался даже когда приложение закрыто.</span>'}</span>
       </div>
       <div class="row gap wrap">
-        ${pushState.supported && !iosNeedsInstall ? (pushState.subscribed
-          ? `<button class="btn small" data-act="push-test" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} Тест push</button><button class="btn small" data-act="push-disable" ${pushState.busy ? 'disabled' : ''}>Отключить push</button>`
-          : `<button class="btn small primary" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} Включить уведомления</button>`) : ''}
+        ${iosNeedsInstall
+          ? `<button class="btn small primary" data-act="push-enable">${icon('bell')} Как включить на iPhone</button>`
+          : pushState.supported ? (pushState.subscribed
+            ? `<button class="btn small" data-act="push-test" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} Тест push</button><button class="btn small" data-act="push-disable" ${pushState.busy ? 'disabled' : ''}>Отключить push</button>`
+            : `<button class="btn small primary" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} ${notifPerm() === 'denied' ? 'Разблокировать уведомления' : 'Включить уведомления'}</button>`) : ''}
         <button class="btn small" data-act="call-test">${icon('phoneCall')} Проверить звонок</button>
       </div>
       ${calls.length ? `<div class="mt10">${calls.map(c => `<div class="call-row ${c.active === false ? 'off' : ''}" data-act="call-edit" data-id="${c.id}" role="button" tabindex="0">
@@ -1574,8 +1578,14 @@ document.addEventListener('click', async e => {
     }
     // ---- Звонки и Web Push ----
     case 'push-enable': enablePush(); break;
+    case 'push-later': lsSet('myday:push-later', Date.now()); closeModal(); break;
     case 'push-disable': disablePush(); break;
     case 'push-test': testServerPush(); break;
+    case 'call-replay': {
+      const m = ai.msgs[Number(el.dataset.idx)];
+      if (m?.callNow) startIncomingCall({ id: 'live-' + Date.now(), kind: 'call', title: m.callNow.title, message: m.callNow.message, time: hm(nowInTZ().minutes) }, { manual: true });
+      break;
+    }
     case 'call-test':
       startIncomingCall({
         id: 'test', kind: 'call', title: 'Проверка звонка ИИ', time: hm(nowInTZ().minutes),
@@ -1856,7 +1866,7 @@ function renderAI() {
     <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select></div>
     <div class="ai-list" id="ai-list">
       ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания, дневник и прогресс и могу их менять. Я помню важное о тебе во всех чатах. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
-      ${ai.msgs.map(m => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
+      ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
       ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
     ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
@@ -1959,10 +1969,18 @@ async function sendAI(text) {
   if ((!text && !att.length) || ai.busy) return;
   if (ai.att.some(a => !a.ready)) return toast('Подожди, файл ещё готовится…');
   if (!navigator.onLine) return toast('Для помощника нужен интернет');
+  // Если пользователь просит позвонить или спросить разрешение — сразу в момент нажатия (пока активен user gesture!)
+  // вызываем системное окно браузера на разрешение уведомлений, чтобы ИИ сразу получил доступ к звонкам.
+  const wantsCallOrPush = /позвон|звон|набер|вызов|разреш|уведом|напомн|разбуд|push|пуш/i.test(text) && !/(^|[^а-яё])(не\s+звон|отмен|удал|выкл|отключ)/i.test(text);
+  let autoPushPromise = null;
+  if (wantsCallOrPush && !pushState.subscribed && pushState.supported && !(isIOS() && !isStandalone()) && notifPerm() !== 'denied') {
+    autoPushPromise = enablePush({ fromChat: true });
+  }
   ai.view = 'chat'; ai.fresh = false; ai.att = [];
   const local = att.map(a => ({ path: 'local:' + a.id, name: a.name, mime: a.mime, size: a.blob.size }));
   att.forEach(a => { ai.urls['local:' + a.id] = a.url; });
   ai.anchor = null; ai.msgs.push({ role: 'user', content: text, files: local.length ? local : undefined }); ai.busy = true; renderAI();
+  if (autoPushPromise) await autoPushPromise;
   // файлы — в личное хранилище (видит только владелец), сервер передаёт их Gemini
   let files = [];
   if (att.length) {
@@ -1982,14 +2000,23 @@ async function sendAI(text) {
   if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, unlimited: !!r.unlimited, used: r.used, limit: r.limit };
   const limitErr = r.limit === 0 ? 'Доступ к ИИ временно ограничен владельцем приложения.' : `На сегодня лимит запросов исчерпан (${fmtNum(r.limit)}). Завтра снова буду рад помочь 🙂`;
   const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: limitErr, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.', files: `Не получилось прочитать файл${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй другой формат (фото, PDF, текст).` }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
-  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model });
+  const cActs = Array.isArray(r.client_actions) ? r.client_actions : [];
+  const needPushAct = cActs.find(x => x.type === 'request_push');
+  const liveCall = cActs.find(x => x.type === 'call_now');
+  const needPush = !err && !!needPushAct && !pushState.subscribed;
+  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model, needPush, callNow: liveCall || null });
   if (r.chat_id && r.chat_id !== ai.chatId) setChat(r.chat_id);
   ai.anchor = err ? null : ai.msgs.length - 2; // индекс вопроса, после него — ответ
   if (r.chat_id && !ai.chats.some(c => c.id === r.chat_id)) ai.chats.unshift({ id: r.chat_id, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, updated_at: new Date().toISOString() });
   renderAI();
   if (!err) loadChats().then(() => { if (ai.open && ai.view === 'chat' && !ai.busy) { const keep = $('#ai-q')?.value || ''; renderAI(); if ($('#ai-q')) $('#ai-q').value = keep; } });
-  if (r.changed || (r.actions || []).length) { planCache.clear(); await pull(); toast('Помощник обновил твои данные ✨'); }
+  if (r.changed || (r.actions || []).length) { planCache.clear(); await pull(); checkAiCalls(); toast('Помощник обновил твои данные ✨'); }
   else if (err) setTimeout(() => pull(), 1500); // запрос мог успеть выполниться на сервере
+  if (!err && liveCall) {
+    startIncomingCall({ id: 'live-' + Date.now(), kind: 'call', title: liveCall.title, message: liveCall.message, time: hm(nowInTZ().minutes) }, { manual: true });
+  } else if (needPush) {
+    promptPushPermission(needPushAct.note);
+  }
 }
 function toggleMic() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition; if (!SR) return;
@@ -2192,31 +2219,111 @@ async function savePushSub(sub) {
   const { error } = await sb.from('push_subscriptions').upsert(row, { onConflict: 'user_id,endpoint' });
   return !error;
 }
+function notifPerm() { return 'Notification' in window ? Notification.permission : 'unsupported'; }
+async function getReadySW() {
+  if (!('serviceWorker' in navigator)) return null;
+  let reg = await navigator.serviceWorker.getRegistration();
+  if (!reg) reg = await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => null);
+  return await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Фоновый сервис ещё загружается — обнови страницу')), 8000)),
+  ]);
+}
+function promptPushPermission(note = '') {
+  if (pushState.subscribed) return;
+  const ios = isIOS() && !isStandalone();
+  const perm = notifPerm();
+  const noteHtml = note ? `<p class="small">${esc(note)}</p>` : '';
+  if (ios) {
+    modal('Звонки и уведомления на iPhone', `<div class="install">
+      <div class="ai-big">${icon('phoneCall')}</div>
+      <p class="small muted">На iPhone браузер Safari разрешает фоновые звонки и уведомления только для установленного приложения:</p>
+      <ol class="install-steps"><li>Нажми <b>«Поделиться»</b> <span class="ios-share" aria-hidden="true">${icon('upload')}</span> внизу Safari</li><li>Выбери <b>«На экран Домой»</b> → <b>«Добавить»</b></li><li>Открой «Мой день» с главного экрана и нажми <b>«Разрешить»</b></li></ol>
+      ${noteHtml}
+    </div>`, () => closeModal(), 'Понятно', `<button type="button" class="btn" data-act="push-later">Позже</button>`);
+    $('#modal').classList.add('center-sheet');
+    return;
+  }
+  if (!pushState.supported) {
+    modal('Уведомления в этом браузере', `<p class="small">Этот браузер не поддерживает фоновые push-уведомления. Звонки ИИ будут срабатывать, пока приложение открыто.</p><p class="small muted">Чтобы ИИ дозванивался даже при закрытом приложении, открой «Мой день» в Chrome, Edge или Safari (установленном на экран «Домой»).</p>`, () => closeModal(), 'Понятно');
+    $('#modal').classList.add('center-sheet');
+    return;
+  }
+  if (perm === 'denied') {
+    modal('Разреши уведомления в браузере', `<div class="install">
+      <div class="ai-big">${icon('bell')}</div>
+      ${noteHtml || '<p class="small muted">Сейчас браузер заблокировал уведомления для «Мой день», поэтому ИИ не может дозвониться, когда приложение закрыто.</p>'}
+      <ol class="install-steps"><li>Нажми на значок <b>замка / настроек сайта</b> рядом с адресом сайта вверху экрана</li><li>Открой <b>«Разрешения» → «Уведомления»</b> и выбери <b>«Разрешить»</b></li><li>Вернись сюда и нажми <b>«Проверить снова»</b></li></ol>
+    </div>`, async () => {
+      if (notifPerm() === 'denied') { toast('Сначала переключи «Уведомления» на «Разрешить» в настройках сайта'); return; }
+      await enablePush({ fromModal: true });
+    }, 'Проверить снова', `<button type="button" class="btn" data-act="push-later">Позже</button>`);
+    $('#modal').classList.add('center-sheet');
+    return;
+  }
+  modal('Разрешить звонки от ИИ?', `<div class="install">
+    <div class="ai-big">${icon('phoneCall')}</div>
+    ${noteHtml || '<p class="small muted">Чтобы ИИ-помощник мог звонить тебе в нужное время, голосом предупреждать о делах и присылать напоминания даже при закрытом приложении — разреши уведомления на этом устройстве.</p>'}
+  </div>`, async () => { await enablePush({ fromModal: true }); }, '🔔 Разрешить звонки', `<button type="button" class="btn" data-act="push-later">Позже</button>`);
+  $('#modal').classList.add('center-sheet');
+}
+let pushPromptShown = false;
+function maybePromptPush(tries = 0) {
+  if (pushPromptShown || !store.user || pushState.subscribed || !pushState.supported) return;
+  if (isIOS() && !isStandalone()) return;
+  if (notifPerm() !== 'default') return;
+  const last = lsGet('myday:push-later', 0);
+  if (Date.now() - last < 86400000) return;
+  if (!$('#modal').hidden || callUI.active || document.getElementById('splash') || $('#letter')) {
+    if (tries < 15) setTimeout(() => maybePromptPush(tries + 1), 2000);
+    return;
+  }
+  pushPromptShown = true;
+  promptPushPermission();
+}
 async function syncPushStatus() {
   if (!pushState.supported || !store.user) { pushState.subscribed = false; return; }
   try {
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.getSubscription();
-    if (sub && Notification.permission === 'granted') {
+    if (sub && notifPerm() === 'granted') {
       pushState.subscribed = true; pushState.endpoint = sub.endpoint;
       await savePushSub(sub);
+    } else if (!sub && notifPerm() === 'granted') {
+      pushState.subscribed = false; pushState.endpoint = null;
+      await enablePush({ silent: true });
     } else {
       pushState.subscribed = false; pushState.endpoint = null;
     }
   } catch { pushState.subscribed = false; }
   if (ui.tab === 'settings') render();
 }
-async function enablePush() {
-  if (!pushState.supported) return toast('Этот браузер не поддерживает фоновые уведомления');
-  if (isIOS() && !isStandalone()) return toast('На iPhone сначала добавь сайт на экран «Домой» через «Поделиться»');
-  if (pushState.busy) return;
-  pushState.busy = true; if (ui.tab === 'settings') render();
+async function enablePush(opt = {}) {
+  const silent = !!opt.silent;
+  const fromChat = !!opt.fromChat;
+  if (!pushState.supported) { if (!silent) promptPushPermission(); return false; }
+  if (isIOS() && !isStandalone()) { if (!silent) promptPushPermission(); return false; }
+  if (pushState.busy) return false;
+  if (notifPerm() === 'denied') {
+    if (!silent && !fromChat) promptPushPermission();
+    return false;
+  }
+  pushState.busy = true;
+  if (ui.tab === 'settings') render();
   try {
-    const perm = await Notification.requestPermission();
-    if (perm !== 'granted') { toast('Разреши уведомления в настройках браузера'); return; }
+    // ВАЖНО: Notification.requestPermission() вызываем до любых await, чтобы браузер сохранил user gesture.
+    const perm = notifPerm() === 'granted' ? 'granted' : await Notification.requestPermission();
+    if (perm !== 'granted') {
+      if (!silent && !fromChat) {
+        if (perm === 'denied') promptPushPermission();
+        else toast('Разрешение не выдано — нажми «Разрешить», когда будешь готов');
+      }
+      return false;
+    }
     const vap = await pushCall({ action: 'vapid' });
-    if (!vap.ok || !vap.publicKey) { toast('Сервер уведомлений сейчас недоступен'); return; }
-    const reg = await navigator.serviceWorker.ready;
+    if (!vap.ok || !vap.publicKey) { if (!silent) toast('Сервер уведомлений сейчас недоступен'); return false; }
+    const reg = await getReadySW();
+    if (!reg) { if (!silent) toast('Не удалось запустить фоновый сервис — обнови страницу'); return false; }
     let sub = await reg.pushManager.getSubscription();
     const appKey = urlBase64ToUint8Array(vap.publicKey);
     if (sub) {
@@ -2226,14 +2333,23 @@ async function enablePush() {
     }
     if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
     const saved = await savePushSub(sub);
-    if (!saved) { toast('Не удалось сохранить подписку — проверь интернет'); return; }
+    if (!saved) { if (!silent) toast('Не удалось сохранить подписку — проверь интернет'); return false; }
     pushState.subscribed = true; pushState.endpoint = sub.endpoint;
-    toast('Готово! Звонки ИИ и уведомления включены 🔔');
+    if (opt.fromModal || $('#modal [data-act="push-later"]')) closeModal();
+    if (!silent) toast('Готово! Звонки ИИ и уведомления включены 🔔');
+    return true;
   } catch (e) {
     console.warn('enablePush', e);
-    toast('Не удалось включить уведомления: ' + String(e?.message || e).slice(0, 80));
+    if (!silent) toast('Не удалось включить уведомления: ' + String(e?.message || e).slice(0, 80));
+    return false;
   } finally {
-    pushState.busy = false; if (ui.tab === 'settings') render();
+    pushState.busy = false;
+    if (ui.tab === 'settings') render();
+    if (ai.open && ai.view === 'chat') {
+      const keep = $('#ai-q')?.value || '';
+      renderAI();
+      if ($('#ai-q') && keep) $('#ai-q').value = keep;
+    }
   }
 }
 async function disablePush() {
@@ -2263,9 +2379,10 @@ async function testServerPush() {
 }
 
 // ---------- Экран входящего звонка ИИ (рингтон + голос TTS) ----------
+try { window.speechSynthesis?.getVoices?.(); } catch { /* прогрев списка голосов */ }
 const callUI = {
-  active: null, // { id, kind, title, message, time, phase: 'ringing'|'talking', sec, speaking }
-  ringTimer: null, secTimer: null, autoEndTimer: null, audioCtx: null,
+  active: null, // { id, kind, title, message, time, phase: 'ringing'|'talking', sec, speaking, ttsBlocked }
+  ringTimer: null, secTimer: null, autoEndTimer: null, ttsWatch: null, audioCtx: null,
   lastHandled: new Map(), // дедупликация, чтобы один звонок не открылся дважды
 };
 function playRingBurst() {
@@ -2312,37 +2429,53 @@ function pickRuVoice() {
 function speakCallMessage(rawText) {
   const synth = window.speechSynthesis;
   const text = cleanSpeechText(rawText);
-  if (!synth || !text) return;
+  if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
+  if (!synth || !text || !callUI.active || callUI.active.phase !== 'talking') return;
   try { synth.cancel(); } catch { /* */ }
+  callUI.active.ttsBlocked = false;
   // Разбиваем длинный текст на фразы, чтобы Android Chrome не обрывал озвучку после 15 секунд
   const chunks = (text.match(/[^.!?\n]+[.!?]?/g) || [text]).map(s => s.trim()).filter(Boolean);
-  const run = () => {
-    const voice = pickRuVoice();
-    let idx = 0;
-    const next = () => {
-      if (!callUI.active || callUI.active.phase !== 'talking') return;
-      if (idx >= chunks.length) {
-        callUI.active.speaking = false; renderCallOverlay(); return;
-      }
-      const u = new SpeechSynthesisUtterance(chunks[idx++]);
-      u.lang = voice?.lang || 'ru-RU';
-      if (voice) u.voice = voice;
-      u.rate = 1.02; u.pitch = 1.0;
-      u.onstart = () => { if (callUI.active) { callUI.active.speaking = true; renderCallOverlay(); } };
-      u.onend = () => next();
-      u.onerror = () => { if (callUI.active) { callUI.active.speaking = false; renderCallOverlay(); } };
-      synth.speak(u);
+  // Запускаем synth.speak() СИНХРОННО внутри клика «Ответить», чтобы мобильные браузеры не блокировали голос.
+  const voice = pickRuVoice();
+  let idx = 0;
+  let began = false;
+  const next = () => {
+    if (!callUI.active || callUI.active.phase !== 'talking') return;
+    if (idx >= chunks.length) {
+      callUI.active.speaking = false; renderCallOverlay(); return;
+    }
+    const u = new SpeechSynthesisUtterance(chunks[idx++]);
+    const v = voice || pickRuVoice();
+    u.lang = v?.lang || 'ru-RU';
+    if (v) u.voice = v;
+    u.rate = 1.02; u.pitch = 1.0;
+    u.onstart = () => {
+      began = true;
+      if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
+      if (callUI.active) { callUI.active.speaking = true; callUI.active.ttsBlocked = false; renderCallOverlay(); }
     };
-    callUI.active.speaking = true; renderCallOverlay();
-    next();
+    u.onend = () => next();
+    u.onerror = e => {
+      if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
+      if (callUI.active) {
+        callUI.active.speaking = false;
+        if (!began && e?.error !== 'canceled' && e?.error !== 'interrupted') callUI.active.ttsBlocked = true;
+        renderCallOverlay();
+      }
+    };
+    synth.speak(u);
+    if (idx === 1) {
+      callUI.ttsWatch = setTimeout(() => {
+        if (!began && callUI.active?.phase === 'talking') {
+          callUI.active.speaking = false;
+          callUI.active.ttsBlocked = true;
+          renderCallOverlay();
+        }
+      }, 900);
+    }
   };
-  if (synth.getVoices().length) run();
-  else {
-    let started = false;
-    const once = () => { if (started) return; started = true; synth.removeEventListener?.('voiceschanged', once); run(); };
-    synth.addEventListener?.('voiceschanged', once);
-    setTimeout(once, 250);
-  }
+  callUI.active.speaking = true; renderCallOverlay();
+  next();
 }
 function renderCallOverlay() {
   const box = $('#call-overlay'); if (!box) return;
@@ -2365,6 +2498,7 @@ function renderCallOverlay() {
         <div class="call-avatar">${icon(isRing ? 'phoneCall' : 'volume')}</div>
       </div>
       ${isRing ? '' : `<div class="call-wave ${c.speaking ? 'on' : ''}"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+      ${c.ttsBlocked ? `<button class="call-unmute" data-act="call-repeat">${icon('volume', 'sm')} Включить голос ИИ</button>` : ''}
       <div class="call-speech">${esc(c.message || c.title)}</div>`}
     </div>
     <div class="call-actions">
@@ -2395,6 +2529,7 @@ function startIncomingCall(call, opt = {}) {
     phase: 'ringing',
     sec: 0,
     speaking: false,
+    ttsBlocked: false,
   };
   if (opt.autoAnswer) {
     answerCall();
@@ -2446,6 +2581,7 @@ function endCall() {
   stopRingtone();
   if (callUI.secTimer) { clearInterval(callUI.secTimer); callUI.secTimer = null; }
   if (callUI.autoEndTimer) { clearTimeout(callUI.autoEndTimer); callUI.autoEndTimer = null; }
+  if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
   try { window.speechSynthesis?.cancel(); } catch { /* */ }
   callUI.active = null;
   renderCallOverlay();
@@ -2497,17 +2633,17 @@ async function handleCallQueryParams() {
 
 async function askNotify(force) {
   if (!('Notification' in window)) { if (force) toast('Этот браузер не поддерживает уведомления'); return; }
-  if (Notification.permission === 'default' || force) {
+  if (notifPerm() === 'default' || force) {
+    if (pushState.supported) { await enablePush(); render(); return; }
     const p = await Notification.requestPermission();
-    if (p === 'granted' && pushState.supported && !pushState.subscribed) enablePush();
-    else if (p !== 'granted' && force) toast('Уведомления запрещены — разреши их в настройках браузера');
+    if (p !== 'granted' && force) promptPushPermission();
     render();
   }
 }
 async function notify(title, body) {
   beep(); toast(`⏰ ${title}`);
   try {
-    if (Notification.permission !== 'granted') return;
+    if (notifPerm() !== 'granted') return;
     const reg = await navigator.serviceWorker?.getRegistration();
     if (reg) reg.showNotification(title, { body, icon: 'icons/icon-192.png', badge: 'icons/favicon-64.png', tag: title + body, vibrate: [200, 100, 200] });
     else new Notification(title, { body, icon: 'icons/icon-192.png' });
@@ -2519,7 +2655,7 @@ function checkReminders() {
   const fired = lsGet('myday:fired', {});
   for (const r of remindersFor(now.date)) {
     const k = `${now.date}|${r.id}`; const m = toMin(r.time);
-    if (!fired[k] && r.last_sent_date !== now.date && now.minutes >= m && now.minutes - m <= 10) {
+    if (!fired[k] && r.last_sent_date !== now.date && now.minutes >= m && now.minutes - m <= 15) {
       fired[k] = 1;
       save('reminders', { ...r, last_sent_date: now.date });
       notify(r.title, `Напоминание · ${r.time}`);
@@ -2534,7 +2670,7 @@ function checkAiCalls() {
   const fired = lsGet('myday:calls-fired', {});
   for (const c of callsFor(now.date)) {
     const k = `${now.date}|${c.id}`; const m = toMin(c.time);
-    if (!fired[k] && c.last_sent_date !== now.date && now.minutes >= m && now.minutes - m <= 10) {
+    if (!fired[k] && c.last_sent_date !== now.date && now.minutes >= m && now.minutes - m <= 15) {
       fired[k] = 1;
       save('ai_calls', { ...c, last_sent_date: now.date });
       if (c.kind === 'notify') notify(c.title, c.message);
@@ -2545,8 +2681,8 @@ function checkAiCalls() {
   for (const k of Object.keys(fired)) if (k.slice(0, 10) < addDays(now.date, -2)) delete fired[k];
   lsSet('myday:calls-fired', fired);
 }
-setInterval(checkReminders, 20000);
-setInterval(checkAiCalls, 15000);
+setInterval(checkReminders, 15000);
+setInterval(checkAiCalls, 5000);
 
 async function checkOwnerRole() {
   if (!store.user) { ownerRole = null; return; }
@@ -2582,7 +2718,7 @@ document.addEventListener('visibilitychange', () => {
     setChat(null); ai.msgs = []; ai.view = 'chat'; ai.fresh = true;
     if (!ai.open) { ui.tab = 'today'; ui.date = null; render(); window.scrollTo(0, 0); } else renderAI();
   }
-  pull();
+  pull().then(() => { checkAiCalls(); checkReminders(); });
 });
 
 // ---------- Старт ----------
@@ -2600,13 +2736,14 @@ async function onAuth(event, session) {
     await initUser(user);
     const th = profile().theme; if (th) applyTheme(th);
     checkOwnerRole();
-    syncPushStatus();
+    syncPushStatus().then(() => setTimeout(() => maybePromptPush(0), 2200));
     handleCallQueryParams();
     setTimeout(checkAiCalls, 1200);
     ensureLetters().finally(() => setTimeout(checkLetters, 3600));
     setTimeout(() => { checkBadges(); checkWeekly(); }, 5000);
   } else if (!user && store.user) {
     clearUser(); ownerRole = null; ui.settingsSub = null;
+    pushPromptShown = false; pushState.subscribed = false; pushState.endpoint = null;
     Object.assign(adminUsers, { loaded: false, loading: false, error: '', list: [], q: '', filter: 'all' });
     Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false, fresh: false, open: false });
     endCall(); setChat(null); ui.tab = 'today';
