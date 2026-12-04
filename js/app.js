@@ -1129,6 +1129,8 @@ function settingsView() {
             : `<button class="btn small primary" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} ${notifPerm() === 'denied' ? 'Разблокировать уведомления' : 'Включить уведомления'}</button>`) : ''}
         <button class="btn small" data-act="call-test">${icon('phoneCall')} Проверить звонок</button>
       </div>
+      <label class="small muted mt10" for="settings-call-voice" style="display:block">Голос ИИ при звонке (живой нейросетевой)</label>
+      <select id="settings-call-voice" class="mt6">${callVoices().map(([id, label]) => `<option value="${id}" ${id === getCallVoice() ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
       ${calls.length ? `<div class="mt10">${calls.map(c => `<div class="call-row ${c.active === false ? 'off' : ''}" data-act="call-edit" data-id="${c.id}" role="button" tabindex="0">
         <span class="mono">${esc(c.time)}</span>
         <div class="grow"><b>${c.kind === 'notify' ? '🔔 ' : '📞 '}${esc(c.title)}</b>
@@ -1588,8 +1590,8 @@ document.addEventListener('click', async e => {
     }
     case 'call-test':
       startIncomingCall({
-        id: 'test', kind: 'call', title: 'Проверка звонка ИИ', time: hm(nowInTZ().minutes),
-        message: 'Привет! Это твой ИИ-помощник из приложения Мой день. Когда ты попросишь меня позвонить в нужное время, я позвоню вот так и голосом предупрежу тебя о твоих делах и с чего начать прямо сейчас.',
+        id: 'test', kind: 'call', title: 'ИИ-помощник', time: hm(nowInTZ().minutes),
+        message: 'Привет! Это твой помощник из приложения Мой день. Звонок работает с живым голосом — когда попросишь меня позвонить, я предупрежу тебя о делах точно вовремя. Всё, на связи, удачи!',
       }, { manual: true });
       break;
     case 'call-new': openCallModal(); break;
@@ -1602,8 +1604,8 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'call-answer': answerCall(); break;
-    case 'call-end': endCall(); break;
-    case 'call-repeat': if (callUI.active) speakCallMessage(callUI.active.message); break;
+    case 'call-end': endCall({ smooth: true }); break;
+    case 'call-repeat': replayOrUnmuteCall(); break;
     case 'call-snooze': if (callUI.active) snoozeCall(callUI.active, 5); break;
     case 'call-to-ai': {
       const msg = callUI.active ? `По звонку «${callUI.active.title}»: ` : '';
@@ -1618,6 +1620,7 @@ document.addEventListener('change', async e => {
   const el = e.target;
   if (el.dataset.pref) { const st = { ...(profile().settings || {}) }; st.letters = { ...lettersPrefs(), [el.dataset.pref]: el.checked }; save('profiles', { ...profile(), id: store.user.id, settings: st }); toast('Сохранено'); return; }
   if (el.id === 'settings-model') { ai.model = el.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); return; }
+  if (el.id === 'settings-call-voice') { lsSet('myday:call-voice', el.value); toast('Голос звонка обновлён — нажми «Проверить звонок»'); return; }
   if (el.id === 'rem-repeat') { $('#rem-days').hidden = el.value === 'once'; $('#rem-date').hidden = el.value !== 'once'; return; }
   if (el.id === 'call-repeat') { $('#call-days').hidden = el.value === 'once'; $('#call-date').hidden = el.value !== 'once'; return; }
   if (el.id === 'lim-unlim') {
@@ -2378,13 +2381,46 @@ async function testServerPush() {
   if (ui.tab === 'settings') render();
 }
 
-// ---------- Экран входящего звонка ИИ (рингтон + голос TTS) ----------
-try { window.speechSynthesis?.getVoices?.(); } catch { /* прогрев списка голосов */ }
+// ---------- Экран входящего звонка ИИ (живой голос Gemini 3.8 TTS + Liquid Glass) ----------
+try { window.speechSynthesis?.getVoices?.(); } catch { /* резервный прогрев голосов */ }
+function callVoices() {
+  return [
+    ['Charon', 'Артём — спокойный, уверенный (мужской)'],
+    ['Orus', 'Максим — глубокий, тёплый (мужской)'],
+    ['Puck', 'Даниил — бодрый, дружелюбный (мужской)'],
+    ['Algieba', 'Алексей — мягкий, естественный (мужской)'],
+    ['Aoede', 'Анна — тёплый, естественный (женский)'],
+    ['Zephyr', 'Алина — лёгкий, мягкий (женский)'],
+  ];
+}
+function getCallVoice() { return lsGet('myday:call-voice', 'Charon'); }
+
 const callUI = {
-  active: null, // { id, kind, title, message, time, phase: 'ringing'|'talking', sec, speaking, ttsBlocked }
-  ringTimer: null, secTimer: null, autoEndTimer: null, ttsWatch: null, audioCtx: null,
+  active: null, // { token, id, kind, title, message, time, phase: 'ringing'|'talking', sec, speaking, loadingVoice, finishing, ttsBlocked }
+  ringTimer: null, secTimer: null, autoEndTimer: null, autoHangupTimer: null, closeTimer: null, ttsWatch: null,
+  audioCtx: null, audioSource: null, analyser: null, rafId: null,
+  prefetch: null, // { key, promise, ctrl }
+  pendingDecoded: null,
+  audioCache: new Map(),
   lastHandled: new Map(), // дедупликация, чтобы один звонок не открылся дважды
 };
+
+function ensureCallAudioCtx() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!callUI.audioCtx || callUI.audioCtx.state === 'closed') callUI.audioCtx = new AC();
+    const ctx = callUI.audioCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    // Тихий 1-сэмпловый импульс внутри клика «Ответить» навсегда разблокирует звук на iOS Safari и Android Chrome
+    try {
+      const b = ctx.createBuffer(1, 1, 22050);
+      const s = ctx.createBufferSource(); s.buffer = b; s.connect(ctx.destination); s.start(0);
+    } catch { /* */ }
+    return ctx;
+  } catch { return null; }
+}
+
 function playRingBurst() {
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
@@ -2393,24 +2429,47 @@ function playRingBurst() {
     const ctx = callUI.audioCtx;
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     const t0 = ctx.currentTime + 0.02;
-    // Мягкий полифонический перезвон (2 фразы)
-    const notes = [[523.25, 0], [659.25, 0.14], [783.99, 0.28], [659.25, 0.56], [783.99, 0.7], [1046.5, 0.84]];
-    for (const [freq, off] of notes) {
+    // Мягкий хрустальный перезвон в стиле Liquid Glass (тёплые обертоны без резких писков)
+    const notes = [[523.25, 0, 0.14], [659.25, 0.13, 0.13], [783.99, 0.26, 0.15], [987.77, 0.39, 0.11], [659.25, 0.66, 0.13], [783.99, 0.79, 0.14], [1046.5, 0.92, 0.16]];
+    for (const [freq, off, vol] of notes) {
+      const o = ctx.createOscillator(); const o2 = ctx.createOscillator(); const g = ctx.createGain();
+      o.type = 'sine'; o.frequency.setValueAtTime(freq, t0 + off);
+      o2.type = 'triangle'; o2.frequency.setValueAtTime(freq * 2, t0 + off);
+      const g2 = ctx.createGain(); g2.gain.setValueAtTime(0.08, t0 + off);
+      g.gain.setValueAtTime(0.0008, t0 + off);
+      g.gain.linearRampToValueAtTime(vol, t0 + off + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0008, t0 + off + 0.44);
+      o.connect(g); o2.connect(g2); g2.connect(g); g.connect(ctx.destination);
+      o.start(t0 + off); o2.start(t0 + off);
+      o.stop(t0 + off + 0.46); o2.stop(t0 + off + 0.46);
+    }
+  } catch { /* автовоспроизведение может ждать касания */ }
+  try { navigator.vibrate?.([320, 140, 320, 1400]); } catch { /* */ }
+}
+
+function playHangupTone() {
+  try {
+    const ctx = callUI.audioCtx;
+    if (!ctx || ctx.state === 'closed') return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const t0 = ctx.currentTime + 0.02;
+    const tones = [[480, 0, 0.11], [360, 0.13, 0.14]];
+    for (const [freq, off, dur] of tones) {
       const o = ctx.createOscillator(); const g = ctx.createGain();
       o.type = 'sine'; o.frequency.setValueAtTime(freq, t0 + off);
       g.gain.setValueAtTime(0.001, t0 + off);
-      g.gain.linearRampToValueAtTime(0.18, t0 + off + 0.03);
-      g.gain.exponentialRampToValueAtTime(0.001, t0 + off + 0.34);
+      g.gain.linearRampToValueAtTime(0.11, t0 + off + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + off + dur);
       o.connect(g); g.connect(ctx.destination);
-      o.start(t0 + off); o.stop(t0 + off + 0.36);
+      o.start(t0 + off); o.stop(t0 + off + dur + 0.02);
     }
-  } catch { /* автовоспроизведение может ждать касания */ }
-  try { navigator.vibrate?.([350, 150, 350, 1400]); } catch { /* */ }
+  } catch { /* */ }
 }
+
 function startRingtone() {
   stopRingtone();
   playRingBurst();
-  callUI.ringTimer = setInterval(playRingBurst, 2600);
+  callUI.ringTimer = setInterval(playRingBurst, 2700);
 }
 function stopRingtone() {
   if (callUI.ringTimer) { clearInterval(callUI.ringTimer); callUI.ringTimer = null; }
@@ -2424,40 +2483,176 @@ function pickRuVoice() {
   const voices = synth.getVoices() || [];
   const ru = voices.filter(v => /^ru\b/i.test(v.lang));
   if (!ru.length) return null;
-  return ru.find(v => /google|yandex|milena|katya|irina|elena|pavel|natural|premium/i.test(v.name)) || ru[0];
+  return ru.find(v => /premium|enhanced|natural|google|yandex|dmitry|pavel|milena|katya|irina|elena/i.test(v.name)) || ru[0];
 }
-function speakCallMessage(rawText) {
+
+async function fetchCallAudio(rawText, voice, signal) {
+  const text = cleanSpeechText(rawText).slice(0, 900);
+  if (!text || !navigator.onLine) return { ok: false };
+  const key = `${voice}|${text}`;
+  const cached = callUI.audioCache.get(key);
+  if (cached) return { ok: true, buf: cached };
+  const { data } = await sb.auth.getSession();
+  if (!data.session?.access_token) return { ok: false };
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), 28000);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/tts`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${data.session.access_token}`,
+      },
+      body: JSON.stringify({ text, voice }),
+    });
+    if (res.ok && /audio\//i.test(res.headers.get('content-type') || '')) {
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength > 200) {
+        if (callUI.audioCache.size >= 12) callUI.audioCache.delete(callUI.audioCache.keys().next().value);
+        callUI.audioCache.set(key, buf);
+        return { ok: true, buf };
+      }
+    }
+    const err = await res.json().catch(() => ({}));
+    console.warn('tts edge fallback', res.status, err?.detail || err?.error || '');
+    return { ok: false };
+  } catch (e) {
+    if (e?.name !== 'AbortError') console.warn('tts fetch', e);
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+function prefetchCallAudio(rawText) {
+  const text = cleanSpeechText(rawText).slice(0, 900);
+  const voice = getCallVoice();
+  const key = `${voice}|${text}`;
+  if (!text || callUI.audioCache.has(key)) return;
+  if (callUI.prefetch?.key === key) return;
+  try { callUI.prefetch?.ctrl?.abort(); } catch { /* */ }
+  const ctrl = new AbortController();
+  const promise = fetchCallAudio(text, voice, ctrl.signal);
+  callUI.prefetch = { key, promise, ctrl };
+}
+
+function stopVoiceMeter() {
+  if (callUI.rafId) { cancelAnimationFrame(callUI.rafId); callUI.rafId = null; }
+  callUI.analyser = null;
+  const box = $('#call-overlay');
+  if (box) box.style.setProperty('--lvl', '0');
+}
+function startVoiceMeter(analyser) {
+  stopVoiceMeter();
+  callUI.analyser = analyser;
+  const data = new Uint8Array(analyser.fftSize);
+  let smooth = 0;
+  const tick = () => {
+    if (!callUI.analyser || !callUI.active?.speaking) { stopVoiceMeter(); return; }
+    analyser.getByteTimeDomainData(data);
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) { const n = (data[i] - 128) / 128; sum += n * n; }
+    const rms = Math.min(1, Math.sqrt(sum / data.length) * 3.8);
+    smooth = smooth * 0.7 + rms * 0.3;
+    const box = $('#call-overlay');
+    if (box) box.style.setProperty('--lvl', smooth.toFixed(3));
+    callUI.rafId = requestAnimationFrame(tick);
+  };
+  callUI.rafId = requestAnimationFrame(tick);
+}
+
+function stopVoicePlayback() {
+  stopVoiceMeter();
+  if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
+  if (callUI.autoHangupTimer) { clearTimeout(callUI.autoHangupTimer); callUI.autoHangupTimer = null; }
+  callUI.pendingDecoded = null;
+  if (callUI.audioSource) {
+    try { callUI.audioSource.onended = null; callUI.audioSource.stop(); callUI.audioSource.disconnect(); } catch { /* */ }
+    callUI.audioSource = null;
+  }
+  try { window.speechSynthesis?.cancel(); } catch { /* */ }
+}
+
+function finishCallAfterSpeech(token) {
+  if (!callUI.active || callUI.active.token !== token || callUI.active.phase !== 'talking') return;
+  stopVoiceMeter();
+  callUI.audioSource = null;
+  callUI.active.speaking = false;
+  callUI.active.loadingVoice = false;
+  callUI.active.finishing = true;
+  renderCallOverlay();
+  playHangupTone();
+  callUI.autoHangupTimer = setTimeout(() => {
+    if (callUI.active?.token === token) endCall({ smooth: true });
+  }, 1150);
+}
+
+function playDecodedAudio(decoded, token) {
+  const ctx = ensureCallAudioCtx();
+  if (!ctx || !callUI.active || callUI.active.token !== token || callUI.active.phase !== 'talking') return;
+  if (ctx.state === 'suspended') {
+    callUI.pendingDecoded = decoded;
+    callUI.active.loadingVoice = false;
+    callUI.active.speaking = false;
+    callUI.active.ttsBlocked = true;
+    renderCallOverlay();
+    return;
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = decoded;
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 256;
+  src.connect(analyser);
+  analyser.connect(ctx.destination);
+  callUI.audioSource = src;
+  callUI.pendingDecoded = null;
+  callUI.active.loadingVoice = false;
+  callUI.active.ttsBlocked = false;
+  callUI.active.finishing = false;
+  callUI.active.speaking = true;
+  renderCallOverlay();
+  startVoiceMeter(analyser);
+  src.onended = () => finishCallAfterSpeech(token);
+  src.start(0);
+}
+
+function speakFallbackTTS(rawText, token) {
   const synth = window.speechSynthesis;
   const text = cleanSpeechText(rawText);
-  if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
-  if (!synth || !text || !callUI.active || callUI.active.phase !== 'talking') return;
+  if (!synth || !text || !callUI.active || callUI.active.token !== token || callUI.active.phase !== 'talking') return;
   try { synth.cancel(); } catch { /* */ }
+  callUI.active.loadingVoice = false;
   callUI.active.ttsBlocked = false;
-  // Разбиваем длинный текст на фразы, чтобы Android Chrome не обрывал озвучку после 15 секунд
+  callUI.active.finishing = false;
   const chunks = (text.match(/[^.!?\n]+[.!?]?/g) || [text]).map(s => s.trim()).filter(Boolean);
-  // Запускаем synth.speak() СИНХРОННО внутри клика «Ответить», чтобы мобильные браузеры не блокировали голос.
   const voice = pickRuVoice();
   let idx = 0;
   let began = false;
   const next = () => {
-    if (!callUI.active || callUI.active.phase !== 'talking') return;
+    if (!callUI.active || callUI.active.token !== token || callUI.active.phase !== 'talking') return;
     if (idx >= chunks.length) {
-      callUI.active.speaking = false; renderCallOverlay(); return;
+      finishCallAfterSpeech(token);
+      return;
     }
     const u = new SpeechSynthesisUtterance(chunks[idx++]);
     const v = voice || pickRuVoice();
     u.lang = v?.lang || 'ru-RU';
     if (v) u.voice = v;
-    u.rate = 1.02; u.pitch = 1.0;
+    u.rate = 0.98; u.pitch = 1.0;
     u.onstart = () => {
       began = true;
       if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
-      if (callUI.active) { callUI.active.speaking = true; callUI.active.ttsBlocked = false; renderCallOverlay(); }
+      if (callUI.active?.token === token) { callUI.active.speaking = true; callUI.active.ttsBlocked = false; renderCallOverlay(); }
     };
     u.onend = () => next();
     u.onerror = e => {
       if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
-      if (callUI.active) {
+      if (callUI.active?.token === token) {
         callUI.active.speaking = false;
         if (!began && e?.error !== 'canceled' && e?.error !== 'interrupted') callUI.active.ttsBlocked = true;
         renderCallOverlay();
@@ -2466,53 +2661,124 @@ function speakCallMessage(rawText) {
     synth.speak(u);
     if (idx === 1) {
       callUI.ttsWatch = setTimeout(() => {
-        if (!began && callUI.active?.phase === 'talking') {
+        if (!began && callUI.active?.token === token && callUI.active?.phase === 'talking') {
           callUI.active.speaking = false;
           callUI.active.ttsBlocked = true;
           renderCallOverlay();
         }
-      }, 900);
+      }, 950);
     }
   };
   callUI.active.speaking = true; renderCallOverlay();
   next();
 }
+
+async function speakCallMessage(rawText) {
+  if (!callUI.active || callUI.active.phase !== 'talking') return;
+  const token = callUI.active.token;
+  const text = cleanSpeechText(rawText);
+  if (!text) return;
+  stopVoicePlayback();
+  const ctx = ensureCallAudioCtx();
+  const voice = getCallVoice();
+  const key = `${voice}|${text.slice(0, 900)}`;
+
+  callUI.active.finishing = false;
+  callUI.active.ttsBlocked = false;
+  if (!callUI.audioCache.has(key)) {
+    callUI.active.loadingVoice = true;
+    callUI.active.speaking = false;
+    renderCallOverlay();
+  }
+
+  let res;
+  if (callUI.prefetch?.key === key) {
+    res = await callUI.prefetch.promise;
+  } else {
+    res = await fetchCallAudio(text, voice);
+  }
+  if (!callUI.active || callUI.active.token !== token || callUI.active.phase !== 'talking') return;
+
+  if (res?.ok && res.buf && ctx) {
+    try {
+      const decoded = await ctx.decodeAudioData(res.buf.slice(0));
+      if (!callUI.active || callUI.active.token !== token || callUI.active.phase !== 'talking') return;
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+      playDecodedAudio(decoded, token);
+      return;
+    } catch (e) {
+      console.warn('decodeAudioData', e);
+    }
+  }
+  // Резерв только если нет сети или сервер TTS временно недоступен
+  speakFallbackTTS(text, token);
+}
+
+function replayOrUnmuteCall() {
+  if (!callUI.active || callUI.active.phase !== 'talking') return;
+  const token = callUI.active.token;
+  const ctx = ensureCallAudioCtx();
+  if (callUI.pendingDecoded && ctx) {
+    const dec = callUI.pendingDecoded;
+    ctx.resume().then(() => playDecodedAudio(dec, token)).catch(() => speakCallMessage(callUI.active.message));
+    return;
+  }
+  speakCallMessage(callUI.active.message);
+}
+
+function callSubText(c) {
+  if (!c) return '';
+  if (c.phase === 'ringing') return c.time ? `Входящий звонок · ${c.time}` : 'Входящий звонок';
+  if (c.finishing) return 'Звонок завершён';
+  if (c.loadingVoice) return 'Подключение…';
+  const mm = String(Math.floor((c.sec || 0) / 60)).padStart(2, '0');
+  const ss = String((c.sec || 0) % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
 function renderCallOverlay() {
   const box = $('#call-overlay'); if (!box) return;
   const c = callUI.active;
-  if (!c) { box.hidden = true; box.className = 'call-overlay'; box.innerHTML = ''; return; }
+  if (!c) { box.hidden = true; box.className = 'call-overlay'; box.style.setProperty('--lvl', '0'); box.innerHTML = ''; return; }
   const isRing = c.phase === 'ringing';
-  const mm = String(Math.floor((c.sec || 0) / 60)).padStart(2, '0');
-  const ss = String((c.sec || 0) % 60).padStart(2, '0');
   box.hidden = false;
-  box.className = `call-overlay ${c.phase}`;
+  box.className = `call-overlay ${c.phase}${c.speaking ? ' speaking' : ''}${c.loadingVoice ? ' connecting' : ''}${c.finishing ? ' finishing' : ''}`;
   box.innerHTML = `
-    <div class="call-top">
-      <div class="call-kicker">${icon('sparkles', 'sm')} ${isRing ? 'Входящий звонок · ИИ-помощник' : 'На связи · ИИ-помощник'}</div>
-      <div class="call-title">${esc(c.title || 'Звонок помощника')}</div>
-      <div class="call-sub">${isRing ? (c.time ? `Запланировано на ${esc(c.time)}` : 'Нажми «Ответить», чтобы послушать') : `${mm}:${ss}${c.speaking ? ' · говорит…' : ''}`}</div>
-    </div>
-    <div class="call-center">
-      <div class="call-avatar-wrap">
-        <span class="call-ring r1"></span><span class="call-ring r2"></span><span class="call-ring r3"></span>
-        <div class="call-avatar">${icon(isRing ? 'phoneCall' : 'volume')}</div>
+    <div class="call-glass-stage">
+      <div class="call-top">
+        <div class="call-kicker">${isRing ? 'Входящий звонок' : 'ИИ-помощник'}</div>
+        <div class="call-title">${esc(c.title || 'ИИ-помощник')}</div>
+        <div class="call-sub">${esc(callSubText(c))}</div>
       </div>
-      ${isRing ? '' : `<div class="call-wave ${c.speaking ? 'on' : ''}"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
-      ${c.ttsBlocked ? `<button class="call-unmute" data-act="call-repeat">${icon('volume', 'sm')} Включить голос ИИ</button>` : ''}
-      <div class="call-speech">${esc(c.message || c.title)}</div>`}
-    </div>
-    <div class="call-actions">
-      ${isRing ? `
-        <div class="call-act-col"><button class="call-btn end" data-act="call-end" aria-label="Сбросить">${icon('phoneOff')}</button><span>Сбросить</span></div>
-        <div class="call-act-col"><button class="call-btn sec" data-act="call-snooze" aria-label="Через 5 минут">${icon('timer')}</button><span>Через 5 мин</span></div>
-        <div class="call-act-col"><button class="call-btn ans" data-act="call-answer" aria-label="Ответить">${icon('phoneCall')}</button><span>Ответить</span></div>
-      ` : `
-        <div class="call-act-col"><button class="call-btn sec" data-act="call-repeat" aria-label="Повторить">${icon('volume')}</button><span>Повторить</span></div>
-        <div class="call-act-col"><button class="call-btn end" data-act="call-end" aria-label="Завершить">${icon('phoneOff')}</button><span>Завершить</span></div>
-        <div class="call-act-col"><button class="call-btn sec" data-act="call-to-ai" aria-label="Открыть чат">${icon('chats')}</button><span>В чат</span></div>
-      `}
+      <div class="call-center">
+        <div class="call-avatar-wrap">
+          <span class="call-ring r1"></span><span class="call-ring r2"></span><span class="call-ring r3"></span>
+          <div class="call-aura" aria-hidden="true"></div>
+          <div class="call-avatar">
+            <img class="call-photo" src="icons/ai-caller.jpg" alt="ИИ-помощник" width="160" height="160">
+          </div>
+        </div>
+        ${isRing ? '' : `
+          <div class="call-wave ${c.speaking ? 'on' : ''}" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+          ${c.ttsBlocked ? `<button class="call-unmute" data-act="call-repeat">${icon('volume', 'sm')} Включить голос</button>` : ''}
+        `}
+      </div>
+      <div class="call-dock">
+        <div class="call-actions">
+          ${isRing ? `
+            <div class="call-act-col"><button class="call-btn end" data-act="call-end" aria-label="Сбросить">${icon('phoneOff')}</button><span>Сбросить</span></div>
+            <div class="call-act-col"><button class="call-btn sec" data-act="call-snooze" aria-label="Через 5 минут">${icon('timer')}</button><span>5 мин</span></div>
+            <div class="call-act-col"><button class="call-btn ans" data-act="call-answer" aria-label="Ответить">${icon('phoneCall')}</button><span>Ответить</span></div>
+          ` : `
+            <div class="call-act-col"><button class="call-btn sec" data-act="call-repeat" aria-label="Повторить">${icon('volume')}</button><span>Повторить</span></div>
+            <div class="call-act-col"><button class="call-btn end" data-act="call-end" aria-label="Завершить">${icon('phoneOff')}</button><span>Завершить</span></div>
+            <div class="call-act-col"><button class="call-btn sec" data-act="call-to-ai" aria-label="Открыть чат">${icon('chats')}</button><span>В чат</span></div>
+          `}
+        </div>
+      </div>
     </div>`;
 }
+
 function startIncomingCall(call, opt = {}) {
   if (!call) return;
   const key = `${call.id || call.title}|${call.time || ''}`;
@@ -2520,51 +2786,56 @@ function startIncomingCall(call, opt = {}) {
   if (!opt.manual && call.id !== 'test' && Date.now() - prevAt < 120000) return;
   callUI.lastHandled.set(key, Date.now());
   endCall();
+  const msg = call.message || call.speech || call.body || call.title || 'Пора переходить к делам!';
   callUI.active = {
+    token: Date.now() + Math.random(),
     id: call.id || 'temp',
     kind: call.kind || 'call',
-    title: call.title || call.call_title || 'Звонок помощника',
-    message: call.message || call.speech || call.body || call.title || 'Пора переходить к делам!',
+    title: call.title || call.call_title || 'ИИ-помощник',
+    message: msg,
     time: call.time || hm(nowInTZ().minutes),
     phase: 'ringing',
     sec: 0,
     speaking: false,
+    loadingVoice: false,
+    finishing: false,
     ttsBlocked: false,
   };
+  // Заранее подгружаем студийный голос, пока звонит рингтон — после «Ответить» речь начнётся мгновенно
+  prefetchCallAudio(msg);
   if (opt.autoAnswer) {
     answerCall();
   } else {
     renderCallOverlay();
     startRingtone();
-    callUI.autoEndTimer = setTimeout(() => { if (callUI.active?.phase === 'ringing') endCall(); }, 90000);
+    callUI.autoEndTimer = setTimeout(() => { if (callUI.active?.phase === 'ringing') endCall({ smooth: true }); }, 90000);
   }
 }
+
 function answerCall() {
   if (!callUI.active) return;
   stopRingtone();
   if (callUI.autoEndTimer) { clearTimeout(callUI.autoEndTimer); callUI.autoEndTimer = null; }
+  ensureCallAudioCtx();
   callUI.active.phase = 'talking';
   callUI.active.sec = 0;
   renderCallOverlay();
   if (callUI.secTimer) clearInterval(callUI.secTimer);
   callUI.secTimer = setInterval(() => {
-    if (!callUI.active) return;
-    callUI.active.sec++;
+    if (!callUI.active || callUI.active.finishing) return;
+    if (!callUI.active.loadingVoice) callUI.active.sec++;
     const sub = $('#call-overlay .call-sub');
-    if (sub) {
-      const mm = String(Math.floor(callUI.active.sec / 60)).padStart(2, '0');
-      const ss = String(callUI.active.sec % 60).padStart(2, '0');
-      sub.textContent = `${mm}:${ss}${callUI.active.speaking ? ' · говорит…' : ''}`;
-    }
+    if (sub) sub.textContent = callSubText(callUI.active);
   }, 1000);
   if (store.user && /^[0-9a-f-]{36}$/i.test(String(callUI.active.id || ''))) {
     sb.from('ai_calls').update({ last_answered_at: new Date().toISOString() }).eq('id', callUI.active.id).then(() => {});
   }
   speakCallMessage(callUI.active.message);
 }
+
 function snoozeCall(call, mins = 5) {
   const c = { title: call.title, message: call.message, kind: call.kind || 'call' };
-  endCall();
+  endCall({ smooth: true });
   const now = nowInTZ();
   const nextM = now.minutes + mins;
   const date = nextM >= 1440 ? addDays(now.date, 1) : now.date;
@@ -2577,14 +2848,22 @@ function snoozeCall(call, mins = 5) {
     setTimeout(() => startIncomingCall({ ...c, id: 'test', time }, { manual: true }), mins * 60000);
   }
 }
-function endCall() {
+
+function endCall(opt = {}) {
   stopRingtone();
+  stopVoicePlayback();
   if (callUI.secTimer) { clearInterval(callUI.secTimer); callUI.secTimer = null; }
   if (callUI.autoEndTimer) { clearTimeout(callUI.autoEndTimer); callUI.autoEndTimer = null; }
-  if (callUI.ttsWatch) { clearTimeout(callUI.ttsWatch); callUI.ttsWatch = null; }
-  try { window.speechSynthesis?.cancel(); } catch { /* */ }
+  if (callUI.closeTimer) { clearTimeout(callUI.closeTimer); callUI.closeTimer = null; }
+  if (callUI.prefetch?.ctrl) { try { callUI.prefetch.ctrl.abort(); } catch { /* */ } callUI.prefetch = null; }
+  const box = $('#call-overlay');
   callUI.active = null;
-  renderCallOverlay();
+  if (opt.smooth && box && !box.hidden) {
+    box.classList.add('closing');
+    callUI.closeTimer = setTimeout(() => { callUI.closeTimer = null; if (!callUI.active) renderCallOverlay(); }, 260);
+  } else {
+    renderCallOverlay();
+  }
 }
 // Если браузер заблокировал автозапуск рингтона, первое касание экрана звонка сразу разблокирует звук
 $('#call-overlay')?.addEventListener('pointerdown', () => {
@@ -2595,8 +2874,8 @@ async function openCallById(id, opt = {}) {
   if (!id) return;
   if (id === 'test') {
     startIncomingCall({
-      id: 'test', kind: 'call', title: 'Проверка связи', time: hm(nowInTZ().minutes),
-      message: 'Привет! Это твой ИИ-помощник из приложения Мой день. Звонки и уведомления настроены и работают отлично! Когда ты попросишь меня позвонить, я предупрежу тебя о делах точно вовремя.',
+      id: 'test', kind: 'call', title: 'ИИ-помощник', time: hm(nowInTZ().minutes),
+      message: 'Привет! Это твой помощник из приложения Мой день. Звонки и живой голос настроены и работают отлично! Когда попросишь меня позвонить, я предупрежу тебя о делах точно вовремя. Всё, на связи!',
     }, { ...opt, manual: true });
     return;
   }

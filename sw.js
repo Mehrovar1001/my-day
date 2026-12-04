@@ -1,9 +1,9 @@
 // Service worker: приложение открывается без интернета + принимает серверные Web Push звонки и уведомления.
 // При каждом обновлении приложения увеличивай VERSION — тогда телефоны скачают новую версию.
-const VERSION = 'my-day-v2.9.1';
+const VERSION = 'my-day-v2.9.2';
 const SHELL = [
   './', './index.html', './css/style.css', './js/app.js', './js/store.js', './js/content.js', './js/config.js', './js/icons.js',
-  './vendor/supabase.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/logo-256.png', './icons/favicon-64.png', './icons/apple-touch-icon.png',
+  './vendor/supabase.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/logo-256.png', './icons/favicon-64.png', './icons/apple-touch-icon.png', './icons/ai-caller.jpg',
 ];
 
 self.addEventListener('install', e => {
@@ -35,7 +35,7 @@ self.addEventListener('push', e => {
   const title = data.title || (isCall ? '📞 Звонит ИИ-помощник' : 'Мой день');
   const opts = {
     body: data.body || '',
-    icon: 'icons/icon-192.png',
+    icon: isCall ? 'icons/ai-caller.jpg' : 'icons/icon-192.png',
     badge: 'icons/favicon-64.png',
     tag: isCall ? `ai-call-${data.call_id || 'x'}` : (data.type === 'ai_notify' ? `ai-notify-${data.call_id || 'x'}` : `rem-${data.reminder_id || 'x'}`),
     renotify: true,
