@@ -142,6 +142,19 @@ const TOOLS = [{
     { name: 'set_settings', description: 'Изменить настройки приложения: тема и мотивационные письма.', parameters: { type: 'OBJECT', properties: {
       theme: S('Тема', { enum: ['light', 'dark', 'system'] }), morning_letter: { type: 'BOOLEAN', description: 'Утреннее письмо' }, block_letters: { type: 'BOOLEAN', description: 'Письма в начале блоков' } } } },
     { name: 'set_name', description: 'Изменить имя пользователя в профиле.', parameters: { type: 'OBJECT', properties: { name: S('Имя') }, required: ['name'] } },
+    { name: 'schedule_call', description: 'Запланировать звонок или push-уведомление от ИИ пользователю в указанное время. В нужное время придёт уведомление (даже если приложение закрыто), откроется экран входящего звонка с мелодией и ИИ голосом произнесёт message. По умолчанию РАЗОВЫЙ: передай date (сегодня; если время уже прошло — завтра). days (0=вс…6=сб) — ТОЛЬКО если человек сказал «каждый день», «по будням», «по выходным» и т. п.', parameters: { type: 'OBJECT', properties: {
+      kind: S('call — входящий звонок с мелодией и голосом (по умолчанию); notify — push-уведомление', { enum: ['call', 'notify'] }),
+      title: S('Короткий заголовок (до 100 символов), например «Пора учить IELTS»'),
+      message: S('Живой текст речи без markdown-символов, который ИИ произнесёт голосом при звонке или покажет в уведомлении. Если человек сам продиктовал, что сказать — используй его слова/смысл. Если просил предупредить о делах — перечисли конкретные дела на это время и с чего начать.'),
+      time: S('Время HH:MM (Asia/Dushanbe)'),
+      date: S('YYYY-MM-DD — для разового звонка'),
+      days: { type: 'ARRAY', items: { type: 'INTEGER' }, description: 'Дни недели 0=вс…6=сб (только для повторяющихся)' },
+    }, required: ['title', 'message', 'time'] } },
+    { name: 'update_call', description: 'Изменить запланированный звонок или уведомление ИИ по id.', parameters: { type: 'OBJECT', properties: {
+      id: S('id звонка'), kind: S('call или notify', { enum: ['call', 'notify'] }), title: S('Заголовок'), message: S('Текст речи'),
+      time: S('HH:MM'), date: S('YYYY-MM-DD'), days: { type: 'ARRAY', items: { type: 'INTEGER' } }, active: { type: 'BOOLEAN' },
+    }, required: ['id'] } },
+    { name: 'delete_call', description: 'Отменить (удалить) запланированный звонок или уведомление ИИ по id.', parameters: { type: 'OBJECT', properties: { id: S('id звонка') }, required: ['id'] } },
   ],
 }];
 
@@ -282,10 +295,10 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
     case 'update_reminder': {
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
       if (a.title) patch.title = String(a.title).slice(0, 120);
-      if (a.time !== undefined) { if (!isTime(a.time)) return fail('неверное время'); patch.time = a.time; }
-      if (Array.isArray(a.days)) { patch.days = a.days; patch.date = null; }
-      if (isDate(a.date)) { patch.date = a.date; patch.days = []; }
-      if (typeof a.active === 'boolean') patch.active = a.active;
+      if (a.time !== undefined) { if (!isTime(a.time)) return fail('неверное время'); patch.time = a.time; patch.last_sent_date = null; }
+      if (Array.isArray(a.days)) { patch.days = a.days; patch.date = null; patch.last_sent_date = null; }
+      if (isDate(a.date)) { patch.date = a.date; patch.days = []; patch.last_sent_date = null; }
+      if (typeof a.active === 'boolean') { patch.active = a.active; if (a.active) patch.last_sent_date = null; }
       const r = await db.from('reminders').update(patch).eq('id', a.id).select('id,title,time');
       return r.data?.length ? { ok: true, info: `напоминание «${r.data[0].title}» в ${r.data[0].time}` } : fail(r.error?.message || 'не найдено');
     }
@@ -403,6 +416,45 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
     }
     case 'set_name':
       return check(await db.from('profiles').update({ name: String(a.name).slice(0, 60), updated_at: new Date().toISOString() }).eq('id', uid), `имя: ${a.name}`);
+    case 'schedule_call': {
+      if (!isTime(a.time)) return fail('неверное время (нужно HH:MM)');
+      const now = nowTZ();
+      const kind = a.kind === 'notify' ? 'notify' : 'call';
+      const title = String(a.title || (kind === 'call' ? 'Звонок помощника' : 'Уведомление')).trim().slice(0, 100);
+      const message = String(a.message || title).trim().slice(0, 800);
+      const days = Array.isArray(a.days) ? [...new Set(a.days.map(Number).filter((d: number) => d >= 0 && d <= 6))] : [];
+      const once = isDate(a.date) || !days.length;
+      let date: string | null = null;
+      if (once) {
+        if (isDate(a.date)) date = a.date;
+        else {
+          // Если время на сегодня уже прошло — ставим на завтра
+          const nd = new Date(now.date + 'T00:00:00Z');
+          if (toM(a.time) < toM(now.time)) nd.setUTCDate(nd.getUTCDate() + 1);
+          date = nd.toISOString().slice(0, 10);
+        }
+      }
+      const row = { user_id: uid, kind, title, message, time: a.time, date, days: once ? [] : days, active: true, last_sent_date: null, updated_at: new Date().toISOString() };
+      const when = once ? (date === now.date ? 'сегодня' : date) : (days.length === 7 ? 'каждый день' : 'по дням ' + days.join(','));
+      const label = kind === 'call' ? 'звонок ИИ' : 'уведомление ИИ';
+      return check(await db.from('ai_calls').insert(row), `${label} «${title}» ${when} в ${a.time}`);
+    }
+    case 'update_call': {
+      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (a.kind === 'call' || a.kind === 'notify') patch.kind = a.kind;
+      if (a.title) patch.title = String(a.title).trim().slice(0, 100);
+      if (a.message) patch.message = String(a.message).trim().slice(0, 800);
+      if (a.time !== undefined) { if (!isTime(a.time)) return fail('неверное время'); patch.time = a.time; patch.last_sent_date = null; }
+      if (Array.isArray(a.days)) { patch.days = [...new Set(a.days.map(Number).filter((d: number) => d >= 0 && d <= 6))]; patch.date = null; patch.last_sent_date = null; }
+      if (isDate(a.date)) { patch.date = a.date; patch.days = []; patch.last_sent_date = null; }
+      if (typeof a.active === 'boolean') { patch.active = a.active; if (a.active) patch.last_sent_date = null; }
+      const r = await db.from('ai_calls').update(patch).eq('id', a.id).select('id,title,time,kind');
+      return r.data?.length ? { ok: true, info: `${r.data[0].kind === 'notify' ? 'уведомление' : 'звонок'} «${r.data[0].title}» в ${r.data[0].time}` } : fail(r.error?.message || 'звонок не найден');
+    }
+    case 'delete_call': {
+      const r = await db.from('ai_calls').delete().eq('id', a.id).select('id,title');
+      return r.data?.length ? { ok: true, info: `отменён звонок «${r.data[0].title}»` } : fail(r.error?.message || 'звонок не найден');
+    }
   }
   return fail('неизвестная команда');
 }
@@ -485,13 +537,19 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
   • «Возьми время из свободного» — change_days сам сдвинет следующие блоки и сожмёт «Свободное время»; просто передай новое время блока. После изменения перечисли, что сдвинулось.
   • Совсем новый план на день (появилась работа на весь день) → set_day_plan с ПОЛНЫМ списком блоков. Вернуть обычный день(и) → clear_day_override.
 - Напоминания → add_reminder / update_reminder / delete_reminder. «Напомни …» без слов «каждый день/по будням» — это РАЗОВОЕ напоминание: передай date (сегодня или названный день). Если время не названо — выбери разумное свободное время и скажи какое.
+- Звонки и уведомления от ИИ → schedule_call / update_call / delete_call:
+  • Если человек просит «позвони мне в HH:MM…», «разбуди/предупреди звонком…», «позвони и скажи, что у меня такие дела / что надо сделать» — вызывай schedule_call с kind: "call".
+  • Если просит именно push-уведомление от тебя («пришли уведомление в HH:MM…», «отправь мне уведомление…») — schedule_call с kind: "notify".
+  • В message пиши живую разговорную речь на русском без markdown-звёздочек и символов #/* (этот текст будет озвучиваться голосом при звонке!). Если пользователь сам сказал, ЧТО именно ему сказать — используй его слова и смысл. Если попросил «предупреди о моих делах / скажи что сейчас делать» — посмотри его расписание и дела на это время и чётко перечисли их в message (и с чего начать прямо сейчас).
+  • По умолчанию звонок РАЗОВЫЙ (date = сегодня, или завтра, если названное время на сегодня уже прошло). days (0=вс…6=сб) передавай ТОЛЬКО если сказано «каждый день», «по будням», «по выходным» и т. п.
+  • Если в данных push_enabled: false — после постановки звонка коротко напомни в конце ответа включить уведомления в «Настройки → Звонки и уведомления ИИ», чтобы звонок приходил даже при закрытом приложении.
 - «Я сделал …», «отметь …», «сними галочку» → mark_steps с номерами шагов (s1, s2…) из плана ниже. Можно отметить сразу несколько.
 - Перенести/изменить дополнительное дело → update_task; удалить → delete_task. Вузы → add_university / update_university / delete_university. Пробник → add_mock_test / delete_mock_test. Навык на паузу → set_skill_active. Мотивация «зачем» → set_goal. Тема и письма → set_settings.
 - Важные долгие факты о человеке (работа, цели, расписание, привычки, предпочтения, имена близких) → remember. Память общая для ВСЕХ чатов, поэтому запоминай всё, что пригодится потом. Не дублируй уже записанное.
 - Дневник → write_journal; баллы пробника → add_mock_test; новый вуз → add_university; имя → set_name.
 - Новое дополнительное дело («попробовать программу из видео», «посмотреть лекцию», «сходить в банк») → add_task. В note коротко объясни, что это и зачем и с чего начать; если пользователь не объяснил, что за программа, — объясни сам по своим знаниям (не выдумывай, если не знаешь — так и скажи). Ссылку передай в url. Если время не названо — не передавай start_time: дело само встанет в свободное время. После добавления скажи, на какое время поставил.
 - Если просьба неясная или опасная для данных (удалить всё) — сначала уточни.
-- НИКОГДА не пиши в будущем времени «изменю», «перенесу», «поставлю», «добавлю», «давай перенесём» без вызова функции в этом же ответе. Либо делаешь сразу (функцией), либо предлагаешь и спрашиваешь: «Перенести спорт на 21:00 только на сегодня?». Когда человек отвечает «да», «давай», «делай», «ок» — сразу вызывай функцию с тем, что ты предложил в прошлом сообщении.
+- НИКОГДА не пиши в будущем времени «изменю», «перенесу», «поставлю», «добавлю», «позвоню», «давай перенесём» без вызова функции в этом же ответе. Либо делаешь сразу (функцией), либо предлагаешь и спрашиваешь: «Перенести спорт на 21:00 только на сегодня?». Когда человек отвечает «да», «давай», «делай», «ок» — сразу вызывай функцию с тем, что ты предложил в прошлом сообщении.
 - После изменений кратко перечисли, что сделал. Время в формате HH:MM. Не выдумывай id — бери их из данных.
 - В КАЖДОМ вызове функции заполняй reason: коротко и по-человечески, почему ты это меняешь (это видно в истории).
 ${o.owner ? 'Это ВЛАДЕЛЕЦ приложения: у него план подготовки к IELTS 6.5 (блоки kind ielts1/ielts2/mock и т. п. наполняются заданиями автоматически). Экзамен 10 января — ЕДИНСТВЕННЫЙ шанс, пересдачи не будет: никогда не предлагай «пересдать позже» или «хватит 6.0» — помогай дойти именно до 6.5. Помогай с IELTS, учёбой и поступлением.' : ''}
@@ -503,7 +561,7 @@ ${o.context ? `План на сегодня и завтра, как его ви�
 }
 
 // Обещания изменить что-то в приложении (будущее время / «давай …»)
-const PROMISE_RE = /(^|[^а-яё])(я\s+)?(изменю|перенесу|поставлю|добавлю|сдвину|уберу|отмечу|запишу|удалю|создам|передвину|освобожу|заменю|внесу)([^а-яё]|$)|давай(те)?\s+(перенес|сдвин|постав|добав|измен|убер|передвин)|сейчас\s+(перенес|измен|постав|добав|сдвин)/i;
+const PROMISE_RE = /(^|[^а-яё])(я\s+)?(изменю|перенесу|поставлю|добавлю|сдвину|уберу|отмечу|запишу|удалю|создам|передвину|освобожу|заменю|внесу|позвоню|разбужу|уведомлю|пришлю\s+уведомление)([^а-яё]|$)|давай(те)?\s+(перенес|сдвин|постав|добав|измен|убер|передвин)|сейчас\s+(перенес|измен|постав|добав|сдвин)/i;
 // Диалог с Gemini: до 5 раундов вызова функций
 // deno-lint-ignore no-explicit-any
 async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any> } = {}) {
@@ -702,24 +760,177 @@ Deno.serve(async req => {
   if (!user) return json({ error: 'auth' }, 401);
 
   const now = nowTZ();
-  const [role, usage] = await Promise.all([
+  const [role, usage, limRow] = await Promise.all([
     admin.from('app_roles').select('role').eq('user_id', user.id).maybeSingle(),
     admin.from('ai_usage').select('count').eq('user_id', user.id).eq('day', now.date).maybeSingle(),
+    admin.from('ai_limits').select('daily_limit,unlimited').eq('user_id', user.id).maybeSingle(),
   ]);
-  if (role.error || usage.error) console.error('roles/usage', role.error?.message, usage.error?.message);
+  if (role.error || usage.error || limRow.error) console.error('roles/usage/limits', role.error?.message, usage.error?.message, limRow.error?.message);
   const owner = role.data?.role === 'owner';
+  const unlimited = owner || !!limRow.data?.unlimited;
   const used = usage.data?.count || 0;
-  const limit = owner ? null : DAILY_LIMIT;
+  const limit: number | null = unlimited ? null : (limRow.data?.daily_limit ?? DAILY_LIMIT);
+  const overLimit = !unlimited && limit !== null && used >= limit;
 
-  if (body.action === 'status') return json({ owner, used, limit, ready: !!GEMINI_KEY, email: user.email, models: CHOOSABLE, default: MODEL });
-  if (!GEMINI_KEY) return json({ error: 'no_key', owner, used, limit }, 503);
+  if (body.action === 'status') {
+    return json({ owner, unlimited, used, limit, default_limit: DAILY_LIMIT, ready: !!GEMINI_KEY, email: user.email, models: CHOOSABLE, default: MODEL });
+  }
+
+  // ---- Управление пользователями и лимитами Gemini (ТОЛЬКО для владельца) ----
+  if (body.action === 'admin_users') {
+    if (!owner) return json({ error: 'forbidden' }, 403);
+    // deno-lint-ignore no-explicit-any
+    const authUsers: any[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const lu = await admin.auth.admin.listUsers({ page, perPage: 200 });
+      if (lu.error) return json({ error: 'admin', detail: lu.error.message }, 500);
+      const batch = lu.data?.users || [];
+      authUsers.push(...batch);
+      if (batch.length < 200) break;
+    }
+    const [profs, roles, limits, usages, chats, letters, reports] = await Promise.all([
+      admin.from('profiles').select('id,name').limit(5000),
+      admin.from('app_roles').select('user_id,role').limit(500),
+      admin.from('ai_limits').select('user_id,daily_limit,unlimited,note,updated_at').limit(5000),
+      admin.from('ai_usage').select('user_id,day,count').limit(20000),
+      admin.from('ai_chats').select('user_id,updated_at').limit(20000),
+      admin.from('ai_letters').select('user_id,date').limit(20000),
+      admin.from('ai_reports').select('user_id,week_start').limit(10000),
+    ]);
+    const profBy = new Map<string, string>();
+    for (const p of profs.data || []) profBy.set(p.id, p.name || '');
+    const roleBy = new Map<string, string>();
+    for (const r of roles.data || []) roleBy.set(r.user_id, r.role);
+    const limBy = new Map<string, { daily_limit: number | null; unlimited: boolean; note: string | null }>();
+    for (const l of limits.data || []) limBy.set(l.user_id, l);
+
+    const todayBy = new Map<string, number>();
+    const totalBy = new Map<string, number>();
+    const lastAiBy = new Map<string, string>();
+    const bumpLast = (id: string, d?: string | null) => {
+      if (!d) return;
+      const prev = lastAiBy.get(id);
+      if (!prev || d > prev) lastAiBy.set(id, d);
+    };
+    for (const u of usages.data || []) {
+      const c = Number(u.count) || 0;
+      totalBy.set(u.user_id, (totalBy.get(u.user_id) || 0) + c);
+      if (u.day === now.date) todayBy.set(u.user_id, c);
+      if (c > 0) bumpLast(u.user_id, String(u.day));
+    }
+    const chatsBy = new Map<string, number>();
+    for (const c of chats.data || []) {
+      chatsBy.set(c.user_id, (chatsBy.get(c.user_id) || 0) + 1);
+      bumpLast(c.user_id, String(c.updated_at || '').slice(0, 10));
+    }
+    const lettersBy = new Map<string, number>();
+    for (const l of letters.data || []) {
+      lettersBy.set(l.user_id, (lettersBy.get(l.user_id) || 0) + 1);
+      bumpLast(l.user_id, String(l.date || ''));
+    }
+    const reportsBy = new Map<string, number>();
+    for (const r of reports.data || []) {
+      reportsBy.set(r.user_id, (reportsBy.get(r.user_id) || 0) + 1);
+      bumpLast(r.user_id, String(r.week_start || ''));
+    }
+
+    const users = authUsers.map(u => {
+      const isOwn = roleBy.get(u.id) === 'owner';
+      const lim = limBy.get(u.id);
+      const isUnlim = isOwn || !!lim?.unlimited;
+      const customLimit = !isOwn && !lim?.unlimited && lim?.daily_limit !== null && lim?.daily_limit !== undefined ? lim.daily_limit : null;
+      const usedToday = todayBy.get(u.id) || 0;
+      const usedTotal = totalBy.get(u.id) || 0;
+      const chatsCount = chatsBy.get(u.id) || 0;
+      const lettersCount = lettersBy.get(u.id) || 0;
+      const reportsCount = reportsBy.get(u.id) || 0;
+      const usedGemini = usedTotal > 0 || chatsCount > 0 || lettersCount > 0 || reportsCount > 0;
+      return {
+        id: u.id,
+        email: u.email || '',
+        name: profBy.get(u.id) || '',
+        owner: isOwn,
+        unlimited: isUnlim,
+        daily_limit: customLimit,
+        effective_limit: isUnlim ? null : (customLimit ?? DAILY_LIMIT),
+        is_default: !isOwn && !lim?.unlimited && customLimit === null,
+        note: lim?.note || '',
+        used_today: usedToday,
+        used_total: usedTotal,
+        chats_count: chatsCount,
+        letters_count: lettersCount,
+        used_gemini: usedGemini,
+        last_ai_at: lastAiBy.get(u.id) || null,
+        created_at: u.created_at || null,
+        last_sign_in_at: u.last_sign_in_at || null,
+      };
+    }).sort((a, b) =>
+      Number(a.owner) - Number(b.owner)
+      || Number(b.used_gemini) - Number(a.used_gemini)
+      || b.used_today - a.used_today
+      || b.used_total - a.used_total
+      || String(b.last_ai_at || '').localeCompare(String(a.last_ai_at || ''))
+      || String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+
+    return json({ ok: true, today: now.date, default_limit: DAILY_LIMIT, users });
+  }
+
+  if (body.action === 'admin_set_limit') {
+    if (!owner) return json({ error: 'forbidden' }, 403);
+    const targetId = String(body.target_user_id || '');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetId)) return json({ error: 'bad_user' }, 400);
+    const tRole = await admin.from('app_roles').select('role').eq('user_id', targetId).maybeSingle();
+    if (tRole.data?.role === 'owner') return json({ error: 'owner_unchangeable' }, 400);
+
+    const mode = String(body.mode || 'custom');
+    const noteProvided = typeof body.note === 'string';
+    const note = noteProvided ? (body.note.trim().slice(0, 200) || null) : undefined;
+    const updated_at = new Date().toISOString();
+
+    if (mode === 'default') {
+      if (noteProvided && note) {
+        const w = await admin.from('ai_limits').upsert({ user_id: targetId, unlimited: false, daily_limit: null, note, updated_at });
+        if (w.error) return json({ error: 'db', detail: w.error.message }, 500);
+      } else {
+        const w = await admin.from('ai_limits').delete().eq('user_id', targetId);
+        if (w.error) return json({ error: 'db', detail: w.error.message }, 500);
+      }
+      return json({ ok: true, user_id: targetId, mode: 'default', unlimited: false, daily_limit: null, effective_limit: DAILY_LIMIT });
+    }
+    if (mode === 'unlimited') {
+      const row: Record<string, unknown> = { user_id: targetId, unlimited: true, daily_limit: null, updated_at };
+      if (noteProvided) row.note = note;
+      const w = await admin.from('ai_limits').upsert(row);
+      if (w.error) return json({ error: 'db', detail: w.error.message }, 500);
+      return json({ ok: true, user_id: targetId, mode: 'unlimited', unlimited: true, daily_limit: null, effective_limit: null });
+    }
+    const n = Math.floor(Number(body.daily_limit));
+    if (!Number.isFinite(n) || n < 0 || n > 1000000) return json({ error: 'bad_limit' }, 400);
+    const row: Record<string, unknown> = { user_id: targetId, unlimited: false, daily_limit: n, updated_at };
+    if (noteProvided) row.note = note;
+    const w = await admin.from('ai_limits').upsert(row);
+    if (w.error) return json({ error: 'db', detail: w.error.message }, 500);
+    return json({ ok: true, user_id: targetId, mode: 'custom', unlimited: false, daily_limit: n, effective_limit: n });
+  }
+
+  if (body.action === 'admin_reset_usage') {
+    if (!owner) return json({ error: 'forbidden' }, 403);
+    const targetId = String(body.target_user_id || '');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetId)) return json({ error: 'bad_user' }, 400);
+    const w = await admin.from('ai_usage').upsert({ user_id: targetId, day: now.date, count: 0 });
+    if (w.error) return json({ error: 'db', detail: w.error.message }, 500);
+    return json({ ok: true, user_id: targetId, day: now.date, used_today: 0 });
+  }
+
+  if (!GEMINI_KEY) return json({ error: 'no_key', owner, unlimited, used, limit }, 503);
   // ---- Недельный отчёт: кэш на неделю; повторная генерация для не-владельца — в лимит ----
   if (body.action === 'weekly') {
     const week = typeof body.week === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.week) ? body.week : null;
     if (!week) return json({ error: 'empty' }, 400);
     const ex = await db.from('ai_reports').select('data').eq('week_start', week).maybeSingle();
     if (ex.data?.data?.summary && !body.force) return json({ report: ex.data.data, cached: true });
-    if (body.force && !owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
+    if ((body.force && overLimit) || (!unlimited && limit === 0)) return json({ error: 'limit', owner, unlimited, used, limit }, 429);
     const [p2, m2] = await Promise.all([db.from('profiles').select('name,theme,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
     try {
       const report = await makeWeekly({ name: p2.data?.name, why: p2.data?.settings?.why, owner, week, stats: String(body.stats || ''), facts: (m2.data || []).map((m: { fact: string }) => m.fact) });
@@ -737,6 +948,7 @@ Deno.serve(async req => {
     const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : now.date;
     const ex = await db.from('ai_letters').select('data').eq('date', date).maybeSingle();
     if (ex.data?.data?.morning) return json({ letters: ex.data.data, cached: true });
+    if (!unlimited && limit === 0) return json({ error: 'limit', owner, unlimited, used, limit }, 429);
     const [prof1, mem1] = await Promise.all([db.from('profiles').select('name,theme,settings').maybeSingle(), db.from('ai_memory').select('fact').limit(30)]);
     const plan = String(body.plan || '').slice(0, 6000);
     try {
@@ -749,7 +961,7 @@ Deno.serve(async req => {
     }
   }
 
-  if (!owner && used >= DAILY_LIMIT) return json({ error: 'limit', owner, used, limit }, 429);
+  if (overLimit) return json({ error: 'limit', owner, unlimited, used, limit }, 429);
 
   // ---- «Собрать память из чатов»: ИИ перечитывает переписку и записывает важные факты ----
   if (body.action === 'distill') {
@@ -759,7 +971,7 @@ Deno.serve(async req => {
       db.from('profiles').select('name').maybeSingle(),
     ]);
     const talk = (msgs.data || []).reverse().map((m: { role: string; content: string }) => `${m.role === 'user' ? 'Пользователь' : 'Помощник'}: ${m.content.slice(0, 400)}`).join('\n');
-    if (!talk.trim()) return json({ reply: 'Пока нечего запоминать — поговори со мной в чате, и я всё учту.', actions: [], changed: false, owner, used, limit });
+    if (!talk.trim()) return json({ reply: 'Пока нечего запоминать — поговори со мной в чате, и я всё учту.', actions: [], changed: false, owner, unlimited, used, limit });
     const sys = `Ты — память помощника «Мой день». Пользователь: ${prof0.data?.name || 'без имени'}. Сегодня ${now.date}.
 Прочитай переписку и вызови remember для КАЖДОГО устойчивого и полезного на будущее факта о пользователе: цели, учёба, работа, расписание, привычки, предпочтения, трудности, важные люди и даты.
 Не запоминай разовые просьбы, приветствия и сами вопросы. Не повторяй уже записанное. Максимум 10 фактов, каждый — одно короткое предложение в третьем лице.
@@ -769,10 +981,10 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     try {
       const rr = await converse(sys, [{ role: 'user', parts: [{ text: `Переписка:\n${talk.slice(-14000)}` }] }], db, user.id, undefined, { request: 'Собрать память из моих чатов' });
       if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
-      return json({ reply: rr.reply, actions: rr.actions, changed: false, owner, used: owner ? used : used + 1, limit, model: rr.model });
+      return json({ reply: rr.reply, actions: rr.actions, changed: false, owner, unlimited, used: owner ? used : used + 1, limit, model: rr.model });
     } catch (e) {
       const msg = String((e as Error).message || e);
-      return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, used, limit }, 502);
+      return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, unlimited, used, limit }, 502);
     }
   }
 
@@ -795,10 +1007,12 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
 
   // ---- данные пользователя (через RLS) ----
   const shift = (n: number) => { const d = new Date(now.date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
-  const [prof, blocks, rems, ovs, skills, tasks, journal, mem, hist, checks, mocks, unis] = await Promise.all([
+  const [prof, blocks, rems, calls, pushSubs, ovs, skills, tasks, journal, mem, hist, checks, mocks, unis] = await Promise.all([
     db.from('profiles').select('name,theme,settings').maybeSingle(),
     db.from('schedule_blocks').select('id,day_type,start_time,end_time,title,kind,area,steps_text').eq('deleted', false).order('start_time'),
     db.from('reminders').select('id,title,time,days,date,active'),
+    db.from('ai_calls').select('id,kind,title,message,time,days,date,active').order('time'),
+    db.from('push_subscriptions').select('id').limit(1),
     db.from('day_overrides').select('date,mode,note,blocks').gte('date', now.date).lte('date', shift(14)),
     db.from('skills').select('id,name,months,daily_minutes,start_date,active'),
     db.from('day_tasks').select('id,date,start_time,end_time,title,note,url').gte('date', shift(-1)).lte('date', shift(14)).order('date'),
@@ -811,7 +1025,8 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   ]);
   const doneByDay: Record<string, number> = {}; (checks.data || []).forEach((c: { date: string }) => { doneByDay[c.date] = (doneByDay[c.date] || 0) + 1; });
   const snapshot = {
-    profile: prof.data, schedule: blocks.data, reminders: rems.data, day_overrides_next_14_days: ovs.data, skills: skills.data, extra_tasks: tasks.data,
+    profile: prof.data, schedule: blocks.data, reminders: rems.data, ai_calls: calls.data || [], push_enabled: !!(pushSubs.data && pushSubs.data.length),
+    day_overrides_next_14_days: ovs.data, skills: skills.data, extra_tasks: tasks.data,
     journal_last_7_days: journal.data, checked_steps_per_day_last_7: doneByDay,
     ...(owner ? { ielts_mock_tests: mocks.data, universities: unis.data } : {}),
   };
@@ -849,7 +1064,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   catch (e) {
     const msg = String((e as Error).message || e);
     console.error('gemini', msg);
-    return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, used, limit }, 502);
+    return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, unlimited, used, limit }, 502);
   }
 
   // считаем только успешные запросы
@@ -866,5 +1081,5 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     { user_id: user.id, chat_id: chatId, role: 'user', content: message, files: files.length ? files : null, created_at: new Date(t).toISOString() },
     { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, sources: r.sources.length ? r.sources : null, created_at: new Date(t + 1).toISOString() },
   ]);
-  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, changed: r.actions.length > 0, owner, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
+  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, changed: r.actions.length > 0, owner, unlimited, used: owner ? used : used + 1, limit, model: r.model, chat_id: chatId, title: chatTitle });
 });

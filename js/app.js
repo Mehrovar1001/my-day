@@ -23,6 +23,15 @@ const ui = {
   uniFilter: 'all',
   authMode: 'login',
   journalOpen: false,
+  settingsSub: null, // null | 'users'
+};
+let ownerRole = null;
+const isOwner = () => ownerRole === 'owner' || !!ai.status?.owner;
+const fmtNum = n => new Intl.NumberFormat('ru-RU').format(Number(n) || 0);
+const adminUsers = { loaded: false, loading: false, error: '', list: [], defaultLimit: 10, filter: 'all', q: '' };
+const pushState = {
+  supported: 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window,
+  subscribed: false, busy: false, endpoint: null,
 };
 
 // ---------- Тема ----------
@@ -71,6 +80,11 @@ const DOW_SHORT = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
 function remindersFor(date) {
   const wd = parseD(date).getUTCDay();
   return store.data.reminders.filter(r => r.active !== false && (r.date ? r.date === date : (r.days || []).includes(wd)))
+    .sort((a, b) => a.time.localeCompare(b.time));
+}
+function callsFor(date) {
+  const wd = parseD(date).getUTCDay();
+  return (store.data.ai_calls || []).filter(c => c.active !== false && (c.date ? c.date === date : (c.days || []).includes(wd)))
     .sort((a, b) => a.time.localeCompare(b.time));
 }
 function repeatLabel(r) {
@@ -546,9 +560,16 @@ function emptyDay(date) {
 }
 
 function remCard(date, plan) {
+  const calls = callsFor(date);
+  const callsBlock = calls.length ? `<div class="card"><div class="row"><h3 class="grow h-ic">${icon('phoneCall')} Звонки ИИ</h3><button class="btn small" data-act="call-new">${icon('plus')} Добавить</button></div>
+    ${calls.map(c => `<div class="call-row" data-act="call-edit" data-id="${c.id}" role="button" tabindex="0">
+      <span class="mono">${esc(c.time)}</span>
+      <div class="grow"><b>${esc(c.title)}</b><div class="call-row-msg">${esc(c.message)}</div></div>
+      <button type="button" class="call-play-btn" data-act="call-now" data-id="${c.id}" aria-label="Позвонить сейчас" title="Позвонить сейчас">${icon(c.kind === 'notify' ? 'bell' : 'phoneCall', 'sm')}</button>
+    </div>`).join('')}</div>` : '';
   const head = `<div class="row"><h3 class="grow h-ic">${icon('bell')} Напоминания</h3><button class="btn small" data-act="rem-new">${icon('plus')} Добавить</button></div>`;
-  if (!plan.rems.length) return `<div class="card slim">${head}<p class="muted small">Напоминаний на этот день нет.</p></div>`;
-  return `<div class="card">${head}${plan.rems.map(s => stepRow(date, s, `data-rem="${s.rem.id}"`)).join('')}</div>`;
+  if (!plan.rems.length) return `${callsBlock}<div class="card slim">${head}<p class="muted small">Напоминаний на этот день нет.</p></div>`;
+  return `${callsBlock}<div class="card">${head}${plan.rems.map(s => stepRow(date, s, `data-rem="${s.rem.id}"`)).join('')}</div>`;
 }
 
 function stepRow(date, s, extra = '') {
@@ -752,7 +773,8 @@ const tzTime = iso => { try { return new Intl.DateTimeFormat('ru', { timeZone: '
 const tzDate = iso => { try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(new Date(iso)); } catch { return ''; } };
 const AI_ACTION_NAMES = { add_block: 'Добавил блок', update_block: 'Изменил блок', delete_block: 'Удалил блок', set_day_off: 'День отдыха', set_day_plan: 'Особое расписание', clear_day_override: 'Вернул распорядок',
   add_reminder: 'Напоминание', update_reminder: 'Изменил напоминание', delete_reminder: 'Удалил напоминание', set_tasks_for_day: 'Задачи на день', remember: 'Запомнил', forget: 'Забыл',
-  write_journal: 'Дневник', add_mock_test: 'Пробник', add_university: 'Вуз', set_name: 'Имя', add_task: 'Новое дело', delete_task: 'Удалил дело' };
+  write_journal: 'Дневник', add_mock_test: 'Пробник', add_university: 'Вуз', set_name: 'Имя', add_task: 'Новое дело', delete_task: 'Удалил дело',
+  schedule_call: 'Звонок ИИ', update_call: 'Изменил звонок ИИ', delete_call: 'Отменил звонок ИИ', change_days: 'Изменил дни', mark_steps: 'Отметил шаги' };
 function historyStart() {
   const ds = [...store.data.checks.filter(c => c.done).map(c => c.date), ...store.data.journal.map(j => j.date), ...store.data.change_log.map(c => tzDate(c.created_at))].filter(Boolean).sort();
   const f = firstDay();
@@ -1062,16 +1084,55 @@ function uniForm(u = {}) {
 
 // ---------- Настройки ----------
 function settingsView() {
+  if (ui.settingsSub === 'users' && isOwner()) return usersAdminView();
   const p = profile(); const theme = lsGet('myday:theme', 'system');
   const dts = { weekday: 'Будни', saturday: 'Суббота', sunday: 'Воскресенье' };
   const blocks = store.data.schedule_blocks.filter(b => b.day_type === ui.dayTypeEdit && !b.deleted).sort((a, b) => a.start_time.localeCompare(b.start_time));
+  const calls = (store.data.ai_calls || []).slice().sort((a, b) => a.time.localeCompare(b.time));
+  const iosNeedsInstall = isIOS() && !isStandalone();
   return `<header class="top"><h1>Настройки</h1></header>
     <div class="card"><form id="profile-form" class="form"><label>Name<input name="name" value="${esc(p.name)}" placeholder="Name" autocomplete="nickname"></label><button class="btn small" type="submit">Сохранить</button></form>
       <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
+    ${isOwner() ? `<button class="card nav-card" data-act="settings-users">
+      <div class="row gap">
+        <span class="nav-card-ic">${icon('users')}</span>
+        <div class="grow">
+          <b>Пользователи</b>
+          <div class="small muted">Пользователи Gemini и их лимиты (∞, тысячи, сотни, десятки)</div>
+        </div>
+        ${icon('chevR', 'sm')}
+      </div>
+    </button>` : ''}
     <div class="card"><h3 class="h-ic">${icon('sparkles')} Помощник</h3>
       <label class="small muted" for="settings-model">Модель Gemini (если она занята — автоматически ответит другая)</label>
       <select id="settings-model" class="mt6">${['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))].map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
       <div class="row gap wrap mt10"><button class="btn small" data-act="go-ai" data-v="chat">${icon('sparkles')} Открыть чат</button><button class="btn small" data-act="go-ai" data-v="chats">${icon('chats')} Мои чаты</button><button class="btn small" data-act="go-ai" data-v="memory">${icon('brain')} Память</button></div>
+    </div>
+    <div class="card"><div class="row"><h3 class="grow h-ic">${icon('phoneCall')} Звонки и уведомления ИИ</h3><button class="btn small primary" data-act="call-new">${icon('plus')} Звонок</button></div>
+      <p class="small muted">Попроси помощника в чате: «Позвони мне в 18:00 и предупреди о делах» — в нужное время придёт уведомление (даже если приложение закрыто), зазвонит экран звонка и ИИ голосом всё расскажет.</p>
+      <div class="push-status ${pushState.subscribed ? 'on' : ''}">
+        <span class="grow small">${pushState.subscribed
+          ? '<b>✓ Уведомления на этом устройстве включены</b><br><span class="muted">Звонки ИИ и напоминания придут даже при закрытом приложении.</span>'
+          : iosNeedsInstall
+            ? '<b>На iPhone сначала установи приложение</b><br><span class="muted">Safari → «Поделиться» → «На экран Домой», затем включи здесь уведомления.</span>'
+            : !pushState.supported
+              ? '<b>Браузер не поддерживает фоновые push</b><br><span class="muted">Звонки сработают, пока приложение открыто.</span>'
+              : '<b>Фоновые уведомления выключены</b><br><span class="muted">Включи, чтобы ИИ дозванивался даже когда приложение закрыто.</span>'}</span>
+      </div>
+      <div class="row gap wrap">
+        ${pushState.supported && !iosNeedsInstall ? (pushState.subscribed
+          ? `<button class="btn small" data-act="push-test" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} Тест push</button><button class="btn small" data-act="push-disable" ${pushState.busy ? 'disabled' : ''}>Отключить push</button>`
+          : `<button class="btn small primary" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} Включить уведомления</button>`) : ''}
+        <button class="btn small" data-act="call-test">${icon('phoneCall')} Проверить звонок</button>
+      </div>
+      ${calls.length ? `<div class="mt10">${calls.map(c => `<div class="call-row ${c.active === false ? 'off' : ''}" data-act="call-edit" data-id="${c.id}" role="button" tabindex="0">
+        <span class="mono">${esc(c.time)}</span>
+        <div class="grow"><b>${c.kind === 'notify' ? '🔔 ' : '📞 '}${esc(c.title)}</b>
+          <div class="call-row-msg">${esc(c.message)}</div>
+          <div class="muted small">${esc(repeatLabel(c))}${c.active === false ? ' · выкл' : ''}</div>
+        </div>
+        <button type="button" class="call-play-btn" data-act="call-now" data-id="${c.id}" aria-label="Проверить сейчас" title="Проверить сейчас">${icon('play', 'sm')}</button>
+      </div>`).join('')}</div>` : '<p class="muted small mt10">Запланированных звонков пока нет. Попроси Gemini в чате или нажми «+ Звонок».</p>'}
     </div>
     <div class="card"><h3 class="h-ic">${icon('mail')} Мотивационные письма</h3>
       <p class="small muted">Каждое утро и к началу каждого блока — письмо от помощника (пишет ИИ, один раз в день). За каждый выполненный шаг — маленький конверт с похвалой.</p>
@@ -1085,7 +1146,7 @@ function settingsView() {
     </div>
     <div class="card"><div class="row"><h3 class="grow h-ic">${icon('bell')} Напоминания</h3><button class="btn small primary" data-act="rem-new">${icon('plus')} Добавить</button></div>
       ${store.data.reminders.slice().sort((a, b) => a.time.localeCompare(b.time)).map(r => `<button class="sched-row" data-act="rem-edit" data-id="${r.id}" style="--ac:var(--accent)"><span class="mono">${esc(r.time)}</span><span class="grow">${esc(r.title)}</span><span class="muted small">${esc(repeatLabel(r))}</span></button>`).join('') || '<p class="muted small">Пока нет. Добавь, например: «07:00 Выпить воду» каждый день.</p>'}
-      <p class="muted small">Уведомление придёт, когда приложение открыто или свёрнуто. Чтобы напоминание сработало даже при закрытом приложении, нажми в нём «В календарь телефона».</p>
+      <p class="muted small">${pushState.subscribed ? 'Напоминания придут по push-уведомлению даже при закрытом приложении.' : 'Включи уведомления выше, чтобы напоминания приходили даже при закрытом приложении, или добавь их в календарь телефона.'}</p>
       ${'Notification' in window && Notification.permission !== 'granted' ? `<button class="btn small" data-act="notif-allow">${icon('bell')} Разрешить уведомления</button>` : ''}
     </div>
     <div class="card"><h3>Данные</h3>
@@ -1097,6 +1158,166 @@ function settingsView() {
       ${isStandalone() ? '<p class="small">✓ Приложение уже установлено.</p>' : `<button class="btn small primary" data-act="install">${icon('phone')} Установить приложение</button>`}</div>
     <button class="btn wide danger" data-act="logout">${icon('logout')} Выйти из аккаунта</button>
     <p class="muted small center pad">Мой день · v${window.APP_VERSION || ''}</p>`;
+}
+
+// ---------- Пользователи Gemini и управление лимитами (только владелец) ----------
+function userLimitBadge(u) {
+  if (u.owner) return '<span class="pill ok">Владелец · ∞</span>';
+  if (u.unlimited) return '<span class="pill ok">∞ Безлимит</span>';
+  if (u.effective_limit === 0) return '<span class="pill bad">0 / день · отключён</span>';
+  if (u.is_default) return `<span class="pill">${fmtNum(u.effective_limit)} / день · стандарт</span>`;
+  return `<span class="pill acc">${fmtNum(u.effective_limit)} / день</span>`;
+}
+function renderAdminUsersList() {
+  if (adminUsers.loading && !adminUsers.loaded) return '<div class="card center"><p class="muted small">Загружаю список пользователей…</p></div>';
+  if (adminUsers.error) return `<div class="card center"><p class="small">${esc(adminUsers.error)}</p><button class="btn small" data-act="admin-users-reload">Повторить</button></div>`;
+  const q = adminUsers.q.trim().toLowerCase();
+  const rows = adminUsers.list.filter(u => {
+    if (adminUsers.filter === 'gemini' && !u.used_gemini) return false;
+    if (q && !(u.email.toLowerCase().includes(q) || (u.name || '').toLowerCase().includes(q) || (u.note || '').toLowerCase().includes(q))) return false;
+    return true;
+  });
+  if (!rows.length) return `<div class="card center"><p class="muted small">${adminUsers.filter === 'gemini' ? 'Пока никто из отфильтрованных не пользовался Gemini.' : 'Пользователи не найдены.'}</p></div>`;
+  return rows.map(u => {
+    const ini = (u.name || u.email || '?').trim().charAt(0).toUpperCase();
+    const ratio = !u.unlimited && u.effective_limit > 0 ? Math.min(1, u.used_today / u.effective_limit) : 0;
+    const full = !u.unlimited && u.effective_limit !== null && u.used_today >= u.effective_limit;
+    const limText = u.unlimited ? `${fmtNum(u.used_today)} / ∞` : `${fmtNum(u.used_today)} / ${fmtNum(u.effective_limit)}`;
+    return `<div class="card user-card">
+      <div class="user-head">
+        <div class="user-av">${esc(ini)}</div>
+        <div class="grow">
+          <div class="user-name">${esc(u.name || 'Без имени')}</div>
+          <div class="user-email">${esc(u.email)}</div>
+          ${u.note ? `<div class="small muted">${esc(u.note)}</div>` : ''}
+        </div>
+        ${userLimitBadge(u)}
+      </div>
+      ${!u.unlimited && u.effective_limit > 0 ? `<div class="user-bar"><div class="user-bar-fill ${full ? 'full' : ''}" style="width:${Math.round(ratio * 100)}%"></div></div>` : ''}
+      <div class="user-meta">
+        <span>Сегодня: <b>${limText}</b></span>
+        <span>Всего запросов: <b>${fmtNum(u.used_total)}</b></span>
+        ${u.chats_count ? `<span>Чатов: <b>${u.chats_count}</b></span>` : ''}
+        ${u.letters_count ? `<span>Писем ИИ: <b>${u.letters_count}</b></span>` : ''}
+        ${u.last_ai_at ? `<span>Активность: ${esc(u.last_ai_at)}</span>` : '<span class="muted">Ещё не писал ИИ</span>'}
+      </div>
+      ${!u.owner ? `<div class="row gap wrap">
+        <button class="btn small primary" data-act="admin-limit-modal" data-id="${u.id}">Изменить лимит</button>
+        ${!u.unlimited ? `<button class="btn small" data-act="admin-quick-limit" data-id="${u.id}" data-mode="unlimited">∞ Безлимит</button>` : ''}
+        ${u.used_today > 0 ? `<button class="btn small" data-act="admin-reset-usage" data-id="${u.id}">Сбросить сегодня</button>` : ''}
+      </div>` : ''}
+    </div>`;
+  }).join('');
+}
+function usersAdminView() {
+  const nonOwners = adminUsers.list.filter(u => !u.owner);
+  const geminiUsers = adminUsers.list.filter(u => u.used_gemini);
+  const customCount = nonOwners.filter(u => u.unlimited || !u.is_default).length;
+  return `<header class="top">
+      <div class="row gap">
+        <button class="icon-btn" data-act="settings-back" aria-label="Назад">${icon('back')}</button>
+        <h1 class="grow">Пользователи</h1>
+        <button class="icon-btn" data-act="admin-users-reload" aria-label="Обновить">${icon('refresh')}</button>
+      </div>
+    </header>
+    <div class="stats3">
+      <div class="stat"><div class="big">${adminUsers.list.length}</div><div class="muted small">всего</div></div>
+      <div class="stat"><div class="big">${geminiUsers.length}</div><div class="muted small">с Gemini</div></div>
+      <div class="stat"><div class="big">${customCount}</div><div class="muted small">свой лимит</div></div>
+    </div>
+    <div class="card slim">
+      <input type="search" id="admin-users-q" value="${esc(adminUsers.q)}" placeholder="Поиск по имени, почте или заметке…">
+      <div class="seg">
+        <button class="${adminUsers.filter === 'all' ? 'on' : ''}" data-act="admin-users-filter" data-f="all">Все (${adminUsers.list.length})</button>
+        <button class="${adminUsers.filter === 'gemini' ? 'on' : ''}" data-act="admin-users-filter" data-f="gemini">Используют Gemini (${geminiUsers.length})</button>
+      </div>
+      <div class="small muted">По умолчанию у новых пользователей <b>${adminUsers.defaultLimit}</b> запросов в день. Здесь можно выдать безлимит (∞) или любой дневной лимит — от десятков до десятков тысяч.</div>
+    </div>
+    <div id="admin-users-list">${renderAdminUsersList()}</div>`;
+}
+async function loadAdminUsers(force = false) {
+  if (!isOwner() || (adminUsers.loading && !force)) return;
+  adminUsers.loading = true; adminUsers.error = '';
+  if (ui.tab === 'settings' && ui.settingsSub === 'users') render();
+  const r = await aiCall({ action: 'admin_users' });
+  adminUsers.loading = false;
+  if (r.ok && Array.isArray(r.users)) {
+    adminUsers.list = r.users;
+    adminUsers.defaultLimit = r.default_limit ?? 10;
+    adminUsers.loaded = true;
+    adminUsers.error = '';
+  } else {
+    adminUsers.error = r.error === 'forbidden' ? 'Доступ только для владельца.' : 'Не удалось загрузить список пользователей.';
+  }
+  if (ui.tab === 'settings' && ui.settingsSub === 'users') render();
+}
+function openLimitModal(u) {
+  const def = adminUsers.defaultLimit || 10;
+  const curNum = u.unlimited ? '' : String(u.effective_limit ?? def);
+  const presetBtn = (val, label, cls = '') => {
+    const on = val === 'inf' ? u.unlimited : (!u.unlimited && Number(u.effective_limit) === Number(val));
+    return `<button type="button" class="preset-btn ${cls} ${on ? 'on' : ''}" data-act="admin-preset-limit" data-v="${val}">${label}</button>`;
+  };
+  modal('Лимит Gemini', `
+    <div class="small"><b>${esc(u.name || 'Без имени')}</b> · <span class="muted">${esc(u.email)}</span><br><span class="muted">Сегодня использовано: ${fmtNum(u.used_today)} · Всего: ${fmtNum(u.used_total)}</span></div>
+    <div class="preset-sec">
+      <div class="preset-lbl">Без ограничений</div>
+      <div class="preset-row">${presetBtn('inf', '∞ Бесконечный лимит', 'inf')}${presetBtn(0, '0 (отключить)', 'zero')}</div>
+      <div class="preset-lbl">Десятки в день</div>
+      <div class="preset-row">${[10, 20, 30, 50, 80].map(n => presetBtn(n, n === def ? `${n} (стандарт)` : String(n))).join('')}</div>
+      <div class="preset-lbl">Сотни в день</div>
+      <div class="preset-row">${[100, 200, 300, 500, 800].map(n => presetBtn(n, fmtNum(n))).join('')}</div>
+      <div class="preset-lbl">Тысячи в день</div>
+      <div class="preset-row">${[1000, 2000, 5000, 10000, 50000].map(n => presetBtn(n, fmtNum(n))).join('')}</div>
+    </div>
+    <label class="chk"><input type="checkbox" name="unlimited" id="lim-unlim" ${u.unlimited ? 'checked' : ''}> ∞ Бесконечный лимит (без ограничений)</label>
+    <label>Своё число запросов в день (0 — отключить, до 1 000 000)<input type="number" name="daily_limit" id="lim-num" min="0" max="1000000" step="1" inputmode="numeric" value="${esc(curNum)}" placeholder="${def}" ${u.unlimited ? 'disabled' : ''}></label>
+    <label>Заметка (видна только тебе)<input name="note" maxlength="200" value="${esc(u.note || '')}" placeholder="Например: друг, одноклассник…"></label>`,
+  async fd => {
+    const isUnlim = !!fd.get('unlimited');
+    const rawNum = String(fd.get('daily_limit') ?? '').trim();
+    const note = String(fd.get('note') || '').trim();
+    let payload;
+    if (isUnlim) payload = { action: 'admin_set_limit', target_user_id: u.id, mode: 'unlimited', note };
+    else if (rawNum === '') payload = { action: 'admin_set_limit', target_user_id: u.id, mode: 'default', note };
+    else {
+      const n = Math.floor(Number(rawNum));
+      if (!Number.isFinite(n) || n < 0 || n > 1000000) return toast('Введи число от 0 до 1 000 000');
+      payload = { action: 'admin_set_limit', target_user_id: u.id, mode: 'custom', daily_limit: n, note };
+    }
+    const r = await aiCall(payload);
+    if (!r.ok) return toast('Не удалось сохранить лимит');
+    closeModal();
+    toast(isUnlim ? 'Выдан бесконечный лимит ∞' : (rawNum === '' ? `Возвращён стандартный лимит (${def}/день)` : `Установлен лимит: ${fmtNum(r.effective_limit)} / день`));
+    loadAdminUsers(true);
+  }, 'Сохранить', `<button type="button" class="btn small" data-act="admin-limit-default" data-id="${u.id}">Стандарт (${def})</button>`);
+}
+
+function openCallModal(c = null) {
+  const row = c || { kind: 'call', time: '18:00', date: ui.date || today(), days: [], active: true, title: '', message: '' };
+  const once = !!row.date || !(row.days && row.days.length);
+  modal(row.id ? 'Звонок ИИ' : 'Новый звонок ИИ', `
+    <label>Формат<select name="kind"><option value="call" ${row.kind !== 'notify' ? 'selected' : ''}>📞 Входящий звонок с мелодией и голосом</option><option value="notify" ${row.kind === 'notify' ? 'selected' : ''}>🔔 Push-уведомление</option></select></label>
+    <label>Заголовок (что на экране)<input name="title" required maxlength="100" value="${esc(row.title)}" placeholder="Пора заниматься IELTS"></label>
+    <label>Что ИИ скажет голосом<textarea name="message" required rows="4" maxlength="800" placeholder="Привет! Время 18:00. Сейчас у тебя по плану IELTS Speaking — отложи телефон и начни с 5 минут.">${esc(row.message)}</textarea></label>
+    <label>Время (Душанбе)<input type="time" name="time" required value="${esc(row.time)}"></label>
+    <label>Повтор<select name="repeat" id="call-repeat"><option value="once" ${once ? 'selected' : ''}>Один раз</option><option value="days" ${!once ? 'selected' : ''}>По дням недели</option></select></label>
+    <label id="call-date" ${once ? '' : 'hidden'}>Дата<input type="date" name="date" value="${esc(row.date || ui.date || today())}"></label>
+    <div id="call-days" ${once ? 'hidden' : ''}><div class="row gap wrap">${[1, 2, 3, 4, 5, 6, 0].map(d => `<label class="chk"><input type="checkbox" name="cd${d}" ${(row.days || []).includes(d) ? 'checked' : ''}> ${DOW_SHORT[d]}</label>`).join('')}</div></div>
+    <label class="chk"><input type="checkbox" name="active" ${row.active !== false ? 'checked' : ''}> Включён</label>`,
+  fd => {
+    const title = String(fd.get('title') || '').trim();
+    const message = String(fd.get('message') || '').trim();
+    const time = String(fd.get('time') || '').trim();
+    if (!title || !message || !time) return toast('Заполни заголовок, речь и время');
+    const next = { ...row, kind: fd.get('kind') === 'notify' ? 'notify' : 'call', title: title.slice(0, 100), message: message.slice(0, 800), time, active: !!fd.get('active'), last_sent_date: null };
+    if (fd.get('repeat') === 'once') { next.date = fd.get('date') || today(); next.days = []; }
+    else { next.date = null; next.days = [0, 1, 2, 3, 4, 5, 6].filter(d => fd.get('cd' + d)); if (!next.days.length) return toast('Выбери хотя бы один день'); }
+    save('ai_calls', next);
+    logUser(row.id ? 'call_edit' : 'call_add', `${next.kind === 'notify' ? 'Уведомление' : 'Звонок'} ИИ «${next.title}» в ${next.time} (${repeatLabel(next)})`);
+    closeModal();
+    toast(pushState.subscribed ? 'Звонок ИИ сохранён 📞' : 'Сохранено! Включи уведомления в Настройках, чтобы звонок пришёл при закрытом приложении');
+  }, 'Сохранить', row.id ? `<button type="button" class="btn danger small" data-act="call-del" data-id="${row.id}">Удалить</button><button type="button" class="btn small" data-act="call-now" data-id="${row.id}">${icon('phoneCall', 'sm')} Проверить</button>` : '');
 }
 
 function blockForm(b = {}) {
@@ -1223,7 +1444,7 @@ document.addEventListener('click', async e => {
         <label id="rem-date" ${once ? '' : 'hidden'}>Дата<input type="date" name="date" value="${esc(r.date || ui.date || today())}"></label>
         <label class="chk"><input type="checkbox" name="active" ${r.active !== false ? 'checked' : ''}> Включено</label>`,
       fd => {
-        const row = { ...r, title: fd.get('title').trim(), time: fd.get('time'), active: !!fd.get('active') };
+        const row = { ...r, title: fd.get('title').trim(), time: fd.get('time'), active: !!fd.get('active'), last_sent_date: null };
         if (fd.get('repeat') === 'once') { row.date = fd.get('date'); row.days = []; }
         else { row.date = null; row.days = [0, 1, 2, 3, 4, 5, 6].filter(d => fd.get('d' + d)); if (!row.days.length) return toast('Выбери дни'); }
         if (!row.title) return;
@@ -1321,6 +1542,65 @@ document.addEventListener('click', async e => {
     case 'install': if (window.__installPrompt) window.__installPrompt.prompt(); else showInstall(); break;
     case 'install-later': lsSet('myday:install-later', Date.now()); closeModal(); break;
     case 'logout': if (confirm('Выйти из аккаунта?')) { $('#app').classList.add('leave'); setTimeout(() => sb.auth.signOut(), 160); } break;
+    // ---- Пункт «Пользователи» и управление лимитами Gemini (владелец) ----
+    case 'settings-users': if (!isOwner()) break; ui.settingsSub = 'users'; render(); window.scrollTo(0, 0); loadAdminUsers(true); break;
+    case 'settings-back': ui.settingsSub = null; render(); window.scrollTo(0, 0); break;
+    case 'admin-users-reload': loadAdminUsers(true); break;
+    case 'admin-users-filter': adminUsers.filter = el.dataset.f || 'all'; render(); break;
+    case 'admin-limit-modal': { const u = adminUsers.list.find(x => x.id === el.dataset.id); if (u) openLimitModal(u); break; }
+    case 'admin-preset-limit': {
+      const v = el.dataset.v; const chk = $('#lim-unlim'); const num = $('#lim-num');
+      if (!chk || !num) break;
+      if (v === 'inf') { chk.checked = true; num.disabled = true; }
+      else { chk.checked = false; num.disabled = false; num.value = v; }
+      document.querySelectorAll('[data-act="admin-preset-limit"]').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+      break;
+    }
+    case 'admin-limit-default': {
+      const id = el.dataset.id; const note = $('#modal-form [name=note]')?.value || '';
+      const r = await aiCall({ action: 'admin_set_limit', target_user_id: id, mode: 'default', note });
+      if (!r.ok) { toast('Не удалось сбросить лимит'); break; }
+      closeModal(); toast(`Установлен стандартный лимит (${adminUsers.defaultLimit}/день)`); loadAdminUsers(true); break;
+    }
+    case 'admin-quick-limit': {
+      const r = await aiCall({ action: 'admin_set_limit', target_user_id: el.dataset.id, mode: el.dataset.mode || 'unlimited' });
+      if (!r.ok) { toast('Не удалось обновить лимит'); break; }
+      toast('Выдан бесконечный лимит ∞'); loadAdminUsers(true); break;
+    }
+    case 'admin-reset-usage': {
+      const r = await aiCall({ action: 'admin_reset_usage', target_user_id: el.dataset.id });
+      if (!r.ok) { toast('Не удалось сбросить счётчик'); break; }
+      toast('Счётчик за сегодня обнулён'); loadAdminUsers(true); break;
+    }
+    // ---- Звонки и Web Push ----
+    case 'push-enable': enablePush(); break;
+    case 'push-disable': disablePush(); break;
+    case 'push-test': testServerPush(); break;
+    case 'call-test':
+      startIncomingCall({
+        id: 'test', kind: 'call', title: 'Проверка звонка ИИ', time: hm(nowInTZ().minutes),
+        message: 'Привет! Это твой ИИ-помощник из приложения Мой день. Когда ты попросишь меня позвонить в нужное время, я позвоню вот так и голосом предупрежу тебя о твоих делах и с чего начать прямо сейчас.',
+      }, { manual: true });
+      break;
+    case 'call-new': openCallModal(); break;
+    case 'call-edit': { const c = (store.data.ai_calls || []).find(x => x.id === el.dataset.id); if (c) openCallModal(c); break; }
+    case 'call-del': { const c = (store.data.ai_calls || []).find(x => x.id === el.dataset.id); if (c && confirm(`Удалить звонок «${c.title}»?`)) { remove('ai_calls', c); logUser('call_del', `Удалён звонок ИИ «${c.title}»`); closeModal(); } break; }
+    case 'call-now': {
+      e.stopPropagation();
+      const c = (store.data.ai_calls || []).find(x => x.id === el.dataset.id);
+      if (c) { closeModal(); startIncomingCall(c, { manual: true }); }
+      break;
+    }
+    case 'call-answer': answerCall(); break;
+    case 'call-end': endCall(); break;
+    case 'call-repeat': if (callUI.active) speakCallMessage(callUI.active.message); break;
+    case 'call-snooze': if (callUI.active) snoozeCall(callUI.active, 5); break;
+    case 'call-to-ai': {
+      const msg = callUI.active ? `По звонку «${callUI.active.title}»: ` : '';
+      endCall(); ai.pendingView = 'chat'; goTab('ai');
+      setTimeout(() => { const q = $('#ai-q'); if (q && msg) { q.value = msg; q.focus(); } }, 220);
+      break;
+    }
   }
 });
 
@@ -1329,6 +1609,12 @@ document.addEventListener('change', async e => {
   if (el.dataset.pref) { const st = { ...(profile().settings || {}) }; st.letters = { ...lettersPrefs(), [el.dataset.pref]: el.checked }; save('profiles', { ...profile(), id: store.user.id, settings: st }); toast('Сохранено'); return; }
   if (el.id === 'settings-model') { ai.model = el.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); return; }
   if (el.id === 'rem-repeat') { $('#rem-days').hidden = el.value === 'once'; $('#rem-date').hidden = el.value !== 'once'; return; }
+  if (el.id === 'call-repeat') { $('#call-days').hidden = el.value === 'once'; $('#call-date').hidden = el.value !== 'once'; return; }
+  if (el.id === 'lim-unlim') {
+    const num = $('#lim-num'); if (num) num.disabled = el.checked;
+    document.querySelectorAll('[data-act="admin-preset-limit"]').forEach(b => b.classList.toggle('on', el.checked ? b.dataset.v === 'inf' : (num && b.dataset.v === num.value)));
+    return;
+  }
   if (el.dataset.act === 'check') {
     const { date, key, area, min, m } = el.dataset;
     save('checks', { date, step_key: key, done: el.checked, area: area || null, minutes: Number(min) || 0, mandala: m || null });
@@ -1352,6 +1638,19 @@ document.addEventListener('change', async e => {
   }
 });
 
+document.addEventListener('input', e => {
+  const el = e.target;
+  if (el.id === 'admin-users-q') {
+    adminUsers.q = el.value;
+    const box = $('#admin-users-list'); if (box) box.innerHTML = renderAdminUsersList();
+    return;
+  }
+  if (el.id === 'lim-num') {
+    const v = el.value.trim();
+    document.querySelectorAll('[data-act="admin-preset-limit"]').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  }
+});
+
 document.addEventListener('submit', e => {
   const f = e.target; e.preventDefault();
   const fd = new FormData(f);
@@ -1372,10 +1671,15 @@ document.addEventListener('submit', e => {
 
 document.querySelectorAll('[data-ic]').forEach(el => { el.innerHTML = icon(el.dataset.ic); });
 function goTab(tab) {
-  if (ui.tab === tab) { if (tab === 'ai') { ai.view = ai.pendingView || 'chat'; ai.pendingView = null; if (ai.view === 'memory') loadMemory().then(renderAI); else renderAI(); } else window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  if (ui.tab === tab) {
+    if (tab === 'ai') { ai.view = ai.pendingView || 'chat'; ai.pendingView = null; if (ai.view === 'memory') loadMemory().then(renderAI); else renderAI(); }
+    else if (tab === 'settings' && ui.settingsSub) { ui.settingsSub = null; render(); window.scrollTo(0, 0); }
+    else window.scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
   document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === tab); b.classList.remove('active-m'); });
   const app = $('#app'); app.classList.add('leave');
-  setTimeout(() => { ui.tab = tab; if (tab === 'today') ui.date = null; ui.resetScroll = true; render(); app.classList.remove('leave'); }, 90);
+  setTimeout(() => { ui.tab = tab; if (tab === 'today') ui.date = null; if (tab !== 'settings') ui.settingsSub = null; if (tab === 'settings' && ownerRole === null && navigator.onLine) checkOwnerRole(); ui.resetScroll = true; render(); app.classList.remove('leave'); }, 90);
   if (Date.now() - (store.pulledAt || 0) > 15000) setTimeout(() => pull(), 400); // свежие данные (например, изменённые помощником)
 }
 document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => goTab(b.dataset.tab)));
@@ -1406,7 +1710,7 @@ const ai = {
   // при каждом новом входе в приложение — новый чат (прошлые остаются в «Мои чаты»); при перезагрузке страницы во время работы чат сохраняется
   chatId: (() => { try { return sessionStorage.getItem('myday:ai-chat') || null; } catch { return null; } })(), model: lsGet('myday:ai-model', 'auto'),
 };
-const AI_CHIPS = ['Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Добавь напоминание пить воду каждые 2 часа днём', 'Как прошла моя неделя?', 'Запомни: я работаю по субботам'];
+const AI_CHIPS = ['Позвони мне в 19:00 и предупреди о делах', 'Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Как прошла моя неделя?', 'Запомни: я работаю по субботам'];
 async function aiCall(body) {
   const { data } = await sb.auth.getSession();
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 90000);
@@ -1459,6 +1763,7 @@ function aiContext() {
     if (p.top.length) out.push('  Главные задачи: ' + p.top.map(x => `[${ref(d, x)}] ${x.t}`).join('; '));
     if (p.carried.length) out.push('  Перенесено с прошлых дней: ' + p.carried.map(x => `[${ref(d, x)}] ${x.t.slice(0, 80)}`).join('; '));
     p.rems.forEach(r => out.push(`  Напоминание [${ref(d, r)}] ${r.t} (id ${r.rem.id})`));
+    callsFor(d).forEach(c => out.push(`  ${c.kind === 'notify' ? 'Уведомление' : 'Звонок'} ИИ ${c.time}: «${c.title}» — ${c.message.slice(0, 120)} (id ${c.id})`));
     p.items.forEach(i => { const done = i.steps.filter(x => isDone(d, x.key)).length; out.push(`  ${i.block.start_time}–${i.block.end_time} ${i.title}${i.block.task ? ` [дело id ${i.block.task.id}]` : ` [блок id ${i.block.id}]`} (${done}/${i.steps.length})${i.steps.length ? ': ' + i.steps.slice(0, 12).map(x => `[${ref(d, x)}] ${x.t.slice(0, 90)}`).join('; ') : ''}`); });
     out.push(`  Выполнено: ${Math.round(p.ratio * 100)}%`);
   }
@@ -1484,8 +1789,8 @@ function setChat(id) { if (id !== ai.chatId) ai.anchor = null; ai.chatId = id; t
 async function openAI(view) {
   ai.open = true; ai.view = view || ai.pendingView || 'chat'; ai.pendingView = null; renderAI();
   if (navigator.onLine && store.user) {
-    const [st] = await Promise.all([ai.loaded && ai.status ? Promise.resolve(ai.status) : aiCall({ action: 'status' }), loadChats()]);
-    ai.status = st;
+    const [st] = await Promise.all([aiCall({ action: 'status' }), loadChats()]);
+    if (st && st.ok) { ai.status = st; if (st.owner) ownerRole = 'owner'; }
     // старые разговоры не открываем сами: каждый вход — новый чат, прошлые — во вкладке «Мои чаты»
     await Promise.all([ai.chatId ? loadMessages() : Promise.resolve(), loadMemory()]);
     ai.loaded = true; if (ai.open) renderAI();
@@ -1495,8 +1800,9 @@ function closeAI() { ai.open = false; if (ai.rec) { try { ai.rec.stop(); } catch
 function aiLimitText() {
   const s = ai.status; if (!s) return '';
   const who = store.user?.email ? ` · ${store.user.email}` : '';
-  if (s.owner) return '∞ без лимита' + who;
-  if (s.limit != null) return `осталось ${Math.max(0, s.limit - (s.used || 0))} из ${s.limit} сегодня${who}`;
+  if (s.owner || s.unlimited || s.limit === null) return '∞ без лимита' + who;
+  if (s.limit === 0) return 'доступ ограничен владельцем' + who;
+  if (s.limit != null) return `осталось ${fmtNum(Math.max(0, s.limit - (s.used || 0)))} из ${fmtNum(s.limit)} сегодня${who}`;
   return '';
 }
 const shortDate = iso => { const d = new Date(iso); const t = today(); const ds = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(d);
@@ -1673,8 +1979,9 @@ async function sendAI(text) {
   const ctxText = aiContext();
   const r = await aiCall({ message: text, files, context: ctxText, steps: aiSteps, chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model });
   ai.busy = false;
-  if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, used: r.used, limit: r.limit };
-  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: `На сегодня лимит запросов исчерпан (${r.limit}). Завтра снова буду рад помочь 🙂`, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.', files: `Не получилось прочитать файл${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй другой формат (фото, PDF, текст).` }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
+  if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, unlimited: !!r.unlimited, used: r.used, limit: r.limit };
+  const limitErr = r.limit === 0 ? 'Доступ к ИИ временно ограничен владельцем приложения.' : `На сегодня лимит запросов исчерпан (${fmtNum(r.limit)}). Завтра снова буду рад помочь 🙂`;
+  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: limitErr, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.', files: `Не получилось прочитать файл${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй другой формат (фото, PDF, текст).` }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
   ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model });
   if (r.chat_id && r.chat_id !== ai.chatId) setChat(r.chat_id);
   ai.anchor = err ? null : ai.msgs.length - 2; // индекс вопроса, после него — ответ
@@ -1842,12 +2149,358 @@ setInterval(checkLetters, 30000);
 setInterval(() => checkWeekly(), 10 * 60000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(checkLetters, 800); });
 
-// ---------- Уведомления ----------
+// ---------- Уведомления, Web Push и звонки ИИ ----------
+async function pushCall(body) {
+  const { data } = await sb.auth.getSession();
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/push`, {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY, Authorization: `Bearer ${data.session?.access_token}` },
+      body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, ...j };
+  } catch (e) { return { ok: false, error: e.name === 'AbortError' ? 'timeout' : 'net' }; }
+  finally { clearTimeout(timer); }
+}
+function urlBase64ToUint8Array(base64String) {
+  const pad = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const raw = atob((base64String + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function bufToB64u(buf) {
+  const u8 = new Uint8Array(buf); let s = '';
+  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function savePushSub(sub) {
+  if (!store.user || !sub) return false;
+  const p256dh = sub.getKey ? sub.getKey('p256dh') : null;
+  const auth = sub.getKey ? sub.getKey('auth') : null;
+  if (!p256dh || !auth) return false;
+  const row = {
+    user_id: store.user.id,
+    endpoint: sub.endpoint,
+    p256dh: bufToB64u(p256dh),
+    auth: bufToB64u(auth),
+    device: navigator.userAgent.slice(0, 140),
+    updated_at: new Date().toISOString(),
+  };
+  const { error } = await sb.from('push_subscriptions').upsert(row, { onConflict: 'user_id,endpoint' });
+  return !error;
+}
+async function syncPushStatus() {
+  if (!pushState.supported || !store.user) { pushState.subscribed = false; return; }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub && Notification.permission === 'granted') {
+      pushState.subscribed = true; pushState.endpoint = sub.endpoint;
+      await savePushSub(sub);
+    } else {
+      pushState.subscribed = false; pushState.endpoint = null;
+    }
+  } catch { pushState.subscribed = false; }
+  if (ui.tab === 'settings') render();
+}
+async function enablePush() {
+  if (!pushState.supported) return toast('Этот браузер не поддерживает фоновые уведомления');
+  if (isIOS() && !isStandalone()) return toast('На iPhone сначала добавь сайт на экран «Домой» через «Поделиться»');
+  if (pushState.busy) return;
+  pushState.busy = true; if (ui.tab === 'settings') render();
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { toast('Разреши уведомления в настройках браузера'); return; }
+    const vap = await pushCall({ action: 'vapid' });
+    if (!vap.ok || !vap.publicKey) { toast('Сервер уведомлений сейчас недоступен'); return; }
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    const appKey = urlBase64ToUint8Array(vap.publicKey);
+    if (sub) {
+      // Если VAPID-ключ сменился — переподписываемся с новым
+      const curKey = sub.options?.applicationServerKey ? bufToB64u(sub.options.applicationServerKey) : null;
+      if (curKey && curKey !== vap.publicKey) { await sub.unsubscribe().catch(() => {}); sub = null; }
+    }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
+    const saved = await savePushSub(sub);
+    if (!saved) { toast('Не удалось сохранить подписку — проверь интернет'); return; }
+    pushState.subscribed = true; pushState.endpoint = sub.endpoint;
+    toast('Готово! Звонки ИИ и уведомления включены 🔔');
+  } catch (e) {
+    console.warn('enablePush', e);
+    toast('Не удалось включить уведомления: ' + String(e?.message || e).slice(0, 80));
+  } finally {
+    pushState.busy = false; if (ui.tab === 'settings') render();
+  }
+}
+async function disablePush() {
+  if (pushState.busy) return;
+  pushState.busy = true; if (ui.tab === 'settings') render();
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      if (store.user) await sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint);
+      await sub.unsubscribe().catch(() => {});
+    }
+    pushState.subscribed = false; pushState.endpoint = null;
+    toast('Фоновые уведомления на этом устройстве отключены');
+  } catch { toast('Не удалось отключить уведомления'); }
+  finally { pushState.busy = false; if (ui.tab === 'settings') render(); }
+}
+async function testServerPush() {
+  if (pushState.busy) return;
+  pushState.busy = true; if (ui.tab === 'settings') render();
+  const r = await pushCall({ action: 'test', kind: 'call' });
+  pushState.busy = false;
+  if (r.ok && r.sent > 0) toast('Тестовый push отправлен! Проверь уведомление на телефоне 📞');
+  else if (r.error === 'no_sub') { pushState.subscribed = false; toast('Подписка не найдена — включи уведомления заново'); }
+  else toast('Не удалось отправить тестовый push. Попробуй переподключить уведомления.');
+  if (ui.tab === 'settings') render();
+}
+
+// ---------- Экран входящего звонка ИИ (рингтон + голос TTS) ----------
+const callUI = {
+  active: null, // { id, kind, title, message, time, phase: 'ringing'|'talking', sec, speaking }
+  ringTimer: null, secTimer: null, autoEndTimer: null, audioCtx: null,
+  lastHandled: new Map(), // дедупликация, чтобы один звонок не открылся дважды
+};
+function playRingBurst() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!callUI.audioCtx || callUI.audioCtx.state === 'closed') callUI.audioCtx = new AC();
+    const ctx = callUI.audioCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const t0 = ctx.currentTime + 0.02;
+    // Мягкий полифонический перезвон (2 фразы)
+    const notes = [[523.25, 0], [659.25, 0.14], [783.99, 0.28], [659.25, 0.56], [783.99, 0.7], [1046.5, 0.84]];
+    for (const [freq, off] of notes) {
+      const o = ctx.createOscillator(); const g = ctx.createGain();
+      o.type = 'sine'; o.frequency.setValueAtTime(freq, t0 + off);
+      g.gain.setValueAtTime(0.001, t0 + off);
+      g.gain.linearRampToValueAtTime(0.18, t0 + off + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + off + 0.34);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(t0 + off); o.stop(t0 + off + 0.36);
+    }
+  } catch { /* автовоспроизведение может ждать касания */ }
+  try { navigator.vibrate?.([350, 150, 350, 1400]); } catch { /* */ }
+}
+function startRingtone() {
+  stopRingtone();
+  playRingBurst();
+  callUI.ringTimer = setInterval(playRingBurst, 2600);
+}
+function stopRingtone() {
+  if (callUI.ringTimer) { clearInterval(callUI.ringTimer); callUI.ringTimer = null; }
+  try { navigator.vibrate?.(0); } catch { /* */ }
+}
+function cleanSpeechText(txt) {
+  return String(txt || '').replace(/[*#_`~>]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function pickRuVoice() {
+  const synth = window.speechSynthesis; if (!synth) return null;
+  const voices = synth.getVoices() || [];
+  const ru = voices.filter(v => /^ru\b/i.test(v.lang));
+  if (!ru.length) return null;
+  return ru.find(v => /google|yandex|milena|katya|irina|elena|pavel|natural|premium/i.test(v.name)) || ru[0];
+}
+function speakCallMessage(rawText) {
+  const synth = window.speechSynthesis;
+  const text = cleanSpeechText(rawText);
+  if (!synth || !text) return;
+  try { synth.cancel(); } catch { /* */ }
+  // Разбиваем длинный текст на фразы, чтобы Android Chrome не обрывал озвучку после 15 секунд
+  const chunks = (text.match(/[^.!?\n]+[.!?]?/g) || [text]).map(s => s.trim()).filter(Boolean);
+  const run = () => {
+    const voice = pickRuVoice();
+    let idx = 0;
+    const next = () => {
+      if (!callUI.active || callUI.active.phase !== 'talking') return;
+      if (idx >= chunks.length) {
+        callUI.active.speaking = false; renderCallOverlay(); return;
+      }
+      const u = new SpeechSynthesisUtterance(chunks[idx++]);
+      u.lang = voice?.lang || 'ru-RU';
+      if (voice) u.voice = voice;
+      u.rate = 1.02; u.pitch = 1.0;
+      u.onstart = () => { if (callUI.active) { callUI.active.speaking = true; renderCallOverlay(); } };
+      u.onend = () => next();
+      u.onerror = () => { if (callUI.active) { callUI.active.speaking = false; renderCallOverlay(); } };
+      synth.speak(u);
+    };
+    callUI.active.speaking = true; renderCallOverlay();
+    next();
+  };
+  if (synth.getVoices().length) run();
+  else {
+    let started = false;
+    const once = () => { if (started) return; started = true; synth.removeEventListener?.('voiceschanged', once); run(); };
+    synth.addEventListener?.('voiceschanged', once);
+    setTimeout(once, 250);
+  }
+}
+function renderCallOverlay() {
+  const box = $('#call-overlay'); if (!box) return;
+  const c = callUI.active;
+  if (!c) { box.hidden = true; box.className = 'call-overlay'; box.innerHTML = ''; return; }
+  const isRing = c.phase === 'ringing';
+  const mm = String(Math.floor((c.sec || 0) / 60)).padStart(2, '0');
+  const ss = String((c.sec || 0) % 60).padStart(2, '0');
+  box.hidden = false;
+  box.className = `call-overlay ${c.phase}`;
+  box.innerHTML = `
+    <div class="call-top">
+      <div class="call-kicker">${icon('sparkles', 'sm')} ${isRing ? 'Входящий звонок · ИИ-помощник' : 'На связи · ИИ-помощник'}</div>
+      <div class="call-title">${esc(c.title || 'Звонок помощника')}</div>
+      <div class="call-sub">${isRing ? (c.time ? `Запланировано на ${esc(c.time)}` : 'Нажми «Ответить», чтобы послушать') : `${mm}:${ss}${c.speaking ? ' · говорит…' : ''}`}</div>
+    </div>
+    <div class="call-center">
+      <div class="call-avatar-wrap">
+        <span class="call-ring r1"></span><span class="call-ring r2"></span><span class="call-ring r3"></span>
+        <div class="call-avatar">${icon(isRing ? 'phoneCall' : 'volume')}</div>
+      </div>
+      ${isRing ? '' : `<div class="call-wave ${c.speaking ? 'on' : ''}"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+      <div class="call-speech">${esc(c.message || c.title)}</div>`}
+    </div>
+    <div class="call-actions">
+      ${isRing ? `
+        <div class="call-act-col"><button class="call-btn end" data-act="call-end" aria-label="Сбросить">${icon('phoneOff')}</button><span>Сбросить</span></div>
+        <div class="call-act-col"><button class="call-btn sec" data-act="call-snooze" aria-label="Через 5 минут">${icon('timer')}</button><span>Через 5 мин</span></div>
+        <div class="call-act-col"><button class="call-btn ans" data-act="call-answer" aria-label="Ответить">${icon('phoneCall')}</button><span>Ответить</span></div>
+      ` : `
+        <div class="call-act-col"><button class="call-btn sec" data-act="call-repeat" aria-label="Повторить">${icon('volume')}</button><span>Повторить</span></div>
+        <div class="call-act-col"><button class="call-btn end" data-act="call-end" aria-label="Завершить">${icon('phoneOff')}</button><span>Завершить</span></div>
+        <div class="call-act-col"><button class="call-btn sec" data-act="call-to-ai" aria-label="Открыть чат">${icon('chats')}</button><span>В чат</span></div>
+      `}
+    </div>`;
+}
+function startIncomingCall(call, opt = {}) {
+  if (!call) return;
+  const key = `${call.id || call.title}|${call.time || ''}`;
+  const prevAt = callUI.lastHandled.get(key) || 0;
+  if (!opt.manual && call.id !== 'test' && Date.now() - prevAt < 120000) return;
+  callUI.lastHandled.set(key, Date.now());
+  endCall();
+  callUI.active = {
+    id: call.id || 'temp',
+    kind: call.kind || 'call',
+    title: call.title || call.call_title || 'Звонок помощника',
+    message: call.message || call.speech || call.body || call.title || 'Пора переходить к делам!',
+    time: call.time || hm(nowInTZ().minutes),
+    phase: 'ringing',
+    sec: 0,
+    speaking: false,
+  };
+  if (opt.autoAnswer) {
+    answerCall();
+  } else {
+    renderCallOverlay();
+    startRingtone();
+    callUI.autoEndTimer = setTimeout(() => { if (callUI.active?.phase === 'ringing') endCall(); }, 90000);
+  }
+}
+function answerCall() {
+  if (!callUI.active) return;
+  stopRingtone();
+  if (callUI.autoEndTimer) { clearTimeout(callUI.autoEndTimer); callUI.autoEndTimer = null; }
+  callUI.active.phase = 'talking';
+  callUI.active.sec = 0;
+  renderCallOverlay();
+  if (callUI.secTimer) clearInterval(callUI.secTimer);
+  callUI.secTimer = setInterval(() => {
+    if (!callUI.active) return;
+    callUI.active.sec++;
+    const sub = $('#call-overlay .call-sub');
+    if (sub) {
+      const mm = String(Math.floor(callUI.active.sec / 60)).padStart(2, '0');
+      const ss = String(callUI.active.sec % 60).padStart(2, '0');
+      sub.textContent = `${mm}:${ss}${callUI.active.speaking ? ' · говорит…' : ''}`;
+    }
+  }, 1000);
+  if (store.user && /^[0-9a-f-]{36}$/i.test(String(callUI.active.id || ''))) {
+    sb.from('ai_calls').update({ last_answered_at: new Date().toISOString() }).eq('id', callUI.active.id).then(() => {});
+  }
+  speakCallMessage(callUI.active.message);
+}
+function snoozeCall(call, mins = 5) {
+  const c = { title: call.title, message: call.message, kind: call.kind || 'call' };
+  endCall();
+  const now = nowInTZ();
+  const nextM = now.minutes + mins;
+  const date = nextM >= 1440 ? addDays(now.date, 1) : now.date;
+  const time = hm(nextM % 1440);
+  if (store.user && call.id !== 'test') {
+    save('ai_calls', { kind: c.kind, title: c.title, message: c.message, time, date, days: [], active: true, last_sent_date: null });
+    toast(`Хорошо, перезвоню через ${mins} мин (в ${time}) 📞`);
+  } else {
+    toast(`Тестовый звонок повторится через ${mins} мин`);
+    setTimeout(() => startIncomingCall({ ...c, id: 'test', time }, { manual: true }), mins * 60000);
+  }
+}
+function endCall() {
+  stopRingtone();
+  if (callUI.secTimer) { clearInterval(callUI.secTimer); callUI.secTimer = null; }
+  if (callUI.autoEndTimer) { clearTimeout(callUI.autoEndTimer); callUI.autoEndTimer = null; }
+  try { window.speechSynthesis?.cancel(); } catch { /* */ }
+  callUI.active = null;
+  renderCallOverlay();
+}
+// Если браузер заблокировал автозапуск рингтона, первое касание экрана звонка сразу разблокирует звук
+$('#call-overlay')?.addEventListener('pointerdown', () => {
+  if (callUI.active?.phase === 'ringing' && callUI.audioCtx?.state === 'suspended') callUI.audioCtx.resume().catch(() => {});
+}, { passive: true });
+
+async function openCallById(id, opt = {}) {
+  if (!id) return;
+  if (id === 'test') {
+    startIncomingCall({
+      id: 'test', kind: 'call', title: 'Проверка связи', time: hm(nowInTZ().minutes),
+      message: 'Привет! Это твой ИИ-помощник из приложения Мой день. Звонки и уведомления настроены и работают отлично! Когда ты попросишь меня позвонить, я предупрежу тебя о делах точно вовремя.',
+    }, { ...opt, manual: true });
+    return;
+  }
+  const fired = lsGet('myday:calls-fired', {});
+  fired[`${today()}|${id}`] = 1;
+  lsSet('myday:calls-fired', fired);
+  let c = (store.data.ai_calls || []).find(x => x.id === id);
+  if (!c && store.user && navigator.onLine) {
+    const r = await sb.from('ai_calls').select('*').eq('id', id).maybeSingle();
+    if (r.data) c = r.data;
+  }
+  if (c) startIncomingCall(c, opt);
+  else if (opt.fallback) startIncomingCall(opt.fallback, opt);
+}
+
+async function handleCallQueryParams() {
+  const sp = new URLSearchParams(location.search);
+  const callId = sp.get('call');
+  const snoozeId = sp.get('snooze');
+  if (!callId && !snoozeId) return;
+  const autoAnswer = sp.get('answer') === '1' || sp.get('notify') === '1';
+  try { history.replaceState(null, '', location.pathname + location.hash); } catch { /* */ }
+  if (snoozeId) {
+    let c = (store.data.ai_calls || []).find(x => x.id === snoozeId);
+    if (!c && store.user && navigator.onLine) {
+      const r = await sb.from('ai_calls').select('*').eq('id', snoozeId).maybeSingle();
+      if (r.data) c = r.data;
+    }
+    if (c) snoozeCall(c, 5);
+    return;
+  }
+  if (callId) await openCallById(callId, { autoAnswer });
+}
+
 async function askNotify(force) {
   if (!('Notification' in window)) { if (force) toast('Этот браузер не поддерживает уведомления'); return; }
   if (Notification.permission === 'default' || force) {
     const p = await Notification.requestPermission();
-    if (p !== 'granted' && force) toast('Уведомления запрещены — разреши их в настройках браузера');
+    if (p === 'granted' && pushState.supported && !pushState.subscribed) enablePush();
+    else if (p !== 'granted' && force) toast('Уведомления запрещены — разреши их в настройках браузера');
     render();
   }
 }
@@ -1866,12 +2519,43 @@ function checkReminders() {
   const fired = lsGet('myday:fired', {});
   for (const r of remindersFor(now.date)) {
     const k = `${now.date}|${r.id}`; const m = toMin(r.time);
-    if (!fired[k] && now.minutes >= m && now.minutes - m <= 10) { fired[k] = 1; notify(r.title, `Напоминание · ${r.time}`); }
+    if (!fired[k] && r.last_sent_date !== now.date && now.minutes >= m && now.minutes - m <= 10) {
+      fired[k] = 1;
+      save('reminders', { ...r, last_sent_date: now.date });
+      notify(r.title, `Напоминание · ${r.time}`);
+    }
   }
   for (const k of Object.keys(fired)) if (k.slice(0, 10) < addDays(now.date, -2)) delete fired[k];
   lsSet('myday:fired', fired);
 }
+function checkAiCalls() {
+  if (!store.user) return;
+  const now = nowInTZ();
+  const fired = lsGet('myday:calls-fired', {});
+  for (const c of callsFor(now.date)) {
+    const k = `${now.date}|${c.id}`; const m = toMin(c.time);
+    if (!fired[k] && c.last_sent_date !== now.date && now.minutes >= m && now.minutes - m <= 10) {
+      fired[k] = 1;
+      save('ai_calls', { ...c, last_sent_date: now.date });
+      if (c.kind === 'notify') notify(c.title, c.message);
+      else startIncomingCall(c);
+      break;
+    }
+  }
+  for (const k of Object.keys(fired)) if (k.slice(0, 10) < addDays(now.date, -2)) delete fired[k];
+  lsSet('myday:calls-fired', fired);
+}
 setInterval(checkReminders, 20000);
+setInterval(checkAiCalls, 15000);
+
+async function checkOwnerRole() {
+  if (!store.user) { ownerRole = null; return; }
+  try {
+    const r = await sb.from('app_roles').select('role').eq('user_id', store.user.id).maybeSingle();
+    ownerRole = r.data?.role || null;
+    if (ui.tab === 'settings') render();
+  } catch { /* ignore */ }
+}
 
 function downloadICS(r) {
   const BY = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
@@ -1915,9 +2599,18 @@ async function onAuth(event, session) {
   if (user && store.user?.id !== user.id) {
     await initUser(user);
     const th = profile().theme; if (th) applyTheme(th);
+    checkOwnerRole();
+    syncPushStatus();
+    handleCallQueryParams();
+    setTimeout(checkAiCalls, 1200);
     ensureLetters().finally(() => setTimeout(checkLetters, 3600));
     setTimeout(() => { checkBadges(); checkWeekly(); }, 5000);
-  } else if (!user && store.user) { clearUser(); Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false, fresh: false, open: false }); setChat(null); ui.tab = 'today'; }
+  } else if (!user && store.user) {
+    clearUser(); ownerRole = null; ui.settingsSub = null;
+    Object.assign(adminUsers, { loaded: false, loading: false, error: '', list: [], q: '', filter: 'all' });
+    Object.assign(ai, { msgs: [], chats: [], memory: [], status: null, loaded: false, fresh: false, open: false });
+    endCall(); setChat(null); ui.tab = 'today';
+  }
   render();
 }
 
@@ -1926,7 +2619,7 @@ async function onAuth(event, session) {
   if (!data.session) render();
 })();
 
-// ---------- Автообновление ----------
+// ---------- Автообновление и приём звонков от Service Worker ----------
 // Новый service worker сразу активируется (skipWaiting) — тогда перезагружаем страницу один раз,
 // чтобы показать новую версию без очистки кэша. Проверяем обновления при каждом открытии/возврате.
 if ('serviceWorker' in navigator) {
@@ -1935,7 +2628,20 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || reloading) return;
     reloading = true;
-    const go = () => (ai.busy ? setTimeout(go, 500) : location.reload()); go(); // не перезапускаемся, пока помощник отвечает
+    const go = () => (ai.busy || callUI.active ? setTimeout(go, 500) : location.reload()); go(); // не перезапускаемся во время ответа или звонка
+  });
+  navigator.serviceWorker.addEventListener('message', e => {
+    const m = e.data; if (!m) return;
+    if (m.type === 'incoming_call' && m.data) {
+      const d = m.data;
+      const fallback = { id: d.call_id || 'push', kind: d.type === 'ai_notify' ? 'notify' : 'call', title: d.call_title || d.title || 'Звонок помощника', message: d.speech || d.body || d.title, time: d.time || hm(nowInTZ().minutes) };
+      openCallById(d.call_id, { autoAnswer: !!m.autoAnswer, fallback });
+    } else if (m.type === 'snooze_call' && m.data) {
+      const d = m.data;
+      snoozeCall({ id: d.call_id, title: d.call_title || d.title || 'Звонок помощника', message: d.speech || d.body || '', kind: 'call' }, 5);
+    } else if (m.type === 'push_event' && m.data) {
+      beep(); toast(m.data.title || 'Уведомление');
+    }
   });
   navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(reg => {
     const check = () => reg.update().catch(() => {});

@@ -9,7 +9,7 @@ export const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
 // Первичные ключи для upsert
 const PK = {
   profiles: 'id', schedule_blocks: 'id', checks: 'user_id,date,step_key', journal: 'user_id,date',
-  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id', reminders: 'id', day_overrides: 'user_id,date', day_tasks: 'id', change_log: 'id',
+  mock_tests: 'id', pomodoros: 'id', weekly_reviews: 'user_id,week_start', universities: 'id', skills: 'id', reminders: 'id', ai_calls: 'id', day_overrides: 'user_id,date', day_tasks: 'id', change_log: 'id',
 };
 export const TABLES = Object.keys(PK);
 
@@ -32,7 +32,7 @@ export const store = {
   setStatus(st) { if (this.status === st) return; this.status = st; this.statusListeners.forEach(fn => fn()); },
 };
 
-function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [], day_overrides: [], day_tasks: [], change_log: [] }; }
+function emptyData() { return { profiles: [], schedule_blocks: [], checks: [], journal: [], mock_tests: [], pomodoros: [], weekly_reviews: [], universities: [], skills: [], reminders: [], ai_calls: [], day_overrides: [], day_tasks: [], change_log: [] }; }
 const cacheKey = () => `myday:cache:${store.user.id}`;
 const queueKey = () => `myday:queue:${store.user.id}`;
 const keyOf = (table, row) => PK[table].split(',').map(k => row[k]).join('|');
@@ -41,7 +41,7 @@ function persist() { ls.set(cacheKey(), store.data); ls.set(queueKey(), store.qu
 
 export async function initUser(user) {
   store.user = user;
-  store.data = ls.get(cacheKey(), emptyData());
+  store.data = { ...emptyData(), ...ls.get(cacheKey(), {}) };
   store.queue = ls.get(queueKey(), []);
   store.emit();
   const ok = await pull();
