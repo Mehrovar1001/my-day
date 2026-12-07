@@ -2057,5 +2057,21 @@ body.ai-fullscreen .toast { left: 50% !important; }
 .call-ifthen span { font-size: 10.5px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--call-muted); }
 .call-ifthen b { font-size: 13.5px; font-weight: 700; line-height: 1.35; color: var(--call-ink); }
 
+/* Глазок показать/скрыть пароль */
+.pw-wrap { position: relative; display: flex; align-items: center; width: 100%; }
+.pw-wrap input { padding-right: 44px; }
+.pw-wrap input::-ms-reveal, .pw-wrap input::-ms-clear { display: none; }
+.pw-eye {
+  position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+  width: 34px; height: 34px; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; color: var(--muted); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: color .18s var(--ease), background-color .18s var(--ease), transform .15s var(--ease);
+}
+.pw-eye .ic { width: 18px; height: 18px; }
+.pw-eye:hover { color: var(--text); background: color-mix(in srgb, var(--surface-2) 85%, transparent); }
+.pw-eye[aria-pressed="true"] { color: var(--accent); }
+.pw-eye:active { transform: translateY(-50%) scale(.92); }
+
 
 

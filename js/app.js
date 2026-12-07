@@ -572,6 +572,10 @@ function syncBadge() {
 }
 
 // ---------- Вход ----------
+function pwField(label, name, ac) {
+  return `<label>${label}<span class="pw-wrap"><input type="password" name="${name}" required minlength="6" autocomplete="${ac}"><button type="button" class="pw-eye" data-act="pw-toggle" aria-label="Показать пароль" aria-pressed="false" title="Показать пароль">${icon('eye')}</button></span></label>`;
+}
+
 function authView() {
   const m = ui.authMode;
   return `<div class="auth">
@@ -584,7 +588,7 @@ function authView() {
       <button class="${m === 'signup' ? 'on' : ''}" data-act="auth-mode" data-mode="signup">Регистрация</button></div>` : ''}
     <form id="auth-form" class="form card">
       <label>Email<input type="email" name="email" required autocomplete="email" inputmode="email"></label>
-      ${m !== 'reset' ? `<label>Пароль<input type="password" name="password" required minlength="6" autocomplete="${m === 'signup' ? 'new-password' : 'current-password'}"></label>` : ''}
+      ${m !== 'reset' ? pwField('Пароль', 'password', m === 'signup' ? 'new-password' : 'current-password') : ''}
       <button class="btn primary wide" type="submit">${m === 'login' ? 'Войти' : m === 'signup' ? 'Создать аккаунт' : 'Прислать ссылку'}</button>
       <p id="auth-msg" class="muted small center"></p>
     </form>
@@ -594,7 +598,7 @@ function authView() {
 
 async function onAuthSubmit(form) {
   const f = new FormData(form); const msg = $('#auth-msg'); const email = f.get('email'), password = f.get('password');
-  const btn = form.querySelector('button'); btn.disabled = true; msg.textContent = '…';
+  const btn = form.querySelector('button[type="submit"]'); btn.disabled = true; msg.textContent = '…';
   try {
     const redirect = location.origin + location.pathname;
     if (ui.authMode === 'login') {
@@ -1784,6 +1788,17 @@ document.addEventListener('click', async e => {
   if (el.tagName === 'INPUT') return; // чекбоксы — через change
   switch (a) {
     case 'auth-mode': ui.authMode = el.dataset.mode; render(); break;
+    case 'pw-toggle': {
+      const inp = el.closest('.pw-wrap')?.querySelector('input');
+      if (!inp) break;
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      el.setAttribute('aria-pressed', String(show));
+      el.setAttribute('aria-label', show ? 'Скрыть пароль' : 'Показать пароль');
+      el.title = show ? 'Скрыть пароль' : 'Показать пароль';
+      el.innerHTML = icon(show ? 'eyeOff' : 'eye');
+      break;
+    }
     case 'toggle-block': {
       const k = el.dataset.key;
       if (el.dataset.cur) { ui.open.has(k + '|closed') ? ui.open.delete(k + '|closed') : ui.open.add(k + '|closed'); }
@@ -3824,7 +3839,7 @@ document.addEventListener('visibilitychange', () => {
 sb.auth.onAuthStateChange((event, session) => { setTimeout(() => onAuth(event, session), 0); });
 async function onAuth(event, session) {
   if (event === 'PASSWORD_RECOVERY') {
-    setTimeout(() => modal('Новый пароль', '<label>Новый пароль<input type="password" name="pw" minlength="6" required autocomplete="new-password"></label>', async fd => {
+    setTimeout(() => modal('Новый пароль', pwField('Новый пароль', 'pw', 'new-password'), async fd => {
       const { error } = await sb.auth.updateUser({ password: fd.get('pw') }); toast(error ? 'Ошибка: ' + error.message : 'Пароль изменён'); if (!error) closeModal();
     }), 300);
   }
