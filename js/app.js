@@ -1983,8 +1983,28 @@ document.addEventListener('click', async e => {
     case 'ai-attach': $('#ai-file')?.click(); break;
     case 'ai-unattach': { const i = ai.att.findIndex(x => x.id === el.dataset.id); if (i >= 0) { URL.revokeObjectURL(ai.att[i].url); ai.att.splice(i, 1); } renderAtt(); break; }
     case 'ai-view': ai.view = el.dataset.v; if (ai.view === 'memory') await loadMemory(); if (ai.view === 'chats') await loadChats(); renderAI(); break;
-    case 'ai-new': setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat'; renderAI(); setTimeout(() => $('#ai-q')?.focus(), 50); break;
-    case 'ai-open-chat': setChat(el.dataset.id); ai.view = 'chat'; ai.msgs = []; renderAI(); await loadMessages(); renderAI(); break;
+    case 'ai-new': {
+      if (ai.busy && ai.pending && ai.msgs === ai.pending.msgs) {
+        toast('Подожди пару секунд — помощник ещё отвечает, твой чат сохраняется ⏳');
+        ai.view = 'chat'; renderAI(); break;
+      }
+      setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat'; renderAI(); setTimeout(() => $('#ai-q')?.focus(), 50); break;
+    }
+    case 'ai-open-chat': {
+      const cid = el.dataset.id;
+      if (ai.busy && ai.pending && cid && ai.pending.chatId === cid) {
+        ai.chatId = ai.pending.chatId; ai.msgs = ai.pending.msgs; ai.view = 'chat'; renderAI(); break;
+      }
+      setChat(cid); ai.view = 'chat'; ai.msgs = []; renderAI(); await loadMessages(); renderAI(); break;
+    }
+    case 'ai-back-pending': {
+      if (!ai.pending) { ai.view = 'chat'; renderAI(); break; }
+      ai.chatId = ai.pending.chatId;
+      ai.msgs = ai.pending.msgs;
+      ai.view = 'chat';
+      renderAI();
+      break;
+    }
     case 'ai-pin': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; c.pinned = !c.pinned; await sb.from('ai_chats').update({ pinned: c.pinned }).eq('id', c.id); await loadChats(); renderAI(); toast(c.pinned ? 'Чат закреплён' : 'Чат откреплён'); break; }
     case 'ai-rename': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; const t = prompt('Название чата', c.title); if (t && t.trim()) { await sb.from('ai_chats').update({ title: t.trim().slice(0, 80) }).eq('id', c.id); await loadChats(); renderAI(); } break; }
     case 'ai-del-chat': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c || !confirm(`Удалить чат «${c.title}»? Память помощника останется.`)) break; const fm = await sb.from('ai_messages').select('files').eq('chat_id', c.id).not('files', 'is', null); const paths = (fm.data || []).flatMap(m => (m.files || []).map(f => f.path)); if (paths.length) await sb.storage.from('ai-files').remove(paths); await sb.from('ai_chats').delete().eq('id', c.id); if (ai.chatId === c.id) { setChat(null); ai.msgs = []; } await loadChats(); renderAI(); break; }
@@ -1995,15 +2015,69 @@ document.addEventListener('click', async e => {
       toast(`Активен: ${t.name}`);
       break;
     }
-    case 'ai-teacher-start': {
+    case 'ai-teacher-use': {
       const t = AI_TEACHERS.find(x => x.id === el.dataset.id); if (!t) break;
       saveAiPrefs({ teacher: t.id });
-      setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat';
+      if (ai.pending && ai.busy) { ai.chatId = ai.pending.chatId; ai.msgs = ai.pending.msgs; }
+      ai.view = 'chat';
       renderAI();
-      toast(`Урок с: ${t.name}`);
+      toast(`Учитель: ${t.name} (чат сохранён)`);
       setTimeout(() => $('#ai-q')?.focus(), 50);
       break;
     }
+    case 'ai-teacher-start': {
+      const t = AI_TEACHERS.find(x => x.id === el.dataset.id); if (!t) break;
+      saveAiPrefs({ teacher: t.id });
+      if (ai.busy && ai.pending) {
+        ai.chatId = ai.pending.chatId; ai.msgs = ai.pending.msgs; ai.view = 'chat';
+        renderAI();
+        toast(`Учитель переключён на ${t.short} — текущий ответ сохраняется ⏳`);
+        break;
+      }
+      setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat';
+      renderAI();
+      toast(`Новый урок: ${t.name}`);
+      setTimeout(() => $('#ai-q')?.focus(), 50);
+      break;
+    }
+    case 'ai-retry': {
+      if (ai.busy) break;
+      const idx = Number(el.dataset.idx);
+      const m = ai.msgs[idx];
+      if (!m?.retry) break;
+      const info = m.retry;
+      ai.msgs.splice(idx, 1);
+      sendAI(info.text, { retry: info.savedOnServer, retryFiles: info.files, retryChatId: info.chatId, skipUserPush: true });
+      break;
+    }
+    case 'ai-retry-last': {
+      if (ai.busy) break;
+      const last = ai.msgs[ai.msgs.length - 1];
+      if (!last || last.role !== 'user') break;
+      sendAI(last.content || '', { retry: !!ai.chatId, retryFiles: last.files || [], retryChatId: ai.chatId, skipUserPush: true });
+      break;
+    }
+    case 'ai-recover-send': {
+      const inf = getInflightBackup();
+      if (!inf?.text || ai.busy) break;
+      clearInflightBackup();
+      if (inf.chatId && inf.chatId !== ai.chatId) { setChat(inf.chatId); ai.msgs = []; await loadMessages(); }
+      const last = ai.msgs[ai.msgs.length - 1];
+      const alreadyThere = !!(last && last.role === 'user' && (last.content || '').trim() === inf.text.trim());
+      sendAI(inf.text, alreadyThere ? { retry: true, retryFiles: last.files || [], retryChatId: ai.chatId, skipUserPush: true } : {});
+      break;
+    }
+    case 'ai-recover-fill': {
+      const inf = getInflightBackup();
+      if (!inf?.text) break;
+      clearInflightBackup();
+      saveDraft(inf.text);
+      renderAI();
+      setTimeout(() => $('#ai-q')?.focus(), 40);
+      toast('Текст возвращён в поле ввода');
+      break;
+    }
+    case 'ai-recover-drop': clearInflightBackup(); renderAI(); break;
     case 'ai-pref-strict': {
       const v = el.dataset.v;
       if (!['strict', 'balanced', 'gentle'].includes(v)) break;
@@ -2302,11 +2376,25 @@ const MODEL_NAMES = {
 };
 const modelName = m => MODEL_NAMES[m] || m;
 const ai = {
-  open: false, view: 'chat', msgs: [], chats: [], memory: [], status: null, busy: false, rec: null, loaded: false, q: '',
+  open: false, view: 'chat', msgs: [], chats: [], memory: [], status: null, busy: false, pending: null, rec: null, loaded: false, q: '',
   att: [], urls: {}, // вложения к следующему сообщению; ссылки на просмотр файлов из истории
-  // при каждом новом входе в приложение — новый чат (прошлые остаются в «Мои чаты»); при перезагрузке страницы во время работы чат сохраняется
+  // при каждом новом входе в приложение — новый чат (прошлые остаются в «Чаты»); при перезагрузке страницы во время работы чат сохраняется
   chatId: (() => { try { return sessionStorage.getItem('myday:ai-chat') || null; } catch { return null; } })(), model: lsGet('myday:ai-model', 'auto'),
 };
+const saveDraft = v => lsSet('myday:ai-draft', String(v || '').slice(0, 4000));
+const loadDraft = () => String(lsGet('myday:ai-draft', '') || '');
+const clearDraft = () => { try { localStorage.removeItem('myday:ai-draft'); } catch { /* */ } };
+function saveInflightBackup(data) {
+  if (!data?.text) return;
+  lsSet('myday:ai-inflight', { text: String(data.text).slice(0, 4000), chatId: data.chatId || null, ts: Date.now() });
+}
+function getInflightBackup() {
+  const x = lsGet('myday:ai-inflight', null);
+  if (!x || !x.text || (Date.now() - (Number(x.ts) || 0)) > 86400000) return null;
+  return x;
+}
+const clearInflightBackup = () => { try { localStorage.removeItem('myday:ai-inflight'); } catch { /* */ } };
+let aiReqSeq = 0;
 const AI_CHIPS = ['Позвони мне в 19:00 и предупреди о делах', 'Сегодня не могу заниматься', 'Что мне делать сейчас?', 'У меня появилась работа с 14:00 до 18:00 — перестрой день', 'Как прошла моя неделя?', 'Запомни: я работаю по субботам'];
 async function aiCall(body) {
   const { data } = await sb.auth.getSession();
@@ -2458,6 +2546,13 @@ function renderAI() {
   const subTitle = ai.view === 'chat'
     ? `${teacher.name}${limTxt ? ' · ' + limTxt : ''}`
     : (limTxt || 'Gemini');
+  const isViewingPending = !!(ai.busy && ai.pending && ai.msgs === ai.pending.msgs);
+  const showBusyBar = !!(ai.busy && ai.pending && (ai.view !== 'chat' || !isViewingPending));
+  const busyBar = showBusyBar ? `<div class="ai-busy-bar">
+      <span class="ai-busy-dots"><i></i><i></i><i></i></span>
+      <span class="grow small"><b>Помощник отвечает в твоём чате…</b> Сообщение уже сохраняется.</span>
+      <button type="button" class="btn small primary" data-act="ai-back-pending">Вернуться в чат</button>
+    </div>` : '';
   const head = `<div class="ai-head">
       <button class="btn small ai-exit-btn" data-act="ai-exit" aria-label="Выйти из помощника" title="Выйти">${icon('back', 'sm')}<span>Выйти</span></button>
       <div class="ai-av" style="--tc:${teacher.color}">${icon(teacher.icon)}</div>
@@ -2468,16 +2563,17 @@ function renderAI() {
       <button role="tab" class="${ai.view === 'chats' ? 'on' : ''}" data-act="ai-view" data-v="chats">${icon('chats', 'sm')} Чаты${ai.chats.length ? ` <i>${ai.chats.length}</i>` : ''}</button>
       <button role="tab" class="${ai.view === 'memory' ? 'on' : ''}" data-act="ai-view" data-v="memory">${icon('brain', 'sm')} Память${ai.memory.length ? ` <i>${ai.memory.length}</i>` : ''}</button>
       <button role="tab" class="${ai.view === 'settings' ? 'on' : ''}" data-act="ai-view" data-v="settings">${icon('sliders', 'sm')} Настройки</button>
-    </div>`;
+    </div>${busyBar}`;
 
   if (ai.view === 'settings') {
+    const hasCurMsgs = ai.msgs.length > 0;
     el.innerHTML = `${head}<div class="ai-side ai-settings">
       <div class="ai-set-intro">
         <div class="row gap">
           <span class="ai-av sm" style="--tc:${teacher.color}">${icon(teacher.icon)}</span>
           <div class="grow">
             <b>7 учителей и «Главный Мозг» программы</b>
-            <div class="small muted">Выбери специалиста под задачу — настройки сохраняются в аккаунте и работают на всех устройствах.</div>
+            <div class="small muted">Переключение учителя сохраняет твой текущий чат — настройки синхронизируются на всех устройствах.</div>
           </div>
         </div>
       </div>
@@ -2497,7 +2593,11 @@ function renderAI() {
             <p class="t-desc">${esc(t.desc)}</p>
             <div class="t-tags">${t.criteria.map(c => `<span>${esc(c)}</span>`).join('')}</div>
             <div class="t-foot">
-              <button type="button" class="btn small ${on ? 'primary' : ''}" data-act="ai-teacher-start" data-id="${t.id}">${icon('sparkles', 'sm')} Начать урок</button>
+              ${ai.busy
+                ? `<button type="button" class="btn small ${on ? 'primary' : ''}" data-act="ai-teacher-use" data-id="${t.id}">${icon('sparkles', 'sm')} Выбрать и вернуться в чат</button>`
+                : hasCurMsgs
+                  ? `<button type="button" class="btn small ghost" data-act="ai-teacher-start" data-id="${t.id}">Новый чат</button><button type="button" class="btn small ${on ? 'primary' : ''}" data-act="ai-teacher-use" data-id="${t.id}">${icon('sparkles', 'sm')} В текущем чате</button>`
+                  : `<button type="button" class="btn small ${on ? 'primary' : ''}" data-act="ai-teacher-start" data-id="${t.id}">${icon('sparkles', 'sm')} Начать урок</button>`}
             </div>
           </div>`;
         }).join('')}
@@ -2602,18 +2702,38 @@ function renderAI() {
         <button type="button" class="icon-btn sm" data-act="r31-dismiss" aria-label="Скрыть">${icon('x', 'sm')}</button>
       </div>
     </div>` : '';
+  const inflight = !ai.busy ? getInflightBackup() : null;
+  const recoverBar = inflight ? `<div class="ai-recover">
+      <div class="ai-r31-t">
+        <b>Сохранено неотправленное сообщение (${esc(shortDate(new Date(inflight.ts).toISOString()))})</b>
+        <span>«${esc(inflight.text.slice(0, 140))}${inflight.text.length > 140 ? '…' : ''}»</span>
+      </div>
+      <div class="ai-r31-acts">
+        <button type="button" class="btn small primary" data-act="ai-recover-send">${icon('refresh', 'sm')} Отправить</button>
+        <button type="button" class="btn small" data-act="ai-recover-fill">В поле</button>
+        <button type="button" class="icon-btn sm" data-act="ai-recover-drop" aria-label="Скрыть">${icon('x', 'sm')}</button>
+      </div>
+    </div>` : '';
+  const lastMsg = ai.msgs[ai.msgs.length - 1];
+  const needsAnswerBar = !ai.busy && lastMsg && lastMsg.role === 'user' ? `<div class="ai-unanswered">
+      <span class="small muted grow">Помощник ещё не ответил на это сообщение.</span>
+      <button type="button" class="btn small primary" data-act="ai-retry-last">${icon('refresh', 'sm')} Получить ответ</button>
+    </div>` : '';
   const chips = teacher.chips?.length ? teacher.chips : AI_CHIPS;
   const badges = aiModeBadges(prefs);
   el.innerHTML = `${head}
     <div class="ai-model">
-      <button type="button" class="ai-t-pill" style="--tc:${teacher.color}" data-act="ai-view" data-v="settings" title="Сменить учителя и настройки ИИ">
-        ${icon(teacher.icon, 'sm')}<span>${esc(teacher.short)}</span>${icon('chevD', 'sm')}
-      </button>
+      <label class="ai-t-sel" style="--tc:${teacher.color}" title="Переключить учителя (текущий чат сохранится)">
+        <span class="ai-t-sel-ic">${icon(teacher.icon, 'sm')}</span>
+        <select id="ai-teacher" aria-label="Учитель">${AI_TEACHERS.map(t => `<option value="${t.id}" ${t.id === teacher.id ? 'selected' : ''}>${esc(t.short)}</option>`).join('')}</select>
+      </label>
+      <button type="button" class="icon-btn sm ai-set-btn" data-act="ai-view" data-v="settings" aria-label="Настройки учителей и ИИ" title="Все 7 учителей и настройки ИИ">${icon('sliders', 'sm')}</button>
       <span class="ai-model-ic">${icon('cpu', 'sm')}</span>
       <select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
       <span class="grow"></span>
       <span class="r31-pill ${r31.balanced ? 'ok' : (r31.needFirst ? 'warn' : '')}" title="Правило 3:1: микродействий к сообщениям ИИ сегодня">3:1 · ${r31.actions} / ${r31.talks}</span>
     </div>
+    ${recoverBar}
     ${r31Nudge}
     <div class="ai-list" id="ai-list">
       ${!ai.msgs.length ? `<div class="ai-hello">
@@ -2625,13 +2745,14 @@ function renderAI() {
           ${AI_TEACHERS.map(t => `<button type="button" class="ai-t-chip ${t.id === teacher.id ? 'on' : ''}" style="--tc:${t.color}" data-act="ai-teacher-pick" data-id="${t.id}">${icon(t.icon, 'sm')}<span>${esc(t.short)}</span></button>`).join('')}
         </div>
       </div>` : ''}
-      ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && (m.model || m.teacher) ? `<div class="msg-model">${esc([m.teacher ? activeTeacher(m.teacher).name : '', m.model ? modelName(m.model) : ''].filter(Boolean).join(' · '))}</div>` : ''}</div>`).join('')}
-      ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
+      ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.retry ? `<div class="msg-cta"><button type="button" class="btn primary small" data-act="ai-retry" data-idx="${idx}" ${ai.busy ? 'disabled' : ''}>${icon('refresh', 'sm')} Повторить отправку</button></div>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && (m.model || m.teacher) ? `<div class="msg-model">${esc([m.teacher ? activeTeacher(m.teacher).name : '', m.model ? modelName(m.model) : ''].filter(Boolean).join(' · '))}</div>` : ''}</div>`).join('')}
+      ${needsAnswerBar}
+      ${isViewingPending ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
     ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${chips.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
     <div id="ai-att" class="ai-att"></div>
     <form id="ai-form" class="ai-form"><button type="button" class="icon-btn clip" data-act="ai-attach" aria-label="Прикрепить фото или файл" ${ai.busy ? 'disabled' : ''}>${icon('clip')}</button>
-      <input type="file" id="ai-file" multiple hidden accept="${ATT_ACCEPT}"><textarea id="ai-q" name="q" rows="1" maxlength="2000" placeholder="${navigator.onLine ? `Спроси: ${teacher.short}…` : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
+      <input type="file" id="ai-file" multiple hidden accept="${ATT_ACCEPT}"><textarea id="ai-q" name="q" rows="1" maxlength="4000" placeholder="${navigator.onLine ? `Спроси: ${teacher.short}…` : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
       ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">${icon('mic')}</button>` : ''}
       <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">${icon('send')}</button></form>`;
   const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
@@ -2642,11 +2763,21 @@ function renderAI() {
     const drop = () => { ai.anchor = null; }; ['wheel', 'touchstart', 'keydown'].forEach(ev => list.addEventListener(ev, drop, { once: true, passive: true }));
   }
   const ta = $('#ai-q');
-  ta?.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
-  ta?.addEventListener('paste', e => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addAttachments(fs); } });
-  ta?.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; });
+  if (ta) {
+    const draft = loadDraft();
+    if (draft) { ta.value = draft; ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; }
+    ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#ai-form').requestSubmit(); } });
+    ta.addEventListener('paste', e => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addAttachments(fs); } });
+    ta.addEventListener('input', () => { saveDraft(ta.value); ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; });
+  }
   $('#ai-file')?.addEventListener('change', e => { addAttachments([...e.target.files]); e.target.value = ''; });
   renderAtt();
+  $('#ai-teacher')?.addEventListener('change', e => {
+    const t = AI_TEACHERS.find(x => x.id === e.target.value); if (!t) return;
+    saveAiPrefs({ teacher: t.id });
+    renderAI();
+    toast(`Учитель: ${t.name} (чат сохранён)`);
+  });
   $('#ai-model')?.addEventListener('change', e => { ai.model = e.target.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); });
 }
 // ---------- Вложения в чате ИИ: фото, PDF, аудио, видео, текст, Word ----------
@@ -2723,11 +2854,17 @@ function msgFiles(files) {
     if (/^audio\//.test(f.mime) && u) return `<audio class="mf-audio" controls preload="none" src="${esc(u)}"></audio>`;
     return `<${u ? `a href="${esc(u)}" target="_blank" rel="noopener"` : 'span'} class="mf-file">${icon('file', 'sm')}<span>${esc(f.name)}</span><small>${fmtSize(f.size || 0)}</small></${u ? 'a' : 'span'}>`; }).join('')}</div>`;
 }
-async function sendAI(text) {
-  text = String(text || '').trim(); const att = ai.att.filter(a => a.ready);
-  if ((!text && !att.length) || ai.busy) return;
-  if (ai.att.some(a => !a.ready)) return toast('Подожди, файл ещё готовится…');
-  if (!navigator.onLine) return toast('Для помощника нужен интернет');
+async function sendAI(text, opts = {}) {
+  text = String(text || '').trim();
+  const isRetry = !!opts.retry;
+  const att = isRetry ? [] : ai.att.filter(a => a.ready);
+  const presetFiles = Array.isArray(opts.retryFiles) ? opts.retryFiles : [];
+  if ((!text && !att.length && !presetFiles.length) || ai.busy) return;
+  if (!isRetry && ai.att.some(a => !a.ready)) return toast('Подожди, файл ещё готовится…');
+  if (!navigator.onLine) {
+    if (text) saveDraft(text);
+    return toast('Для помощника нужен интернет — текст сохранён в поле');
+  }
   // Если пользователь просит позвонить или спросить разрешение — сразу в момент нажатия (пока активен user gesture!)
   // вызываем системное окно браузера на разрешение уведомлений, чтобы ИИ сразу получил доступ к звонкам.
   const wantsCallOrPush = /позвон|звон|набер|вызов|разреш|уведом|напомн|разбуд|push|пуш/i.test(text) && !/(^|[^а-яё])(не\s+звон|отмен|удал|выкл|отключ)/i.test(text);
@@ -2735,14 +2872,25 @@ async function sendAI(text) {
   if (wantsCallOrPush && !pushState.subscribed && pushState.supported && !(isIOS() && !isStandalone()) && notifPerm() !== 'denied') {
     autoPushPromise = enablePush({ fromChat: true });
   }
-  ai.view = 'chat'; ai.fresh = false; ai.att = [];
-  bumpAiTalks();
+  clearDraft();
+  ai.view = 'chat'; ai.fresh = false;
+  if (!isRetry) ai.att = [];
+  if (!opts.skipUserPush) bumpAiTalks();
   const local = att.map(a => ({ path: 'local:' + a.id, name: a.name, mime: a.mime, size: a.blob.size }));
   att.forEach(a => { ai.urls['local:' + a.id] = a.url; });
-  ai.anchor = null; ai.msgs.push({ role: 'user', content: text, files: local.length ? local : undefined }); ai.busy = true; renderAI();
+  const targetChatId = opts.retryChatId !== undefined ? opts.retryChatId : ai.chatId;
+  if (!opts.skipUserPush) {
+    ai.msgs.push({ role: 'user', content: text, files: local.length ? local : (presetFiles.length ? presetFiles : undefined) });
+  }
+  const req = { id: ++aiReqSeq, chatId: targetChatId, msgs: ai.msgs, text, startedAt: Date.now() };
+  ai.pending = req;
+  ai.anchor = null;
+  ai.busy = true;
+  saveInflightBackup({ text, chatId: req.chatId });
+  renderAI();
   if (autoPushPromise) await autoPushPromise;
   // файлы — в личное хранилище (видит только владелец), сервер передаёт их Gemini
-  let files = [];
+  let files = [...presetFiles];
   if (att.length) {
     const up = await Promise.all(att.map(async a => {
       const path = `${store.user.id}/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${a.ext}`;
@@ -2750,29 +2898,62 @@ async function sendAI(text) {
       if (r.error) return null; ai.urls[path] = a.url; return { path, name: a.name, mime: a.mime, size: a.blob.size };
     }));
     files = up.filter(Boolean);
-    if (!files.length) { ai.busy = false; ai.msgs.push({ role: 'model', content: 'Не удалось загрузить файл. Проверь интернет и попробуй ещё раз.', error: true }); renderAI(); return; }
+    if (!files.length) {
+      ai.busy = false; ai.pending = null;
+      req.msgs.push({ role: 'model', content: 'Не удалось загрузить файл. Проверь интернет и попробуй ещё раз.', error: true });
+      renderAI(); return;
+    }
     if (files.length < att.length) toast('Часть файлов не загрузилась');
-    ai.msgs[ai.msgs.length - 1].files = files;
+    const lastU = req.msgs[req.msgs.length - 1];
+    if (lastU && lastU.role === 'user') lastU.files = files;
   }
   const ctxText = aiContext();
   const prefs = aiPrefs();
-  const r = await aiCall({ message: text, files, context: ctxText, steps: aiSteps, chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model, ai_prefs: prefs });
+  const r = await aiCall({
+    message: text, files, context: ctxText, steps: aiSteps, chat_id: req.chatId,
+    model: ai.model === 'auto' ? undefined : ai.model, ai_prefs: prefs, retry: isRetry,
+  });
   ai.busy = false;
+  if (ai.pending?.id === req.id) ai.pending = null;
   if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, unlimited: !!r.unlimited, used: r.used, limit: r.limit };
   const limitErr = r.limit === 0 ? 'Доступ к ИИ временно ограничен владельцем приложения.' : `На сегодня лимит запросов исчерпан (${fmtNum(r.limit)}). Завтра снова буду рад помочь 🙂`;
-  const err = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: limitErr, busy: 'Все модели Gemini сейчас перегружены или на сегодня закончился бесплатный лимит Google. Попробуй через минуту.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй ещё раз.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}. Попробуй ещё раз через минуту.`, empty: 'Напиши, пожалуйста, вопрос.', files: `Не получилось прочитать файл${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй другой формат (фото, PDF, текст).` }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
+  const errBase = { no_key: 'ИИ ещё не подключён: владелец приложения должен добавить ключ Gemini в Supabase.', limit: limitErr, busy: 'Модели Gemini сейчас долго отвечали или перегружены.', gemini: `Gemini не смог ответить${r.detail ? ': ' + r.detail.slice(0, 160) : ''}.`, net: 'Нет связи с сервером. Проверь интернет.', auth: 'Сессия устарела — выйди и войди в аккаунт заново.', server: `Сервер помощника не смог ответить${r.status && r.status !== 200 ? ' (' + r.status + ')' : ''}.`, empty: 'Напиши, пожалуйста, вопрос.', files: `Не получилось прочитать файл${r.detail ? ': ' + r.detail.slice(0, 160) : ''}. Попробуй другой формат (фото, PDF, текст).` }[r.error] || (r.error ? `Ошибка: ${r.message || r.error}` : '');
+  const err = errBase ? (r.saved_user_msg ? `${errBase} Твоё сообщение уже сохранено в чате — нажми «Повторить отправку».` : `${errBase} Нажми «Повторить отправку» — текст сохранён.`) : '';
+  if (!err || r.saved_user_msg) clearInflightBackup();
   const cActs = Array.isArray(r.client_actions) ? r.client_actions : [];
   const needPushAct = cActs.find(x => x.type === 'request_push');
   const liveCall = cActs.find(x => x.type === 'call_now');
   const needPush = !err && !!needPushAct && !pushState.subscribed;
-  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model, teacher: r.teacher || prefs.teacher, needPush, callNow: liveCall || null });
-  if (r.chat_id && r.chat_id !== ai.chatId) setChat(r.chat_id);
-  ai.anchor = err ? null : ai.msgs.length - 2; // индекс вопроса, после него — ответ
-  if (r.chat_id && !ai.chats.some(c => c.id === r.chat_id)) ai.chats.unshift({ id: r.chat_id, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, updated_at: new Date().toISOString() });
-  renderAI();
-  if (!err) loadChats().then(() => { if (ai.open && ai.view === 'chat' && !ai.busy) { const keep = $('#ai-q')?.value || ''; renderAI(); if ($('#ai-q')) $('#ai-q').value = keep; } });
+  const savedChatId = r.chat_id || req.chatId;
+  if (savedChatId) req.chatId = savedChatId;
+  const canRetry = !!err && !['limit', 'no_key', 'auth', 'empty'].includes(r.error);
+  const replyMsg = err
+    ? { role: 'model', content: err, error: true, retry: canRetry ? { text, files, chatId: savedChatId, savedOnServer: !!r.saved_user_msg } : null }
+    : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model, teacher: r.teacher || prefs.teacher, needPush, callNow: liveCall || null };
+  req.msgs.push(replyMsg);
+  if (savedChatId && !ai.chats.some(c => c.id === savedChatId)) {
+    ai.chats.unshift({ id: savedChatId, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, updated_at: new Date().toISOString() });
+  }
+  const stillHere = ai.msgs === req.msgs;
+  if (stillHere) {
+    if (savedChatId && savedChatId !== ai.chatId) setChat(savedChatId);
+    ai.anchor = err ? null : req.msgs.length - 2; // индекс вопроса, после него — ответ
+    renderAI();
+  } else {
+    renderAI();
+    toast(err
+      ? (r.saved_user_msg ? 'Твоё сообщение сохранено в «Чаты» — открой его и нажми «Получить ответ»' : 'Не удалось получить ответ — текст сохранён в чате')
+      : 'Ответ готов и сохранён в «Чаты» ✨');
+  }
+  loadChats().then(() => {
+    if (ai.open && !ai.busy && (ai.view === 'chats' || (ai.view === 'chat' && stillHere))) {
+      const keep = $('#ai-q')?.value || '';
+      if (keep) saveDraft(keep);
+      renderAI();
+    }
+  });
   if (r.changed || (r.actions || []).length) { planCache.clear(); await pull(); checkAiCalls(); toast('Помощник обновил твои данные ✨'); }
-  else if (err) setTimeout(() => pull(), 1500); // запрос мог успеть выполниться на сервере
+  else if (err) setTimeout(() => pull(), 1500);
   if (!err && liveCall) {
     startIncomingCall({ id: 'live-' + Date.now(), kind: 'call', title: liveCall.title, message: liveCall.message, time: hm(nowInTZ().minutes) }, { manual: true });
   } else if (needPush) {
@@ -2783,9 +2964,21 @@ function toggleMic() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition; if (!SR) return;
   if (ai.rec) { ai.rec.stop(); return; }
   const rec = new SR(); rec.lang = 'ru-RU'; rec.interimResults = true; rec.continuous = false;
-  const ta = $('#ai-q'); const base = ta.value ? ta.value + ' ' : '';
-  rec.onresult = e => { ta.value = base + [...e.results].map(x => x[0].transcript).join(''); };
-  rec.onend = () => { ai.rec = null; $('.mic')?.classList.remove('on'); const v = $('#ai-q')?.value.trim(); if (v) sendAI(v), ($('#ai-q').value = ''); };
+  const ta = $('#ai-q'); const base = ta?.value ? ta.value + ' ' : '';
+  let spoken = base;
+  rec.onresult = e => {
+    spoken = base + [...e.results].map(x => x[0].transcript).join('');
+    saveDraft(spoken);
+    const cur = $('#ai-q');
+    if (cur) { cur.value = spoken; cur.style.height = 'auto'; cur.style.height = Math.min(cur.scrollHeight, 120) + 'px'; }
+  };
+  rec.onend = () => {
+    ai.rec = null; $('.mic')?.classList.remove('on');
+    const cur = $('#ai-q');
+    const v = (cur ? cur.value : spoken).trim();
+    if (v && cur && ai.open && ai.view === 'chat' && !ai.busy) { cur.value = ''; sendAI(v); }
+    else if (v) saveDraft(v);
+  };
   rec.onerror = ev => { ai.rec = null; $('.mic')?.classList.remove('on'); if (ev.error === 'not-allowed') toast('Разреши доступ к микрофону'); };
   ai.rec = rec; rec.start(); $('.mic')?.classList.add('on');
 }

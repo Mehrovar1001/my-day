@@ -36,8 +36,8 @@ async function gemini(payload: any, log: string[] = [], first?: string): Promise
     for (let attempt = 0; attempt < 4; attempt++) {
       const think = variants[v];
       const body = { ...payload, generationConfig: { ...payload.generationConfig, ...(think ? { thinkingConfig: think } : {}) } };
-      // умным моделям нужно время подумать: первой (основной) даём до 35 с, запасным — до 15 с
-      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), m === order[0] ? 50000 : 25000);
+      // основной модели даём до 26 с, запасным — до 18 с, чтобы быстро переключаться при зависании
+      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), m === order[0] ? 26000 : 18000);
       const t0 = Date.now();
       let res: Response; let data: any = {};
       try {
@@ -1229,7 +1229,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   const files: FileRef[] = (Array.isArray(body.files) ? body.files : []).slice(0, 6)
     .filter((f: FileRef) => f && typeof f.path === 'string' && f.path.startsWith(user.id + '/') && !f.path.includes('..'))
     .map((f: FileRef) => ({ path: f.path, name: String(f.name || 'файл').slice(0, 120), mime: String(f.mime || 'application/octet-stream').slice(0, 80), size: Number(f.size) || 0 }));
-  const message = String(body.message || '').trim().slice(0, 2000);
+  const message = String(body.message || '').trim().slice(0, 4000);
   if (!message && !files.length) return json({ error: 'empty' }, 400);
 
   // ---- чат ----
@@ -1288,35 +1288,56 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
       else fileParts.set(f, [{ text: `Файл «${f.name}» (${f.mime}):` }, { inlineData: { mimeType: f.mime, data: b64(u8) } }]);
     } catch (e) { if (files.includes(f)) failedFiles.push(`${f.name}: ${String((e as Error).message || e).slice(0, 80)}`); }
   }
+  const isRetry = body.retry === true;
+  const lastHist = histRows[histRows.length - 1];
+  const alreadySavedUser = !!(isRetry && lastHist && lastHist.role === 'user' && (lastHist.content || '') === message);
   const partsFor = (fs?: FileRef[] | null) => (fs || []).flatMap(f => fileParts.get(f) || [{ text: `(было вложение «${f.name}»)` }]);
   // deno-lint-ignore no-explicit-any
   let contents: any[] = histRows.map(m => ({ role: m.role, parts: [...(m.role === 'user' ? partsFor(m.files) : []), { text: m.content || '(без текста)' }] }));
   while (contents.length && contents[0].role !== 'user') contents.shift();
   if (files.length && !fileParts.size && !message) return json({ error: 'files', detail: failedFiles.join('; ') }, 400);
-  contents.push({ role: 'user', parts: [...partsFor(files.filter(f => fileParts.has(f))), { text: message || (files.length ? 'Посмотри вложение и помоги с ним.' : '') }] });
+  if (!alreadySavedUser) {
+    contents.push({ role: 'user', parts: [...partsFor(files.filter(f => fileParts.has(f))), { text: message || (files.length ? 'Посмотри вложение и помоги с ним.' : '') }] });
+  }
+
+  // ВАЖНО: сохраняем чат и сообщение пользователя в БД СРАЗУ ДО обращения к Gemini,
+  // чтобы при таймауте, обрыве связи или переключении вкладки сообщение НИКОГДА не пропало.
+  const tUser = Date.now();
+  const userIso = new Date(tUser).toISOString();
+  if (!chatId) {
+    const named = message || ('📎 ' + files.map(f => f.name).join(', '));
+    chatTitle = named.replace(/\s+/g, ' ').slice(0, 48) + (named.length > 48 ? '…' : '');
+    const c = await db.from('ai_chats').insert({ user_id: user.id, title: chatTitle, updated_at: userIso }).select('id').single();
+    chatId = c.data?.id || null;
+  } else {
+    await db.from('ai_chats').update({ updated_at: userIso }).eq('id', chatId);
+  }
+  let savedUserMsg = alreadySavedUser;
+  if (chatId && !alreadySavedUser) {
+    const ins = await db.from('ai_messages').insert({
+      user_id: user.id, chat_id: chatId, role: 'user', content: message, files: files.length ? files : null, created_at: userIso,
+    });
+    if (!ins.error) savedUserMsg = true;
+  }
 
   let r;
-  const t0iso = new Date().toISOString();
   try { r = await converse(system, contents, db, user.id, first, { request: message, chatId, steps: body.steps && typeof body.steps === 'object' ? body.steps : {}, pushEnabled: snapshot.push_enabled, webMode: prefs.webMode }); }
   catch (e) {
     const msg = String((e as Error).message || e);
-    console.error('gemini', msg);
-    return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, unlimited, used, limit }, 502);
+    const trace = (e as { log?: string[] }).log?.join(' | ') || '';
+    console.error('gemini', msg, trace);
+    return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, unlimited, used, limit, chat_id: chatId, title: chatTitle, saved_user_msg: savedUserMsg }, 502);
   }
 
   // считаем только успешные запросы
   if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
-  const t = Date.now();
-  if (!chatId) {
-    const named = message || ('📎 ' + files.map(f => f.name).join(', '));
-    chatTitle = named.replace(/\s+/g, ' ').slice(0, 48) + (named.length > 48 ? '…' : '');
-    const c = await db.from('ai_chats').insert({ user_id: user.id, title: chatTitle }).select('id').single();
-    chatId = c.data?.id || null;
-    if (chatId && r.actions.length) await db.from('change_log').update({ chat_id: chatId }).is('chat_id', null).eq('source', 'ai').gte('created_at', t0iso);
-  } else await db.from('ai_chats').update({ updated_at: new Date(t).toISOString() }).eq('id', chatId);
-  await db.from('ai_messages').insert([
-    { user_id: user.id, chat_id: chatId, role: 'user', content: message, files: files.length ? files : null, created_at: new Date(t).toISOString() },
-    { user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, sources: r.sources.length ? r.sources : null, created_at: new Date(t + 1).toISOString() },
-  ]);
-  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, client_actions: r.clientActions || [], changed: r.actions.length > 0, owner, unlimited, used: owner ? used : used + 1, limit, model: r.model, teacher: prefs.teacher, chat_id: chatId, title: chatTitle });
+  const replyIso = new Date(Math.max(Date.now(), tUser + 2)).toISOString();
+  if (chatId) {
+    await db.from('ai_chats').update({ updated_at: replyIso }).eq('id', chatId);
+    await db.from('ai_messages').insert({
+      user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model,
+      actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, sources: r.sources.length ? r.sources : null, created_at: replyIso,
+    });
+  }
+  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, client_actions: r.clientActions || [], changed: r.actions.length > 0, owner, unlimited, used: owner ? used : used + 1, limit, model: r.model, teacher: prefs.teacher, chat_id: chatId, title: chatTitle, saved_user_msg: savedUserMsg });
 });

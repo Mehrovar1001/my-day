@@ -2084,24 +2084,59 @@ body.ai-fullscreen .toast { left: 50% !important; }
 .ai-av.sm .ic { width: 19px; height: 19px; }
 .ai-big[style*="--tc"] .ic { color: var(--tc); }
 
-/* Кнопка-пилюля активного учителя в панели чата */
-.ai-t-pill {
-  display: inline-flex; align-items: center; gap: 6px; flex: none;
-  padding: 6px 10px 6px 11px; border-radius: 999px; cursor: pointer;
-  font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap;
+/* Встроенный выпадающий выбор учителя прямо в шапке чата (без ухода из чата) */
+.ai-t-sel {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; position: relative;
+  padding: 0 2px 0 9px; border-radius: 999px; cursor: pointer;
   border: 1px solid color-mix(in srgb, var(--tc, var(--accent)) 42%, var(--line));
   background: color-mix(in srgb, var(--tc, var(--accent)) 14%, var(--surface-2));
-  transition: transform .15s var(--ease), background-color .18s var(--ease);
 }
-.ai-t-pill .ic:first-child { color: var(--tc, var(--accent)); width: 15px; height: 15px; }
-.ai-t-pill .ic:last-child { color: var(--muted); width: 14px; height: 14px; }
-@media (hover: hover) { .ai-t-pill:hover { background: color-mix(in srgb, var(--tc, var(--accent)) 22%, var(--surface-2)); } }
-.ai-t-pill:active { transform: scale(.96); }
+.ai-t-sel-ic { display: inline-flex; align-items: center; color: var(--tc, var(--accent)); flex: none; }
+.ai-t-sel-ic .ic { width: 15px; height: 15px; }
+.ai-t-sel select {
+  width: auto !important; border: 0 !important; background: transparent !important;
+  box-shadow: none !important; padding: 6px 22px 6px 2px !important;
+  font-size: 13px !important; font-weight: 700 !important; color: var(--text) !important;
+  cursor: pointer; border-radius: 999px;
+}
+.ai-t-sel select:focus-visible { outline: none; }
+.ai-t-sel:focus-within { outline: 2px solid var(--tc, var(--accent)); outline-offset: 1px; }
+.ai-set-btn { margin-top: 0 !important; flex: none; color: var(--muted); border-radius: 10px; }
+.ai-set-btn:hover { color: var(--accent); background: var(--surface-2); }
 @media (max-width: 480px) {
-  .ai-model { gap: 6px; padding: 8px 10px; }
+  .ai-model { gap: 5px; padding: 8px 10px; }
   .ai-model-ic { display: none; }
-  .ai-model select { font-size: 12.5px; padding: 6px 24px 6px 9px; max-width: 145px; }
-  .ai-t-pill { font-size: 12.5px; padding: 5px 8px 5px 9px; gap: 4px; }
+  .ai-model > select { font-size: 12px; padding: 6px 22px 6px 8px; max-width: 122px; }
+  .ai-t-sel { padding-left: 7px; gap: 3px; }
+  .ai-t-sel select { font-size: 12px !important; padding: 5px 18px 5px 1px !important; max-width: 96px; }
+}
+
+/* Живой баннер «Помощник отвечает в твоём чате» + восстановление неотправленных */
+.ai-busy-bar {
+  display: flex; align-items: center; gap: 10px; padding: 9px 14px;
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface-solid));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+}
+.ai-busy-dots { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+.ai-busy-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: block; animation: dot 1.2s infinite; }
+.ai-busy-dots i:nth-child(2) { animation-delay: .15s; }
+.ai-busy-dots i:nth-child(3) { animation-delay: .3s; }
+.ai-recover {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface-solid));
+}
+.ai-unanswered {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border-radius: 16px; align-self: flex-start;
+  background: var(--surface-2); border: 1px dashed var(--edge);
+}
+@media (min-width: 860px) {
+  .ai-panel.in-page.ai-fs .ai-busy-bar,
+  .ai-panel.in-page.ai-fs .ai-recover {
+    padding-left: max(20px, calc((100% - 860px) / 2)) !important;
+    padding-right: max(20px, calc((100% - 860px) / 2)) !important;
+  }
 }
 
 /* Приветствие активного учителя + быстрый выбор 7 учителей в чате */
@@ -2184,7 +2219,7 @@ body.ai-fullscreen .toast { left: 50% !important; }
   font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
   background: var(--surface-2); border: 1px solid var(--edge); color: var(--text);
 }
-.t-foot { display: flex; justify-content: flex-end; margin-top: auto; padding-top: 2px; }
+.t-foot { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: auto; padding-top: 2px; }
 
 .ai-set-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
 @media (min-width: 720px) { .ai-set-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
