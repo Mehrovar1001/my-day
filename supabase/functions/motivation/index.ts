@@ -1,5 +1,5 @@
-// Edge Function «motivation»: живые мотивационные письма дня и свежая мотивация из интернета.
-// Ищет реальные цитаты, истории преодоления и советы из психологии в сети и оформляет их под план пользователя.
+// Edge Function «motivation»: живые мотивационные письма дня и импульсы на выход из зоны комфорта.
+// Подбирает реальные цитаты, истории преодоления и принципы поведенческой психологии под план пользователя.
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
@@ -141,12 +141,6 @@ async function callGeminiJson(system: string, userText: string, schema: Record<s
   throw new Error(lastErr);
 }
 
-function validUrl(u: unknown, allowed: WebHit[]): string {
-  const s = String(u || '').trim();
-  if (/^https?:\/\//i.test(s) && allowed.some(h => h.url === s)) return s;
-  return allowed[0]?.url || '';
-}
-
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   if (req.method !== 'POST') return json({ error: 'method' }, 405);
@@ -171,7 +165,7 @@ Deno.serve(async req => {
   const action = String(body.action || 'fresh');
   const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : nowDate();
 
-  // ---- Ежедневные письма + мотивация из интернета (кэшируется в ai_letters на день) ----
+  // ---- Ежедневные письма (кэшируется в ai_letters на день) ----
   if (action === 'daily') {
     const ex = await db.from('ai_letters').select('data').eq('date', date).maybeSingle();
     if (ex.data?.data?.morning && ex.data?.data?.quote && !body.force) {
@@ -185,36 +179,32 @@ Deno.serve(async req => {
     const facts = (mem.data || []).map((m: { fact: string }) => m.fact).join('; ');
     const why = prof.data?.settings?.why || '';
     const plan = String(body.plan || '').slice(0, 5000);
-    const webCtx = web.hits.map((h, i) => `[${i + 1}] ${h.title} (${h.url}): ${h.snippet}`).join('\n');
+    const webCtx = web.hits.map((h, i) => `[${i + 1}] ${h.title}: ${h.snippet}`).join('\n');
 
-    const sys = `Ты — живой, искренний наставник и психолог привычек в приложении «Мой день». Пиши по-русски, на «ты», тепло и сильно — без штампов и воды.
-Имя: ${prof.data?.name || 'друг'}. Дата: ${date}. Тема дня из интернета: ${web.theme}.
+    const sys = `Ты — живой, искренний наставник и психолог привычек в приложении «Мой день». Пиши по-русски, на «ты», тепло и сильно — без штампов, воды и слов «из интернета».
+Имя: ${prof.data?.name || 'друг'}. Дата: ${date}. Тема дня: ${web.theme}.
 ${owner ? 'Главная цель: IELTS 6.5 10 января — единственный шанс. Потом Computer Science.' : ''}
 ${why ? `Его «зачем»: ${why}.` : ''}
 Факты о человеке: ${facts || 'пока немного'}.
-Опирайся на РЕАЛЬНЫЕ материалы из интернета ниже — выбери самую сильную мысль/цитату/факт, переведи красиво на русский (если на английском), укажи реального автора/источник и точный URL ТОЛЬКО из списка ниже.
+Опирайся на психологию выхода из зоны комфорта (правило 2 минут и эффект Зейгарник, правило 20 секунд трения в среде, программы «Если — То», «Никогда не пропускай дважды», правило 3:1: сначала микродействие → потом обсуждение) и на материалы ниже.
 Верни JSON:
-- morning: утреннее письмо на сегодня (3–5 живых предложений: энергия, опора на его день и выход из зоны комфорта)
-- quote: яркая реальная цитата или короткий факт из интернета (1–2 предложения)
-- author: автор цитаты или источник идеи (например «Джеймс Клир» или «Марк Аврелий»)
-- source_title: короткое название статьи/сайта из списка ниже
-- source_url: точный URL из списка ниже (не выдумывай!)
+- morning: утреннее письмо на сегодня (3–5 живых предложений: энергия, опора на его день и мягкий выход из зоны комфорта)
+- quote: яркая реальная цитата или короткий факт по теме (1–2 предложения)
+- author: автор цитаты или исследователь (например «Джеймс Клир» или «Марк Аврелий»)
 - micro_step: один конкретный шаг на 2 минуты, который ломает инерцию прямо сейчас
-- blocks: массив {id, text} — для каждого блока плана короткое живое письмо (1–2 предложения)
+- blocks: массив {id, text} — для каждого блока плана короткое живое письмо (1–2 предложения, правило 2 минут и среда)
 - cheers: 12 ярких коротких похвал (до 10 слов) за выполненный шаг`;
 
     try {
       const { data: p, model } = await callGeminiJson(
         sys,
-        `Материалы из интернета:\n${webCtx || web.quoteHint || '(используй проверенную известную цитату по теме)'}\n\nПлан на день:\n${plan || '(план пустой — напиши вдохновляющее письмо)'}`,
+        `Опорные идеи по теме:\n${webCtx || web.quoteHint || '(используй проверенную известную цитату по теме)'}\n\nПлан на день:\n${plan || '(план пустой — напиши вдохновляющее письмо)'}`,
         {
           type: 'OBJECT',
           properties: {
             morning: { type: 'STRING' },
             quote: { type: 'STRING' },
             author: { type: 'STRING' },
-            source_title: { type: 'STRING' },
-            source_url: { type: 'STRING' },
             micro_step: { type: 'STRING' },
             blocks: { type: 'ARRAY', items: { type: 'OBJECT', properties: { id: { type: 'STRING' }, text: { type: 'STRING' } }, required: ['id', 'text'] } },
             cheers: { type: 'ARRAY', items: { type: 'STRING' } },
@@ -223,13 +213,10 @@ ${why ? `Его «зачем»: ${why}.` : ''}
         },
         3400,
       );
-      const srcUrl = validUrl(p.source_url, web.hits);
       const letters = {
         morning: String(p.morning || '').slice(0, 1200),
         quote: String(p.quote || '').slice(0, 420),
         author: String(p.author || '').slice(0, 100),
-        source_title: String(p.source_title || web.hits[0]?.title || '').slice(0, 110),
-        source_url: srcUrl,
         micro_step: String(p.micro_step || '').slice(0, 220),
         blocks: Object.fromEntries((p.blocks || []).filter((b: { id: string; text: string }) => b?.id && b?.text).map((b: { id: string; text: string }) => [String(b.id), String(b.text).slice(0, 500)])),
         cheers: (p.cheers || []).map(String).filter(Boolean).slice(0, 16),
@@ -244,7 +231,7 @@ ${why ? `Его «зачем»: ${why}.` : ''}
     }
   }
 
-  // ---- Свежая мотивация из интернета по кнопке (в любой момент, без повторов) ----
+  // ---- Новое письмо-импульс по кнопке (в любой момент, без повторов) ----
   const avoid = Array.isArray(body.avoid) ? body.avoid.map(String).slice(-8) : [];
   const seed = Math.floor(Math.random() * 10000) + avoid.length;
   const [prof, web] = await Promise.all([
@@ -252,26 +239,25 @@ ${why ? `Его «зачем»: ${why}.` : ''}
     searchMotivationWeb(seed),
   ]);
   const why = prof.data?.settings?.why || '';
-  const webCtx = web.hits.map((h, i) => `[${i + 1}] ${h.title} (${h.url}): ${h.snippet}`).join('\n');
+  const webCtx = web.hits.map((h, i) => `[${i + 1}] ${h.title}: ${h.snippet}`).join('\n');
+  const cleanTheme = web.theme ? web.theme.charAt(0).toUpperCase() + web.theme.slice(1) : 'Импульс дня';
 
-  const sys = `Ты — сильный, живой наставник в приложении «Мой день». Пиши по-русски, на «ты», искренне, энергично и конкретно — без банальностей.
-Имя: ${prof.data?.name || 'друг'}. Тема из интернета: ${web.theme}.
+  const sys = `Ты — сильный, живой наставник в приложении «Мой день». Пиши по-русски, на «ты», искренне, энергично и конкретно — без банальностей и без упоминаний «из интернета».
+Имя: ${prof.data?.name || 'друг'}. Тема: ${web.theme}.
 ${why ? `Его «зачем»: ${why}.` : ''}
 ${avoid.length ? `НЕ повторяй эти уже показанные цитаты/темы: ${avoid.join(' | ')}` : ''}
-Возьми реальную идею, цитату или мини-историю из материалов интернета ниже и оформи короткое живое письмо-импульс, которое реально помогает встать и сделать первый шаг из зоны комфорта.
+Возьми реальную идею, цитату или мини-историю и оформи короткое живое письмо-импульс, которое реально помогает встать и сделать первый шаг из зоны комфорта (правило 2 минут, среда +20 сек трения, «Если — То»).
 Верни JSON:
 - title: живой короткий заголовок письма (до 45 символов)
-- text: 2–4 сильных человеческих предложения (история/разбор мысли из интернета + обращение лично к пользователю)
+- text: 2–4 сильных человеческих предложения (история/разбор мысли + обращение лично к пользователю)
 - quote: точная вдохновляющая цитата или вывод (1–2 предложения)
 - author: имя автора / учёного / спортсмена
-- source_title: короткое название статьи/сайта из списка ниже
-- source_url: точный URL из списка ниже (не выдумывай!)
 - micro_step: одно действие на 2 минуты прямо сейчас`;
 
   try {
     const { data: p, model } = await callGeminiJson(
       sys,
-      `Свежие материалы из интернета:\n${webCtx || web.quoteHint || '(используй реальную известную цитату и психологический принцип выхода из зоны комфорта)'}`,
+      `Опорные материалы:\n${webCtx || web.quoteHint || '(используй реальную известную цитату и психологический принцип выхода из зоны комфорта)'}`,
       {
         type: 'OBJECT',
         properties: {
@@ -279,25 +265,20 @@ ${avoid.length ? `НЕ повторяй эти уже показанные ци�
           text: { type: 'STRING' },
           quote: { type: 'STRING' },
           author: { type: 'STRING' },
-          source_title: { type: 'STRING' },
-          source_url: { type: 'STRING' },
           micro_step: { type: 'STRING' },
         },
         required: ['title', 'text', 'quote', 'author', 'micro_step'],
       },
       1400,
     );
-    const srcUrl = validUrl(p.source_url, web.hits);
     return json({
       ok: true,
       letter: {
         title: String(p.title || 'Импульс дня').slice(0, 70),
-        sub: `Из интернета · ${web.theme}`,
+        sub: cleanTheme,
         text: String(p.text || '').slice(0, 900),
         quote: String(p.quote || '').slice(0, 380),
         author: String(p.author || '').slice(0, 100),
-        source_title: String(p.source_title || web.hits[0]?.title || '').slice(0, 110),
-        source_url: srcUrl,
         micro_step: String(p.micro_step || '').slice(0, 220),
         model,
       },

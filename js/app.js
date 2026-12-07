@@ -3,7 +3,8 @@ import { icon } from './icons.js';
 import { sb, store, initUser, clearUser, save, remove, pull, flush, exportJSON, importJSON, resetSchedule, seedSchedule } from './store.js';
 import {
   PLAN_START, EXAM_DAY, DEFAULT_SCHEDULE, KINDS, AREAS, MANDALA, MANDALA_GOAL, mandalaLabel, WEEKS, SIX_MONTHS,
-  LEARN_METHOD, blockContent, buildSkillPlan, nowInTZ, humanDate, addDays, diffDays, dayType, mondayOf, weekIdx,
+  LEARN_METHOD, COMFORT_INTRO, COMFORT_MECHANISMS, COMFORT_RULES, DEFAULT_ENV_CHECKS, DEFAULT_IF_THEN,
+  blockContent, buildSkillPlan, nowInTZ, humanDate, addDays, diffDays, dayType, mondayOf, weekIdx,
   toMin, PHASE_LABEL, parseD,
 } from './content.js';
 
@@ -200,7 +201,8 @@ function dayPlan(date) {
 }
 store.onChange(() => { checkIdx = null; planCache.clear(); });
 
-function dayCounts(date) { const p = dayPlan(date); return !p.off && p.total > 0 && p.ratio >= 0.5; }
+// День засчитан: ≥50% шагов ИЛИ в режиме «Минимум» закрыт хотя бы 1 шаг (Джеймс Клир: «никогда не пропускай дважды» — 1% сохраняет цепочку)
+function dayCounts(date) { const p = dayPlan(date); return !p.off && p.total > 0 && (p.ratio >= 0.5 || (p.light && p.done >= 1)); }
 // Пропущенный день считается ОТРАБОТАННЫМ, если потом сделаны 2 дела из него (или все, если их меньше),
 // либо следующий день закрыт на 80%+. Отработанный день не рвёт серию.
 function repairInfo(date) {
@@ -238,6 +240,81 @@ function rangeRatio(from, to) {
   let sum = 0, n = 0;
   for (let d = from; d <= end; d = addDays(d, 1)) { if (d < firstDay()) continue; const p = dayPlan(d); if (p.total) { sum += p.ratio; n++; } }
   return n ? sum / n : 0;
+}
+
+// ---------- Психологическая стратегия: среда (+20 сек трения), «Если — То», правило 3:1 ----------
+function saveSettingsPatch(patch) {
+  if (!store.user) return;
+  const st = { ...(profile().settings || {}), ...patch };
+  save('profiles', { ...profile(), id: store.user.id, settings: st });
+}
+function envItems() {
+  const saved = profile().settings?.env_items;
+  return Array.isArray(saved) && saved.length ? saved : DEFAULT_ENV_CHECKS;
+}
+function envDoneMap(date = today()) {
+  return profile().settings?.env_done?.[date] || {};
+}
+function toggleEnvCheck(id, date = today(), forceVal = null) {
+  const all = { ...(profile().settings?.env_done || {}) };
+  const day = { ...(all[date] || {}) };
+  const next = forceVal === null ? !day[id] : !!forceVal;
+  if (next) day[id] = true; else delete day[id];
+  all[date] = day;
+  for (const k of Object.keys(all)) if (k < addDays(today(), -30)) delete all[k];
+  saveSettingsPatch({ env_done: all });
+  return next;
+}
+function ifThenList() {
+  const saved = profile().settings?.if_then;
+  return Array.isArray(saved) ? saved : DEFAULT_IF_THEN;
+}
+function saveIfThenList(list) { saveSettingsPatch({ if_then: list }); }
+function ifThenLog(date = today()) { return profile().settings?.if_then_done?.[date] || {}; }
+function toggleIfThenDone(id, date = today()) {
+  const all = { ...(profile().settings?.if_then_done || {}) };
+  const day = { ...(all[date] || {}) };
+  const next = !day[id];
+  if (next) day[id] = true; else delete day[id];
+  all[date] = day;
+  for (const k of Object.keys(all)) if (k < addDays(today(), -30)) delete all[k];
+  saveSettingsPatch({ if_then_done: all });
+  return next;
+}
+function aiTalkKey(d = today()) { return `myday:ai-talks:${store.user?.id || 'anon'}:${d}`; }
+function aiTalksToday(d = today()) {
+  const local = Number(lsGet(aiTalkKey(d), 0)) || 0;
+  const fromChat = (ai.msgs || []).filter(m => m.role === 'user' && m.created_at && tzDate(m.created_at) === d).length;
+  return Math.max(local, fromChat);
+}
+function bumpAiTalks(d = today()) { lsSet(aiTalkKey(d), aiTalksToday(d) + 1); }
+function microActionsToday(d = today()) {
+  const checksN = store.data.checks.filter(c => c.done && c.date === d).length;
+  const pomosN = store.data.pomodoros.filter(p => p.date === d).length;
+  const envN = Object.keys(envDoneMap(d)).length;
+  const itN = Object.keys(ifThenLog(d)).length;
+  return checksN + pomosN + envN + itN;
+}
+function rule31Info(d = today()) {
+  const actions = microActionsToday(d);
+  const talks = aiTalksToday(d);
+  const needFirst = actions === 0;
+  const balanced = actions >= Math.max(1, talks * 3);
+  const ratio = talks > 0 ? `${actions}:${talks}` : `${actions}:0`;
+  const pctFill = Math.min(100, Math.round((actions / Math.max(3, talks * 3)) * 100));
+  return { actions, talks, needFirst, balanced, ratio, pctFill };
+}
+function currentActionTarget(d = today()) {
+  const now = nowInTZ();
+  const plan = dayPlan(d);
+  if (d === now.date) {
+    const cur = plan.items.find(i => toMin(i.block.start_time) <= now.minutes && now.minutes < toMin(i.block.end_time) && i.steps.length);
+    if (cur) return { area: cur.area || 'other', label: cur.title };
+    const next = plan.items.find(i => toMin(i.block.start_time) > now.minutes && i.steps.length);
+    if (next) return { area: next.area || 'other', label: next.title };
+  }
+  const first = plan.items.find(i => i.steps.length && i.steps.some(s => !isDone(d, s.key))) || plan.items[0];
+  return first ? { area: first.area || 'other', label: first.title } : { area: isIelts() ? 'ielts' : 'other', label: 'Первый шаг на 2 мин' };
 }
 
 // ---------- Таймер помидорки ----------
@@ -282,7 +359,9 @@ function tick() {
       if (minsDone < 25) {
         timer.s = { ...s, mode: 'work', mins: 20, count: n, endsAt: nowMs + 20 * 60000 };
         if (canSave) save('pomodoros', { date: today(), area: s.area, minutes: minsDone });
-        toast(`${minsDone} мин позади — ты уже в процессе! Продолжаем ещё 20 минут 💪`);
+        toast(minsDone <= 2
+          ? '⚡ 2 минуты позади — сработал эффект Зейгарник! Можешь закрыть, или продолжаем ещё 20 мин 🔥'
+          : `${minsDone} мин позади — ты уже в процессе! Продолжаем ещё 20 минут 💪`);
         return tick();
       }
       const long = n % 4 === 0;
@@ -387,7 +466,11 @@ function renderInner() {
   const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
   if (ui.tab === 'unis' && !isIelts()) ui.tab = 'today';
   if (isIelts() && store.loaded && !store.data.schedule_blocks.length && !seeded) { seeded = true; seedSchedule(); return; }
-  document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === ui.tab); b.classList.toggle('active-m', ui.tab === 'unis' && b.dataset.tab === 'plan'); });
+  document.querySelectorAll('#nav button[data-tab]').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === ui.tab);
+    b.classList.toggle('active-m', (ui.tab === 'unis' || ui.tab === 'mindset') && b.dataset.tab === 'plan');
+  });
+  updateSidebar();
   if (!isAI) ai.open = false;
   if (isAI) {
     // раздел помощника не перерисовываем целиком при каждом обновлении данных — чтобы не терять ввод
@@ -395,13 +478,83 @@ function renderInner() {
     app.dataset.tab = 'ai'; app.innerHTML = '<div id="ai" class="ai-panel in-page ai-fs" aria-label="ИИ-помощник"></div>';
     openAI(); return;
   }
-  const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
+  const views = { today: todayView, progress: progressView, plan: planView, mindset: mindsetView, unis: unisView, settings: settingsView };
   const y = ui.resetScroll ? 0 : window.scrollY; ui.resetScroll = false;
   if (y === 0 && window.scrollY !== 0) window.scrollTo({ top: 0, behavior: 'instant' });
-  app.dataset.tab = ui.tab; app.dataset.sub = ui.tab === 'progress' ? (ui.progTab || 'stats') : '';
+  app.dataset.tab = ui.tab; app.dataset.sub = ui.tab === 'progress' ? (ui.progTab || 'stats') : (ui.tab === 'settings' && ui.settingsSub ? ui.settingsSub : '');
   app.innerHTML = (views[ui.tab] || todayView)();
   if (window.scrollY !== y) window.scrollTo({ top: y, behavior: 'instant' });
   tick();
+}
+
+function updateSidebar() {
+  if (!store.user) return;
+  const now = nowInTZ(); const d = now.date;
+  const plan = dayPlan(d); const st = streakInfo();
+  const envAll = envItems(); const envDone = Object.keys(envDoneMap(d)).length;
+  const r31 = rule31Info(d);
+  const tgt = currentActionTarget(d);
+  const curI = plan.items.find(i => toMin(i.block.start_time) <= now.minutes && now.minutes < toMin(i.block.end_time));
+  const nextI = plan.items.find(i => toMin(i.block.start_time) > now.minutes);
+
+  const sd = $('#side-date');
+  if (sd) sd.textContent = humanDate(d);
+  const setBadge = (id, txt, cls = '') => {
+    const el = $('#' + id); if (!el) return;
+    el.textContent = txt;
+    el.hidden = !txt;
+    el.className = `nav-badge${cls ? ' ' + cls : ''}`;
+  };
+  setBadge('nb-today', plan.total ? pct(plan.ratio) : '', plan.ratio >= 1 ? 'ok' : '');
+  setBadge('nb-progress', st.streak > 0 ? `🔥 ${st.streak}` : '');
+  setBadge('nb-mindset', `${envDone}/${envAll.length}`, envDone >= envAll.length ? 'ok' : '');
+  setBadge('nb-unis', isIelts() && store.data.universities.length ? String(store.data.universities.length) : '');
+  setBadge('nb-ai', r31.ratio, r31.balanced ? 'ok' : (r31.needFirst ? 'warn' : ''));
+
+  const dock = $('#side-dock');
+  if (!dock) return;
+  const why = (profile().settings?.why || '').trim();
+  const firstRule = ifThenList()[0];
+  const profName = profile().name || (store.user.email || '').split('@')[0] || 'Профиль';
+  const ini = profName.trim().charAt(0).toUpperCase();
+  const nowHint = curI
+    ? `Сейчас: ${curI.title} · ${Math.max(1, toMin(curI.block.end_time) - now.minutes)} мин`
+    : nextI
+      ? `Дальше в ${nextI.block.start_time}: ${nextI.title}`
+      : 'Все основные блоки пройдены';
+
+  dock.innerHTML = `
+    <div class="sd-card sd-focus">
+      <div class="sd-top">
+        <span class="sd-kicker">${curI ? '<i class="sd-dot"></i>Сейчас' : 'Фокус дня'}</span>
+        <span class="sd-stat mono">${plan.done}/${plan.total} · ${pct(plan.ratio)}</span>
+      </div>
+      <div class="sd-now" title="${esc(nowHint)}">${esc(nowHint)}</div>
+      <div class="sd-bar"><i style="width:${Math.round(plan.ratio * 100)}%"></i></div>
+      <button type="button" class="sd-cta" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">
+        ${icon('bolt', 'sm')} <span>Старт 2 мин</span>
+      </button>
+      <div class="sd-quick">
+        <button type="button" class="sd-mini ${!hasSeenMorning(d) ? 'fresh' : ''}" data-act="letter-day" title="Открыть письмо на сегодня">${icon('mail', 'sm')}<span>Письмо</span></button>
+        <button type="button" class="sd-mini" data-act="task-new" title="Добавить дело">${icon('plus', 'sm')}<span>Дело</span></button>
+        <button type="button" class="sd-mini ${plan.light ? 'on' : ''}" data-act="light-day" title="Режим минимума (1%)">${icon('auto', 'sm')}<span>Минимум</span></button>
+      </div>
+    </div>
+    <button type="button" class="sd-card sd-psy" data-act="go-tab" data-t="mindset">
+      <div class="sd-top">
+        <span class="sd-kicker">${icon('compass', 'sm')} Правило 3:1</span>
+        <span class="sd-pill ${r31.balanced ? 'ok' : (r31.needFirst ? 'warn' : '')}">${r31.needFirst ? 'Нужен 1 шаг' : `${r31.actions} дел / ${r31.talks} ИИ`}</span>
+      </div>
+      <div class="sd-bar sd-bar-psy"><i style="width:${r31.pctFill}%"></i></div>
+      <div class="sd-cue">${why ? `<b>Зачем:</b> ${esc(why)}` : (firstRule ? `<b>Если</b> ${esc(firstRule.trigger)} → ${esc(firstRule.action)}` : 'Открой 5 правил выхода из зоны комфорта')}</div>
+    </button>
+    <div class="sd-foot">
+      <button type="button" class="sd-user" data-act="go-tab" data-t="settings" title="${esc(store.user.email || '')}">
+        <span class="sd-av">${esc(ini)}</span>
+        <span class="sd-uname">${esc(profName)}</span>
+      </button>
+      ${syncBadge()}
+    </div>`;
 }
 let renderQueued = false;
 function scheduleRender() { if (renderQueued) return; renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); }
@@ -475,21 +628,40 @@ function todayView() {
   }
   const curI = plan.items[cur], nextI = plan.items[next];
   const examLeft = diffDays(EXAM_DAY, now.date);
+  const tgt = currentActionTarget(date);
 
   let nowCard = '';
   if (isToday && (curI || nextI)) {
+    const ctaTarget = curI || nextI;
     nowCard = `<div class="card now-card">
-      ${curI ? `<div class="now-title"><span class="dot" style="background:${AREAS[curI.area]?.color}"></span>Сейчас: <b>${esc(curI.title)}</b></div>
-      <div class="now-left">осталось <b>${toMin(curI.block.end_time) - now.minutes} мин</b>${nextI ? ` · дальше: ${esc(nextI.title)} в ${nextI.block.start_time}` : ''}</div>`
-        : `<div class="now-title">Свободно</div><div class="now-left">дальше: <b>${esc(nextI.title)}</b> в ${nextI.block.start_time} (через ${toMin(nextI.block.start_time) - now.minutes} мин)</div>`}
+      <div class="now-row">
+        <div class="grow">
+          ${curI ? `<div class="now-title"><span class="dot" style="background:${AREAS[curI.area]?.color}"></span>Сейчас: <b>${esc(curI.title)}</b></div>
+          <div class="now-left">осталось <b>${toMin(curI.block.end_time) - now.minutes} мин</b>${nextI ? ` · дальше: ${esc(nextI.title)} в ${nextI.block.start_time}` : ''}</div>`
+            : `<div class="now-title">Свободно</div><div class="now-left">дальше: <b>${esc(nextI.title)}</b> в ${nextI.block.start_time} (через ${toMin(nextI.block.start_time) - now.minutes} мин)</div>`}
+        </div>
+        <button class="btn small now-2m" data-act="timer-start" data-min="2" data-area="${esc(ctaTarget.area || 'other')}" data-label="${esc(ctaTarget.title)}">${icon('bolt', 'sm')} 2 мин</button>
+      </div>
     </div>`;
   }
 
   let banner = '';
   const y = addDays(date, -1); const ri = isToday && !dayCounts(y) && y >= firstDay() ? repairInfo(y) : null;
-  if (isToday && st.broken) banner = `<div class="banner warm"><b>Перезапуск.</b> Два дня пропуска — это не провал, провал — бросить на неделю. Сегодня только минимум: нажми «Тяжёлый день?» и сделай 2 шага. Серия начнётся заново — с сегодняшнего дня.</div>`;
-  else if (ri && ri.repaired) banner = `<div class="banner ok-banner">${icon('check')} <b>Вчерашний день отработан!</b> Серия сохранена. Вот это характер 💪</div>`;
-  else if (ri) banner = `<div class="banner warm"><b>Вчера пропуск — это нормально.</b> Отработай его: ${ri.need ? `сделай ${ri.need === 1 ? 'дело' : '2 дела'} в блоке «Догоняем» <span class="pill">${ri.done}/${ri.need}</span> или ` : ''}закрой сегодняшний день на 80%. Тогда серия сохранится.</div>`;
+  if (isToday && st.broken) {
+    banner = `<div class="banner warm"><b>Правило «Никогда не пропускай дважды» — перезапуск без вины.</b> За прошлые дни ругать себя нельзя: вина только толкает обратно в комфорт. Сделай сегодня 1% — нажми «Минимум» и закрой хотя бы 1 шаг. Цепочка важнее идеальности.
+      <div class="row gap wrap mt10">
+        <button class="btn small" data-act="light-day">${icon('auto', 'sm')} ${plan.light ? 'Минимум включён ✓' : 'Включить Минимум (1%)'}</button>
+        <button class="btn small" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">${icon('bolt', 'sm')} Старт 2 мин</button>
+      </div></div>`;
+  } else if (ri && ri.repaired) {
+    banner = `<div class="banner ok-banner">${icon('check')} <b>Вчерашний день отработан!</b> Цепочка сохранена. Вот это характер 💪</div>`;
+  } else if (ri) {
+    banner = `<div class="banner warm"><b>Никогда не пропускай дважды.</b> Срыв на 1 день — норма, не ругай себя. Чтобы цепочка не прервалась: включи «Минимум» и закрой хотя бы 1 шаг${ri.need ? `, или сделай ${ri.need === 1 ? 'дело' : '2 дела'} в «Догоняем» <span class="pill">${ri.done}/${ri.need}</span>` : ''}.
+      <div class="row gap wrap mt10">
+        <button class="btn small" data-act="light-day">${icon('auto', 'sm')} ${plan.light ? 'Минимум включён ✓' : 'Включить Минимум (1%)'}</button>
+        <button class="btn small" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">${icon('bolt', 'sm')} Старт 2 мин</button>
+      </div></div>`;
+  }
 
   const carryLeft = plan.carried.filter(c => !isDone(date, c.key));
   const carryShown = ui.carryAll ? plan.carried : [...carryLeft.slice(0, 3), ...plan.carried.filter(c => isDone(date, c.key))];
@@ -519,59 +691,78 @@ function todayView() {
         ${it.note ? `<div class="blk-note">${esc(it.note)}</div>` : ''}
         ${it.block.task ? `<div class="task-actions">${it.url && /^https?:\/\//i.test(it.url) ? `<a class="btn small" href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">${icon('send', 'sm')} Открыть ссылку</a>` : ''}<button class="btn small ghost" data-act="task-edit" data-id="${it.block.task.id}">${icon('edit', 'sm')} Изменить</button></div>` : ''}
         ${open && it.steps.length ? `<div class="steps">${it.steps.map(st2 => stepRow(date, st2)).join('')}
-          <div class="row gap wrap"><button class="btn small primary" data-act="timer-start" data-min="5" data-area="${it.area}" data-label="${esc(it.title)}">${icon('play', 'sm')} Начать с 5 минут</button>
+          <div class="row gap wrap"><button class="btn small primary" data-act="timer-start" data-min="2" data-area="${it.area}" data-label="${esc(it.title)}">${icon('bolt', 'sm')} Старт 2 мин</button>
           ${['ielts', 'code', 'mind', 'uni', 'books', 'other'].includes(it.area) ? `<button class="btn small ghost" data-act="timer-start" data-area="${it.area}" data-label="${esc(it.title)}">${icon('timer')} Помидорка 25/5</button>` : ''}</div>
         </div>` : ''}
       </div></div>`;
   }).join('');
 
   const nowLine = isToday ? `<div class="muted small center">Сейчас ${String(Math.floor(now.minutes / 60)).padStart(2, '0')}:${String(now.minutes % 60).padStart(2, '0')} (Душанбе)</div>` : '';
+  const helloTxt = isToday && name ? `Привет, ${name}! ${plan.ratio >= 1 ? 'День закрыт полностью — ты молодец 🌟' : plan.ratio >= 0.5 ? 'Половина дня уже сделана 👏' : 'Не думай про весь блок — начни ровно на 2 минуты.'}` : '';
 
-  return `<header class="top">
-      <div class="row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">${icon('chevL')}</button>
-      <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div>${isIelts() ? `<div class="muted small">${esc(PHASE_LABEL(date))}</div>` : ''}</div>
-      <button class="icon-btn" data-act="day-next" aria-label="Следующий день">${icon('chevR')}</button></div>
+  return `<header class="top today-top">
+      <div class="today-top-main">
+        <div class="row today-date-row"><button class="icon-btn" data-act="day-prev" aria-label="Предыдущий день">${icon('chevL')}</button>
+        <div class="grow center today-date-t"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div>${isIelts() ? `<div class="muted small">${esc(PHASE_LABEL(date))}</div>` : ''}</div>
+        <button class="icon-btn" data-act="day-next" aria-label="Следующий день">${icon('chevR')}</button></div>
+        ${helloTxt ? `<p class="hello desk-hello">${esc(helloTxt)}</p>` : ''}
+      </div>
       ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : `<div class="quick">
         <button class="qa qa-letter ${!hasSeenMorning(date) ? 'fresh' : ''}" data-act="letter-day"><span class="qa-ic">${icon('mail')}</span><span class="qa-t">Письмо</span></button>
         <button class="qa" data-act="task-new"><span class="qa-ic">${icon('plus')}</span><span class="qa-t">Дело</span></button>
         <button class="qa ${plan.light ? 'on' : ''}" data-act="light-day"><span class="qa-ic">${icon('auto')}</span><span class="qa-t">${plan.light ? 'Минимум ✓' : 'Минимум'}</span></button>
+        <button class="qa qa-2m" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}"><span class="qa-ic">${icon('bolt')}</span><span class="qa-t">Старт 2 мин</span></button>
       </div>`}
     </header>
     <div class="tgrid"><div class="tmain">
-    <div class="o1">${isToday && name ? `<p class="hello">Привет, ${esc(name)}! ${plan.ratio >= 1 ? 'День закрыт полностью — ты молодец 🌟' : plan.ratio >= 0.5 ? 'Половина дня уже сделана 👏' : 'Шаг за шагом — начни с 5 минут.'}</p>` : ''}</div>
+    <div class="o1">${helloTxt ? `<p class="hello mob-hello">${esc(helloTxt)}</p>` : ''}</div>
     <div class="o2"><div class="stats3">
       <div class="stat"><div class="ring" style="--p:${plan.ratio}"><span>${pct(plan.ratio)}</span></div><div class="muted small">день</div></div>
       <div class="stat"><div class="big fl">${icon('flame')} ${st.streak}</div><div class="muted small">дней подряд</div></div>
       ${isIelts() ? `<div class="stat"><div class="big">${examLeft > 0 ? examLeft : '✓'}</div><div class="muted small">${examLeft > 0 ? 'дн. до 10 января' : 'цель 10 января'}</div></div>`
     : `<div class="stat"><div class="big">${plan.done}/${plan.total}</div><div class="muted small">шагов сделано</div></div>`}
     </div></div>
-    <div class="o3">${overrideBanner(date)}${plan.light ? `<div class="card light-card"><b class="h-ic">${icon('auto')} Тяжёлый день — режим минимума</b><div class="small muted">Только самое важное и по 2 первых шага. Не идеально — зато не ноль. Завтра вернёмся к полному плану.</div></div>` : ''}</div><div class="o4">${banner}</div>
+    <div class="o3">${overrideBanner(date)}${plan.light ? `<div class="card light-card"><b class="h-ic">${icon('auto')} Тяжёлый день — режим минимума (1%)</b><div class="small muted">Только самое важное и по 2 первых шага. Закрой хотя бы 1 шаг — цепочка сохранится. Завтра вернёмся к полному плану.</div></div>` : ''}</div><div class="o4">${banner}</div>
     <div class="o9">${nowLine}</div>
     <section class="timeline o10">${timeline || emptyDay(date)}</section>
     </div><aside class="tside">
-    <div class="o5">${isToday ? motivationCard(date) : ''}${whyCard()}${nowCard}</div><div class="o6">${topCard}${carryCard}</div><div class="o7">${remCard(date, plan)}</div>
+    <div class="o5">${nowCard}${whyCard()}${isToday ? todayStrategyCard(date) : ''}</div><div class="o6">${topCard}${carryCard}</div><div class="o7">${remCard(date, plan)}</div>
     <div class="o8">${isIelts() && date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}</div>
     <div class="o11">${journalCard(date, now)}</div>
     <div class="muted small center pad o12">${syncBadge()}</div>
     </aside></div>`;
 }
 
-function motivationCard(date) {
-  const m = dailyMotivation(date);
-  return `<div class="card mot-card">
-    <div class="mot-top">
-      <span class="mot-tag">${icon('sparkles', 'sm')} Мотивация из интернета</span>
-      <button class="mot-refresh" data-act="letter-web" title="Найти свежую мотивацию в интернете" aria-label="Свежая мотивация">${icon('refresh', 'sm')}</button>
+function todayStrategyCard(date) {
+  const envs = envItems();
+  const doneMap = envDoneMap(date);
+  const envDone = envs.filter(e => doneMap[e.id]).length;
+  const rules = ifThenList();
+  const r31 = rule31Info(date);
+  const tgt = currentActionTarget(date);
+  const firstRule = rules[0];
+  return `<div class="card today-anti">
+    <div class="row gap">
+      <h3 class="grow h-ic">${icon('compass')} Выход из комфорта</h3>
+      <span class="pill ${r31.balanced ? 'ok' : ''}">3:1 · ${r31.actions}/${r31.talks}</span>
     </div>
-    <blockquote class="mot-q">«${esc(m.quote)}»</blockquote>
-    <div class="mot-meta">
-      <span class="mot-author">— ${esc(m.author)}</span>
-      ${m.source_url && /^https?:\/\//i.test(m.source_url) ? `<a class="mot-src" href="${esc(m.source_url)}" target="_blank" rel="noopener noreferrer">${esc(m.source_title || hostOf(m.source_url))} ↗</a>` : ''}
+    <div class="ta-env">
+      <div class="ta-sub">Среда (+20 сек трения) · ${envDone}/${envs.length}</div>
+      ${envs.slice(0, 2).map(it => {
+        const checked = !!doneMap[it.id];
+        return `<label class="step env-step ${checked ? 'done' : ''}">
+          <input type="checkbox" data-act="env-check" data-id="${esc(it.id)}" data-date="${date}" ${checked ? 'checked' : ''}>
+          <span class="box" aria-hidden="true"></span>
+          <span class="step-t">${esc(it.text)}</span>
+        </label>`;
+      }).join('')}
     </div>
-    ${m.micro_step ? `<div class="mot-step"><b>Шаг на 2 мин:</b> ${esc(m.micro_step)}</div>` : ''}
+    ${firstRule ? `<div class="ta-ifthen">
+      <span class="ta-if">ЕСЛИ</span> ${esc(firstRule.trigger)} <span class="ta-then">→ ТО</span> ${esc(firstRule.action)}
+    </div>` : ''}
     <div class="row gap wrap mt10">
-      <button class="btn small primary" data-act="letter-day">${icon('mail', 'sm')} Открыть письмо</button>
-      <button class="btn small" data-act="letter-web">${icon('sparkles', 'sm')} Ещё из интернета</button>
+      <button class="btn small primary" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">${icon('bolt', 'sm')} Старт 2 мин</button>
+      <button class="btn small" data-act="go-tab" data-t="mindset">${icon('compass', 'sm')} Вся стратегия</button>
     </div>
   </div>`;
 }
@@ -629,6 +820,7 @@ function journalCard(date, now) {
   const j = store.data.journal.find(x => x.date === date) || {};
   const open = ui.journalOpen || (date === now.date && now.minutes >= 21 * 60) || date < now.date && !j.went_well;
   const g = j.gratitude || [], t = j.tomorrow || [];
+  const deskReady = !!envDoneMap(date)['env-desk'];
   return `<div class="card">
     <button class="blk-head" data-act="journal-toggle"><span class="blk-title h-ic">${icon('moon')} Вечер: дневник и 3 задачи на завтра</span>${j.updated_at ? '<span class="pill ok">✓</span>' : ''}<span class="chev ${open ? 'open' : ''}">${icon('chevD')}</span></button>
     ${open ? `<form id="journal-form" class="form" data-date="${date}">
@@ -636,6 +828,7 @@ function journalCard(date, now) {
       <label>Что не получилось и почему?<textarea name="went_bad" rows="2">${esc(j.went_bad)}</textarea></label>
       <fieldset><legend>3 благодарности</legend>${[0, 1, 2].map(i => `<input name="g${i}" value="${esc(g[i])}" placeholder="${i + 1}. Я благодарен за…">`).join('')}</fieldset>
       <fieldset><legend>3 задачи на завтра${isIelts() ? ' (первая — про IELTS)' : ''}</legend>${[0, 1, 2].map(i => `<input name="t${i}" value="${esc(t[i])}" placeholder="${i + 1}.">`).join('')}</fieldset>
+      <label class="step env-step ${deskReady ? 'done' : ''}"><input type="checkbox" data-act="env-check" data-id="env-desk" data-date="${date}" ${deskReady ? 'checked' : ''}><span class="box" aria-hidden="true"></span><span class="step-t">Среда на завтра: тетрадь/книга открыты на столе, нужная вкладка открыта</span></label>
       <button class="btn primary wide" type="submit">Сохранить</button>
       <p class="muted small center">Строгость к плану, мягкость к себе после ошибки.</p>
     </form>` : ''}
@@ -672,30 +865,34 @@ function statsView() {
   const daysDone = Array.from({ length: 5 }, (_, i) => addDays(mon, i)).filter(d => d <= t && dayCounts(d)).length;
   const lastMock = store.data.mock_tests.filter(m => m.date >= mon && m.date <= sun).map(overall).filter(Boolean)[0];
 
+  const reviewCard = `<div class="card"><h3>Обзор недели</h3>
+        <form id="review-form" class="form" data-week="${mon}">
+          <div class="row gap"><div class="tile grow"><div class="big">${daysDone}/5</div><div class="muted small">будних дней</div></div>${isIelts() ? `<div class="tile grow"><div class="big">${lastMock ?? '–'}</div><div class="muted small">пробник</div></div>` : ''}</div>
+          <label>Что мешало?<textarea name="obstacles" rows="2">${esc(rv.obstacles)}</textarea></label>
+          <label>Что меняю на следующей неделе?<textarea name="changes" rows="2">${esc(rv.changes)}</textarea></label>
+          <input type="hidden" name="days_done" value="${daysDone}"><input type="hidden" name="mock_score" value="${lastMock ?? ''}">
+          <button class="btn primary wide" type="submit">Сохранить обзор</button>
+        </form>
+        ${store.data.weekly_reviews.filter(r => r.week_start !== mon).sort((a, b) => b.week_start.localeCompare(a.week_start)).map(r => `<details class="past-review"><summary>Неделя с ${humanDate(r.week_start).split(',')[0]} · ${r.days_done ?? '–'}/5 · пробник ${r.mock_score ?? '–'}</summary><p><b>Мешало:</b> ${esc(r.obstacles)}</p><p><b>Меняю:</b> ${esc(r.changes)}</p></details>`).join('')}
+      </div>`;
   return `<div class="tiles">
       <div class="tile"><div class="big">${pct(dayPlan(t).ratio)}</div><div class="muted small">сегодня</div></div>
       <div class="tile"><div class="big">${pct(weekR)}</div><div class="muted small">неделя</div></div>
       <div class="tile"><div class="big">${pct(monthR)}</div><div class="muted small">месяц</div></div>
       <div class="tile"><div class="big fl">${icon('flame')} ${st.streak}</div><div class="muted small">серия</div></div>
     </div>
-    <p class="muted small">День засчитан — сделано ≥ 50% шагов. Пропустил — <b>отработай</b>: 2 дела из блока «Догоняем» или следующий день на 80%. Один пропуск серию не рвёт, два подряд — да. День отдыха не засчитывается.</p>
-    <div class="card"><h3>Последние 14 дней</h3><div class="strip">${strip}</div><div class="legend2 small muted"><span><i class="lg"></i>сделано</span><span><i class="lg rep"></i>отработан</span><span><i class="lg offd"></i>отдых</span></div></div>
-    <div class="card"><h3>Часы за неделю</h3>${bars}<p class="muted small">Помидорок за неделю: ${poms.length} (${(poms.reduce((s, p) => s + p.minutes, 0) / 60).toFixed(1)} ч)</p></div>
-    ${isIelts() ? `<div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">${icon('plus')} Балл</button></div>
-      ${mockChart()}
-      <div class="mock-list">${store.data.mock_tests.slice().sort((a, b) => b.date.localeCompare(a.date)).map(m => `<button class="mock-row" data-act="mock-edit" data-id="${m.id}"><span>${humanDate(m.date).split(',')[0]}</span><span>L ${m.listening ?? '–'} · R ${m.reading ?? '–'} · W ${m.writing ?? '–'} · S ${m.speaking ?? '–'}</span><b>${overall(m) ?? '–'}</b></button>`).join('') || '<p class="muted small">Внеси баллы после субботнего теста — тут появится график.</p>'}</div>
-    </div>
-    <div class="card"><h3>Мандала 9×9</h3><p class="muted small">Клетки закрашиваются, когда делаешь связанные шаги. <span class="only-phone">Нажми на направление — откроются его 8 действий.</span><span class="only-wide">Нажми на клетку, чтобы отметить вручную.</span></p>${mandalaGrid()}</div>` : ''}
-    <div class="card"><h3>Обзор недели</h3>
-      <form id="review-form" class="form" data-week="${mon}">
-        <div class="row gap"><div class="tile grow"><div class="big">${daysDone}/5</div><div class="muted small">будних дней</div></div>${isIelts() ? `<div class="tile grow"><div class="big">${lastMock ?? '–'}</div><div class="muted small">пробник</div></div>` : ''}</div>
-        <label>Что мешало?<textarea name="obstacles" rows="2">${esc(rv.obstacles)}</textarea></label>
-        <label>Что меняю на следующей неделе?<textarea name="changes" rows="2">${esc(rv.changes)}</textarea></label>
-        <input type="hidden" name="days_done" value="${daysDone}"><input type="hidden" name="mock_score" value="${lastMock ?? ''}">
-        <button class="btn primary wide" type="submit">Сохранить обзор</button>
-      </form>
-      ${store.data.weekly_reviews.filter(r => r.week_start !== mon).sort((a, b) => b.week_start.localeCompare(a.week_start)).map(r => `<details class="past-review"><summary>Неделя с ${humanDate(r.week_start).split(',')[0]} · ${r.days_done ?? '–'}/5 · пробник ${r.mock_score ?? '–'}</summary><p><b>Мешало:</b> ${esc(r.obstacles)}</p><p><b>Меняю:</b> ${esc(r.changes)}</p></details>`).join('')}
-    </div>`;
+    <p class="muted small full-span">День засчитан — сделано ≥ 50% шагов (или хотя бы 1 шаг в режиме «Минимум» — правило Джеймса Клира). Пропустил — <b>отработай</b>: 2 дела из блока «Догоняем» или следующий день на 80%. Один пропуск серию не рвёт, два подряд — да. День отдыха не засчитывается.</p>
+    <div class="desk-cols"><div class="desk-col">
+      <div class="card"><h3>Последние 14 дней</h3><div class="strip">${strip}</div><div class="legend2 small muted"><span><i class="lg"></i>сделано</span><span><i class="lg rep"></i>отработан</span><span><i class="lg offd"></i>отдых</span></div></div>
+      <div class="card"><h3>Часы за неделю</h3>${bars}<p class="muted small">Помидорок за неделю: ${poms.length} (${(poms.reduce((s, p) => s + p.minutes, 0) / 60).toFixed(1)} ч)</p></div>
+      ${isIelts() ? reviewCard : ''}
+    </div><div class="desk-col">
+      ${isIelts() ? `<div class="card"><div class="row"><h3 class="grow">Пробные тесты IELTS</h3><button class="btn small" data-act="mock-add">${icon('plus')} Балл</button></div>
+        ${mockChart()}
+        <div class="mock-list">${store.data.mock_tests.slice().sort((a, b) => b.date.localeCompare(a.date)).map(m => `<button class="mock-row" data-act="mock-edit" data-id="${m.id}"><span>${humanDate(m.date).split(',')[0]}</span><span>L ${m.listening ?? '–'} · R ${m.reading ?? '–'} · W ${m.writing ?? '–'} · S ${m.speaking ?? '–'}</span><b>${overall(m) ?? '–'}</b></button>`).join('') || '<p class="muted small">Внеси баллы после субботнего теста — тут появится график.</p>'}</div>
+      </div>
+      <div class="card"><h3>Мандала 9×9</h3><p class="muted small">Клетки закрашиваются, когда делаешь связанные шаги. <span class="only-phone">Нажми на направление — откроются его 8 действий.</span><span class="only-wide">Нажми на клетку, чтобы отметить вручную.</span></p>${mandalaGrid()}</div>` : reviewCard}
+    </div></div>`;
 }
 
 function roundBand(x) { return Math.round(x * 2) / 2; }
@@ -772,32 +969,23 @@ function mandalaGrid() {
 
 // ---------- План ----------
 function planSeg(cur) {
-  return isIelts() ? `<div class="seg plan-seg">${[['plan', 'plan', 'План'], ['unis', 'unis', 'Вузы']].map(([k, ic, v]) => `<button class="${cur === k ? 'on' : ''}" data-act="go-tab" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div>` : '';
+  const tabs = [['plan', 'plan', 'План'], ['mindset', 'compass', 'Стратегия'], ...(isIelts() ? [['unis', 'unis', 'Вузы']] : [])];
+  return `<div class="seg plan-seg">${tabs.map(([k, ic, v]) => `<button class="${cur === k ? 'on' : ''}" data-act="go-tab" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div>`;
 }
 function planView() {
   const t = today(); const w = weekIdx(t); const mi = parseD(t).getUTCMonth(); const curMonth = mi === 11 ? 0 : mi + 1;
   const skills = store.data.skills;
-  return `<header class="top"><h1>План</h1>${planSeg('plan')}</header>
-    ${isIelts() ? `<div class="card"><h3>IELTS по неделям</h3>
-      ${WEEKS.map(x => `<div class="wk ${x.n === w && t <= EXAM_DAY ? 'cur' : ''}"><div class="wk-n">${x.n}</div><div><div class="small muted">${esc(x.dates)}</div><div>${esc(x.focus)}</div><div class="small"><b>Цель:</b> ${esc(x.goal)}</div></div></div>`).join('')}
-      <p class="muted small">Каждый день без исключений: Anki 20 слов + повтор, 10 минут Speaking с записью, 1 секция Listening или 1 текст Reading.</p>
-    </div>
-    <div class="card"><h3>6 месяцев</h3>
-      ${SIX_MONTHS.map((m, i) => `<details class="month ${i === curMonth ? 'cur' : ''}" ${i === curMonth ? 'open' : ''}><summary><b>${m.m}</b> — ${esc(m.main)}</summary>
-        <div class="kv"><span>${icon('code', 'sm')} Программирование</span><span>${esc(m.code)}</span><span>${icon('unis', 'sm')} Университеты</span><span>${esc(m.uni)}</span><span>${icon('book', 'sm')} Книги</span><span>${esc(m.books)}</span></div></details>`).join('')}
-      <p class="small goal-line">🎯 Цель одна — <b>6.5 10 января</b>. Это твой шанс, и план построен так, чтобы к концу декабря ты уже стабильно брал 6.5 на пробниках и пришёл на экзамен с запасом.</p>
-    </div>` : ''}
-    <div class="card"><div class="row"><h3 class="grow">Мои навыки</h3><button class="btn small primary" data-act="skill-new">${icon('plus')} Новый навык</button></div>
+  const skillsCard = `<div class="card"><div class="row"><h3 class="grow">Мои навыки</h3><button class="btn small primary" data-act="skill-new">${icon('plus')} Новый навык</button></div>
       ${skills.length ? skills.map(s => { const d = diffDays(t, s.start_date); const total = (s.plan?.days || s.months * 30); const h = Math.max(0, Math.min(d, total)) * s.daily_minutes / 60;
     return `<div class="skill"><div class="grow"><b>${esc(s.name)}</b><div class="muted small">${s.months} мес · ${s.daily_minutes} мин/день · ~${h.toFixed(1)} ч практики${h < 20 ? ` (до 20 ч осталось ${(20 - h).toFixed(1)})` : ' ✓ 20 часов пройдено'}</div>
       <div class="bar"><i style="width:${Math.min(100, (Math.max(0, d) / total) * 100)}%"></i></div></div>
       <button class="icon-btn" data-act="skill-del" data-id="${s.id}" aria-label="Удалить навык">${icon('trash')}</button></div>`; }).join('') : '<p class="muted small">Добавь навык (например, «рисование» или «публичные выступления») — приложение построит план и добавит блок в твой день.</p>'}
-    </div>
-    <div class="card"><h3>Как учиться чему угодно</h3>
+    </div>`;
+  const learnCard = `<div class="card"><h3>Как учиться чему угодно</h3>
       <ol class="method">${LEARN_METHOD.map(x => `<li><b>${esc(x.t)}</b><p>${esc(x.d)}</p></li>`).join('')}</ol>
       <p class="muted small">Каждый новый навык строится по этим 6 шагам.</p>
-    </div>
-    <div class="card"><h3>Как читать, чтобы понимать и помнить</h3>
+    </div>`;
+  const readCard = `<div class="card"><h3>Как читать, чтобы понимать и помнить</h3>
       <ol class="method small">
         <li>До чтения 2 минуты: просмотри содержание, спроси себя «что я хочу узнать?»</li>
         <li>Подчёркивай только главную мысль абзаца.</li>
@@ -805,8 +993,205 @@ function planView() {
         <li>Метод Фейнмана: объясни, как младшему брату.</li>
         <li>Найди один пример идеи из своей жизни.</li>
         <li>Через неделю перечитай свои заметки 5 минут.</li>
-        <li>Обсуди главу с Claude: попроси задать вопросы и найти ошибки.</li>
+        <li>Обсуди главу с ИИ-помощником: попроси задать вопросы и найти ошибки.</li>
       </ol></div>`;
+  const stratCta = `<button class="card nav-card" data-act="go-tab" data-t="mindset">
+      <div class="row gap">
+        <span class="nav-card-ic">${icon('compass')}</span>
+        <div class="grow">
+          <b>Психологическая стратегия выхода из зоны комфорта</b>
+          <div class="small muted">3 механизма мозга + 5 рабочих правил: 2 минуты, 20 сек трения, «Если — То», «Никогда не пропускай дважды» и 3:1</div>
+        </div>
+        ${icon('chevR', 'sm')}
+      </div>
+    </button>`;
+  const ieltsWeeks = `<div class="card"><h3>IELTS по неделям</h3>
+      ${WEEKS.map(x => `<div class="wk ${x.n === w && t <= EXAM_DAY ? 'cur' : ''}"><div class="wk-n">${x.n}</div><div><div class="small muted">${esc(x.dates)}</div><div>${esc(x.focus)}</div><div class="small"><b>Цель:</b> ${esc(x.goal)}</div></div></div>`).join('')}
+      <p class="muted small">Каждый день без исключений: Anki 20 слов + повтор, 10 минут Speaking с записью, 1 секция Listening или 1 текст Reading.</p>
+    </div>`;
+  const sixM = `<div class="card"><h3>6 месяцев</h3>
+      ${SIX_MONTHS.map((m, i) => `<details class="month ${i === curMonth ? 'cur' : ''}" ${i === curMonth ? 'open' : ''}><summary><b>${m.m}</b> — ${esc(m.main)}</summary>
+        <div class="kv"><span>${icon('code', 'sm')} Программирование</span><span>${esc(m.code)}</span><span>${icon('unis', 'sm')} Университеты</span><span>${esc(m.uni)}</span><span>${icon('book', 'sm')} Книги</span><span>${esc(m.books)}</span></div></details>`).join('')}
+      <p class="small goal-line">🎯 Цель одна — <b>6.5 10 января</b>. Это твой шанс, и план построен так, чтобы к концу декабря ты уже стабильно брал 6.5 на пробниках и пришёл на экзамен с запасом.</p>
+    </div>`;
+  return `<header class="top"><h1>План</h1>${planSeg('plan')}</header>
+    <div class="desk-cols">
+      <div class="desk-col">${isIelts() ? ieltsWeeks + sixM : skillsCard + stratCta}</div>
+      <div class="desk-col">${isIelts() ? stratCta + skillsCard + learnCard + readCard : learnCard + readCard}</div>
+    </div>`;
+}
+
+// ---------- Стратегия выхода из зоны комфорта ----------
+function mindsetView() {
+  const t = today();
+  const plan = dayPlan(t);
+  const st = streakInfo();
+  const tgt = currentActionTarget(t);
+  const envs = envItems();
+  const envMap = envDoneMap(t);
+  const envDone = envs.filter(e => envMap[e.id]).length;
+  const rules = ifThenList();
+  const itDone = ifThenLog(t);
+  const r31 = rule31Info(t);
+  const blocks = plan.items.filter(i => i.steps.length && i.area !== 'rest').slice(0, 5);
+  const days7 = Array.from({ length: 7 }, (_, i) => addDays(t, i - 6));
+
+  const ruleActionHtml = r => {
+    if (r.id === '2min') return `<button class="btn small primary" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">${icon('bolt', 'sm')} Старт 2 мин: ${esc(tgt.label)}</button>`;
+    if (r.id === 'env') return `<span class="pill ${envDone >= envs.length ? 'ok' : ''}">Среда сегодня: ${envDone}/${envs.length}</span><button class="btn small" data-act="env-add">${icon('plus', 'sm')} Свой пункт среды</button>`;
+    if (r.id === 'ifthen') return `<button class="btn small" data-act="ifthen-new">${icon('plus', 'sm')} Добавить «Если — То»</button>`;
+    if (r.id === 'never2') return `<button class="btn small ${plan.light ? 'primary' : ''}" data-act="light-day">${icon('auto', 'sm')} ${plan.light ? 'Минимум включён ✓' : 'Включить «Минимум» (1%)'}</button>`;
+    if (r.id === 'rule31') return `<span class="pill ${r31.balanced ? 'ok' : ''}">Сегодня: ${r31.actions} действ. / ${r31.talks} ИИ</span><button class="btn small primary" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">${icon('bolt', 'sm')} 1 микродействие</button>`;
+    return '';
+  };
+
+  return `<header class="top"><h1>Выход из зоны комфорта</h1>${planSeg('mindset')}</header>
+    <div class="card mindset-hero full-span">
+      <div class="mh-top">
+        <div class="grow">
+          <div class="mh-sub">Психологическая стратегия · для тех, кто хочет, но не может</div>
+          <h2>Система без «силы воли»</h2>
+          <p class="small muted">Не борись с мозгом в лоб — обойди миндалину через 2 минуты, среду (+20 сек трения), программы «Если — То», правило «Никогда не пропускай дважды» и баланс 3:1.</p>
+        </div>
+        <div class="mh-actions">
+          <button class="btn primary" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">${icon('bolt')} Старт 2 мин</button>
+          <button class="btn ${plan.light ? 'primary' : ''}" data-act="light-day">${icon('auto')} ${plan.light ? 'Минимум ✓' : 'Минимум (1%)'}</button>
+        </div>
+      </div>
+      <div class="mh-metrics">
+        <div class="mh-stat"><b>${r31.actions}</b><span>микродействий сегодня</span></div>
+        <div class="mh-stat"><b>${envDone}/${envs.length}</b><span>среда готова</span></div>
+        <div class="mh-stat"><b>🔥 ${st.streak}</b><span>цепочка дней</span></div>
+        <div class="mh-stat"><b>${r31.ratio}</b><span>баланс 3:1 (дела : ИИ)</span></div>
+      </div>
+    </div>
+
+    <div class="mindset-grid">
+      <div class="mindset-guide">
+        <div class="card">
+          <h3 class="h-ic">${icon('brain')} Почему так происходит: 3 механизма мозга</h3>
+          <p class="small muted">${esc(COMFORT_INTRO)}</p>
+          <div class="mech-list">
+            ${COMFORT_MECHANISMS.map((m, idx) => `<div class="mech-item">
+              <div class="mech-ic">${icon(m.icon, 'sm')}</div>
+              <div class="grow">
+                <div class="mech-t">${idx + 1}. ${esc(m.title)}</div>
+                <p>${esc(m.text)}</p>
+              </div>
+            </div>`).join('')}
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 class="h-ic">${icon('compass')} Пошаговая стратегия без «силы воли»</h3>
+          <div class="rule-list">
+            ${COMFORT_RULES.map(r => `<div class="rule-item">
+              <div class="rule-head">
+                <span class="rule-num">${r.n}</span>
+                <div class="grow">
+                  <div class="rule-tag">${esc(r.tag)}</div>
+                  <h4>${esc(r.title)}</h4>
+                </div>
+              </div>
+              <p class="rule-txt">${esc(r.text)}</p>
+              ${r.bullets ? `<ul class="rule-bullets">${r.bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
+              <div class="row gap wrap rule-act">${ruleActionHtml(r)}</div>
+            </div>`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="mindset-tools">
+        <div class="card tool-2m">
+          <h3 class="h-ic">${icon('bolt')} 1. Правило 2 минут (эффект Зейгарник)</h3>
+          <p class="small muted">Договорись с собой честно: ровно 2 минуты. Прозвенит таймер — имеешь полное право всё закрыть. В 7–8 из 10 случаев мозг сам захочет продолжить.</p>
+          <div class="quick-2m-list">
+            ${blocks.length ? blocks.map(b => `<button class="q2m-btn" data-act="timer-start" data-min="2" data-area="${esc(b.area || 'other')}" data-label="${esc(b.title)}">
+              <span class="dot" style="background:${AREAS[b.area]?.color || 'var(--accent)'}"></span>
+              <span class="grow"><b>${esc(b.title)}</b><small class="muted">${b.block.start_time}–${b.block.end_time}</small></span>
+              <span class="pill ok">2 мин ▶</span>
+            </button>`).join('') : `<button class="btn primary wide" data-act="timer-start" data-min="2" data-area="other" data-label="Старт на 2 минуты">${icon('bolt')} Запустить 2 минуты прямо сейчас</button>`}
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row gap">
+            <h3 class="grow h-ic">${icon('shield')} 2. Среда (+20 секунд трения)</h3>
+            <button class="btn small" data-act="env-add">${icon('plus', 'sm')} Добавить</button>
+          </div>
+          <p class="small muted">Сделай комфорт неудобным (+20 сек усилий), а нужное дело — в один клик.</p>
+          <div class="env-list">
+            ${envs.map(it => {
+              const checked = !!envMap[it.id];
+              const isCustom = !DEFAULT_ENV_CHECKS.some(d => d.id === it.id);
+              return `<div class="env-row">
+                <label class="step env-step grow ${checked ? 'done' : ''}">
+                  <input type="checkbox" data-act="env-check" data-id="${esc(it.id)}" data-date="${t}" ${checked ? 'checked' : ''}>
+                  <span class="box" aria-hidden="true"></span>
+                  <span class="step-t">${it.timing ? `<small class="env-time">${esc(it.timing)}</small>` : ''}${esc(it.text)}</span>
+                </label>
+                ${isCustom ? `<button class="icon-btn sm" data-act="env-del" data-id="${esc(it.id)}" aria-label="Удалить">${icon('trash')}</button>` : ''}
+              </div>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row gap">
+            <h3 class="grow h-ic">${icon('target')} 3. Мои программы «Если — То»</h3>
+            <button class="btn small primary" data-act="ifthen-new">${icon('plus', 'sm')} Добавить</button>
+          </div>
+          <p class="small muted">Метод Питера Гольвитцера: решение принимается заранее, чтобы в момент лени не спорить с мозгом.</p>
+          <div class="ifthen-list">
+            ${rules.map(r => {
+              const done = !!itDone[r.id];
+              return `<div class="ifthen-card ${done ? 'done' : ''}">
+                <div class="ifthen-line"><span class="ifthen-b if">ЕСЛИ</span><span>${esc(r.trigger)}</span></div>
+                <div class="ifthen-line"><span class="ifthen-b then">ТО</span><span>${esc(r.action)}</span></div>
+                <div class="row gap wrap ifthen-acts">
+                  <button class="btn small ${done ? 'primary' : ''}" data-act="ifthen-hit" data-id="${esc(r.id)}">${icon('check', 'sm')} ${done ? 'Сработало сегодня ✓' : 'Сработало!'}</button>
+                  <button class="btn small" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(r.trigger.slice(0, 40))}">${icon('bolt', 'sm')} 2 мин</button>
+                  <span class="grow"></span>
+                  <button class="icon-btn sm" data-act="ifthen-edit" data-id="${esc(r.id)}" aria-label="Изменить">${icon('edit')}</button>
+                  <button class="icon-btn sm" data-act="ifthen-del" data-id="${esc(r.id)}" aria-label="Удалить">${icon('trash')}</button>
+                </div>
+              </div>`;
+            }).join('') || '<p class="muted small">Добавь первое правило «Если — То».</p>'}
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 class="h-ic">${icon('flame')} 4. Никогда не пропускай дважды</h3>
+          <p class="small muted">Срыв на 1 день — норма, не ругай себя. На следующий день сделай хотя бы 1% — нажми «Минимум» и закрой 1 шаг.</p>
+          <div class="chain7">
+            ${days7.map(d => {
+              const p = dayPlan(d);
+              const ok = d < t ? dayOk(d) : dayCounts(d);
+              const cls = d === t ? (ok ? 'ok today' : 'today') : p.off ? 'off' : ok ? (p.light ? 'ok min' : 'ok') : 'miss';
+              return `<div class="c7-day ${cls}" title="${humanDate(d)}: ${pct(p.ratio)}"><span>${DOW_SHORT[parseD(d).getUTCDay()]}</span><b>${parseD(d).getUTCDate()}</b></div>`;
+            }).join('')}
+          </div>
+          <div class="row gap wrap mt10">
+            <button class="btn small ${plan.light ? 'primary' : ''}" data-act="light-day">${icon('auto', 'sm')} ${plan.light ? 'Режим «Минимум» включён ✓' : 'Включить «Минимум» (1%)'}</button>
+            <button class="btn small" data-act="go-tab" data-t="today">К шагам дня →</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row gap">
+            <h3 class="grow h-ic">${icon('sparkles')} 5. Правило 3:1 (действие → чат)</h3>
+            <span class="pill ${r31.balanced ? 'ok' : ''}">${r31.ratio}</span>
+          </div>
+          <p class="small muted">${r31.needFirst
+            ? 'Прежде чем писать ИИ или строить новый план, сделай 1 маленькое физическое действие (галочка или 2-минутный таймер).'
+            : r31.balanced
+              ? 'Отличный баланс! Мозг связывает дофамин с реальным выполнением, а не с планированием.'
+              : 'Добавь ещё 1–2 маленьких действия, чтобы опережать разговоры о целях в 3 раза.'}</p>
+          <div class="r31-bar"><i style="width:${r31.pctFill}%"></i></div>
+          <div class="row small muted r31-meta"><span>Микродействий сегодня: <b>${r31.actions}</b></span><span class="grow"></span><span>Сообщений ИИ: <b>${r31.talks}</b></span></div>
+        </div>
+      </div>
+    </div>`;
 }
 
 
@@ -882,7 +1267,7 @@ function historyView() {
         <span class="chev ${open ? 'open' : ''}">${icon('chevD')}</span></button>
       ${open ? `<div class="hday-body">
         ${showDone ? (done.length ? `<div class="hsec"><div class="hsec-t">${icon('check', 'sm')} Сделано: ${done.length}</div>${(ui.histAll?.has(d) ? done : done.slice(0, 8)).map(c => `<div class="hrow"><span class="htime">${tzTime(c.updated_at)}</span><span>${esc(stepTextFor(d, c.step_key))}</span></div>`).join('')}${done.length > 8 && !ui.histAll?.has(d) ? `<button class="link small" data-act="hist-all" data-d="${d}">Показать все ${done.length}</button>` : ''}</div>`
-          : `<div class="hsec muted small">${d === t ? 'Сегодня пока ничего не отмечено — начни с 5 минут.' : 'Ничего не отмечено.'}</div>`) : ''}
+          : `<div class="hsec muted small">${d === t ? 'Сегодня пока ничего не отмечено — начни с 2 минут.' : 'Ничего не отмечено.'}</div>`) : ''}
         ${f === 'all' && j && (j.went_well || j.went_bad) ? `<div class="hsec"><div class="hsec-t">${icon('moon', 'sm')} Дневник</div>${j.went_well ? `<div class="hrow"><span class="htime">+</span><span>${esc(j.went_well)}</span></div>` : ''}${j.went_bad ? `<div class="hrow"><span class="htime">−</span><span>${esc(j.went_bad)}</span></div>` : ''}</div>` : ''}
         ${showAi && ai.length ? `<div class="hsec ai"><div class="hsec-t">${icon('sparkles', 'sm')} Помощник изменил</div>${ai.map(l => `<div class="hchg"><div class="hrow"><span class="htime">${tzTime(l.created_at)}</span><span><b>${esc(AI_ACTION_NAMES[l.action] || l.action)}:</b> ${esc(l.summary)}</span></div>
             ${l.reason ? `<div class="hwhy"><b>Почему:</b> ${esc(l.reason)}</div>` : ''}${l.request ? `<div class="hwhy muted">По просьбе: «${esc(l.request)}»</div>` : ''}${l.chat_id ? `<button class="link small" data-act="hist-chat" data-id="${l.chat_id}">Открыть чат</button>` : ''}</div>`).join('')}</div>` : ''}
@@ -976,19 +1361,19 @@ function badgesView() {
   const list = badgeList(); const got = list.reduce((a, b) => a + b.level, 0); const max = list.length * 4;
   const near = list.filter(b => b.next).sort((a, b) => b.prog - a.prog)[0];
   const cats = [...new Set(list.map(b => b.cat))];
-  return `<div class="card badges-top">
+  return `<div class="card badges-top full-span">
       <div class="row gap"><div class="bt-ring" style="--p:${got / max}"><span>${got}</span></div>
       <div class="grow"><b>Уровней открыто: ${got} из ${max}</b><div class="small muted">${list.filter(b => b.level).length} из ${list.length} значков. Каждый значок — 4 уровня: бронза, серебро, золото, бриллиант.</div></div></div>
       ${near ? `<div class="bt-near">${medal(near, near.level, 'sm')}<div class="grow"><div class="small muted">Ближе всего</div><b>${esc(near.title)} — ${TIERS[near.level][1].toLowerCase()}</b>
         <div class="bprog"><i style="width:${Math.round(near.prog * 100)}%"></i></div><div class="small muted">${esc(near.hint)}: ${fmtV(near, near.value)} / ${fmtV(near, near.next)}</div></div></div>` : ''}
     </div>
-    ${cats.map(c => `<div class="card"><h3>${esc(c)}</h3><div class="bgrid">${list.filter(b => b.cat === c).map(b => `
+    <div class="desk-grid">${cats.map(c => `<div class="card"><h3>${esc(c)}</h3><div class="bgrid">${list.filter(b => b.cat === c).map(b => `
       <button class="badge ${b.level ? 'got' : 'locked'}" data-act="badge" data-id="${b.id}">
         ${medal(b, b.level)}
         <b>${esc(b.title)}</b>
         <span class="small muted">${b.level ? TIERS[b.level - 1][1] : 'Не открыт'}</span>
         ${b.next ? `<span class="bprog"><i style="width:${Math.round(b.prog * 100)}%"></i></span><span class="tiny muted">${fmtV(b, b.value)} / ${fmtV(b, b.next)}</span>` : '<span class="tiny max">Максимум 💎</span>'}
-      </button>`).join('')}</div></div>`).join('')}`;
+      </button>`).join('')}</div></div>`).join('')}</div>`;
 }
 // открытие новых уровней: праздник один раз, значок остаётся навсегда
 let badgeTimer = null;
@@ -1040,7 +1425,7 @@ function localReport(ws) {
   return { score: Math.round(avg * 10), title: 'Итоги недели', ai: false,
     summary: `Засчитано дней: ${ok} из ${days.length}, средний процент ${pct(avg)}. ${avg >= .6 ? 'Хороший темп — держи ритм.' : 'Неделя была непростой — это нормально, главное вернуться.'}`,
     wins: best && best[1].ratio > 0 ? [`Лучший день — ${humanDate(best[0]).split(',')[0]}: ${pct(best[1].ratio)}`] : [], struggles: avg < .5 ? ['Много пропущенных шагов'] : [],
-    insights: [], next: ['Начинай каждый день с правила 5 минут', 'Ставь 3 главные задачи вечером', 'Не пропускай два дня подряд'], focus: 'Ритм', message: 'ИИ сейчас недоступен — это краткий отчёт по твоим цифрам.' };
+    insights: [], next: ['Начинай каждый день с правила 2 минут', 'Убирай телефон в другую комнату (+20 сек трения)', 'Никогда не пропускай два дня подряд'], focus: 'Ритм', message: 'ИИ сейчас недоступен — это краткий отчёт по твоим цифрам.' };
 }
 async function loadReport(ws, force) {
   rep.loading = ws; render();
@@ -1056,25 +1441,28 @@ function reportView() {
   const r = rep.cache[ws];
   if (!r && rep.loading !== ws && navigator.onLine && !rep.checked.has(ws)) { rep.checked.add(ws); setTimeout(() => { if (!rep.cache[ws] && rep.loading !== ws) sb.from('ai_reports').select('data').eq('week_start', ws).maybeSingle().then(x => { if (x.data?.data) { rep.cache[ws] = x.data.data; render(); } }); }, 0); }
   const sunday = addDays(ws, 6);
-  const wk = `<div class="rep-weeks">${weeks.map(w => `<button class="chip ${w === ws ? 'on' : ''}" data-act="rep-week" data-w="${w}">${w === cur ? 'Эта неделя' : `${shortDay(w)} – ${shortDay(addDays(w, 6))}`}</button>`).join('')}</div>`;
-  if (rep.loading === ws) return wk + `<div class="card center rep-loading"><div class="ai-big">${icon('sparkles')}</div><b>Помощник анализирует неделю…</b><p class="small muted">Смотрю на дни, часы, пропуски, дневник и пробники.</p><div class="typing"><i></i><i></i><i></i></div></div>`;
-  if (!r) return wk + `<div class="card center"><div class="ai-big">${icon('clipboard')}</div><h3>Отчёт за неделю ${shortDay(ws)} – ${shortDay(sunday)}</h3>
+  const wk = `<div class="rep-weeks full-span">${weeks.map(w => `<button class="chip ${w === ws ? 'on' : ''}" data-act="rep-week" data-w="${w}">${w === cur ? 'Эта неделя' : `${shortDay(w)} – ${shortDay(addDays(w, 6))}`}</button>`).join('')}</div>`;
+  if (rep.loading === ws) return wk + `<div class="card center rep-loading full-span"><div class="ai-big">${icon('sparkles')}</div><b>Помощник анализирует неделю…</b><p class="small muted">Смотрю на дни, часы, пропуски, дневник и пробники.</p><div class="typing"><i></i><i></i><i></i></div></div>`;
+  if (!r) return wk + `<div class="card center full-span"><div class="ai-big">${icon('clipboard')}</div><h3>Отчёт за неделю ${shortDay(ws)} – ${shortDay(sunday)}</h3>
     <p class="small muted">Помощник посмотрит, как прошла неделя: победы, что мешало, закономерности и 3 конкретных шага на следующую неделю.${ws === cur ? ' Неделя ещё идёт — отчёт будет по прошедшим дням.' : ''}</p>
     <button class="btn primary" data-act="rep-make" data-w="${ws}">${icon('sparkles')} Сформировать отчёт</button></div>`;
   const li = (arr, ic, cls) => arr?.length ? arr.map(x => `<li class="${cls}">${icon(ic, 'sm')}<span>${esc(x)}</span></li>`).join('') : '';
-  return wk + `<div class="card rep-head">
-      <div class="row gap"><div class="rep-score" style="--p:${(r.score || 0) / 10}"><span>${r.score ?? '–'}<small>/10</small></span></div>
-      <div class="grow"><div class="small muted">Неделя ${shortDay(ws)} – ${shortDay(sunday)}</div><h2>${esc(r.title)}</h2>${r.focus ? `<span class="pill focus">${icon('target', 'sm')} Фокус: ${esc(r.focus)}</span>` : ''}</div></div>
-      <p class="rep-sum">${esc(r.summary)}</p>
-      ${r.err ? `<p class="small muted">⚠︎ ИИ сейчас недоступен — показан краткий отчёт по цифрам. Попробуй «Обновить» позже.</p>` : ''}
-    </div>
-    ${r.wins?.length ? `<div class="card"><h3 class="h-ic">${icon('star')} Победы</h3><ul class="rep-list">${li(r.wins, 'check', 'win')}</ul></div>` : ''}
-    ${r.struggles?.length ? `<div class="card"><h3 class="h-ic">${icon('auto')} Что мешало</h3><ul class="rep-list">${li(r.struggles, 'chevR', 'str')}</ul></div>` : ''}
-    ${r.insights?.length ? `<div class="card"><h3 class="h-ic">${icon('brain')} Наблюдения</h3><ul class="rep-list">${li(r.insights, 'sparkles', 'ins')}</ul></div>` : ''}
-    ${r.next?.length ? `<div class="card rep-next"><h3 class="h-ic">${icon('target')} 3 шага на следующую неделю</h3><ol class="rep-steps">${r.next.map(x => `<li>${esc(x)}</li>`).join('')}</ol>
-      <button class="btn primary wide" data-act="rep-take" data-w="${ws}">${icon('plus')} Взять в «3 задачи» на понедельник</button></div>` : ''}
-    ${r.message ? `<div class="card rep-msg"><p>${esc(r.message)}</p><div class="l-sign">— твой помощник ✨${r.model ? ` · ${esc(modelName(r.model))}` : ''}</div></div>` : ''}
-    <button class="btn wide" data-act="rep-make" data-w="${ws}" data-force="1">${icon('refresh')} Обновить отчёт</button>`;
+  return wk + `<div class="desk-cols"><div class="desk-col">
+      <div class="card rep-head">
+        <div class="row gap"><div class="rep-score" style="--p:${(r.score || 0) / 10}"><span>${r.score ?? '–'}<small>/10</small></span></div>
+        <div class="grow"><div class="small muted">Неделя ${shortDay(ws)} – ${shortDay(sunday)}</div><h2>${esc(r.title)}</h2>${r.focus ? `<span class="pill focus">${icon('target', 'sm')} Фокус: ${esc(r.focus)}</span>` : ''}</div></div>
+        <p class="rep-sum">${esc(r.summary)}</p>
+        ${r.err ? `<p class="small muted">⚠︎ ИИ сейчас недоступен — показан краткий отчёт по цифрам. Попробуй «Обновить» позже.</p>` : ''}
+      </div>
+      ${r.message ? `<div class="card rep-msg"><p>${esc(r.message)}</p><div class="l-sign">— твой помощник ✨${r.model ? ` · ${esc(modelName(r.model))}` : ''}</div></div>` : ''}
+      <button class="btn wide" data-act="rep-make" data-w="${ws}" data-force="1">${icon('refresh')} Обновить отчёт</button>
+    </div><div class="desk-col">
+      ${r.wins?.length ? `<div class="card"><h3 class="h-ic">${icon('star')} Победы</h3><ul class="rep-list">${li(r.wins, 'check', 'win')}</ul></div>` : ''}
+      ${r.struggles?.length ? `<div class="card"><h3 class="h-ic">${icon('auto')} Что мешало</h3><ul class="rep-list">${li(r.struggles, 'chevR', 'str')}</ul></div>` : ''}
+      ${r.insights?.length ? `<div class="card"><h3 class="h-ic">${icon('brain')} Наблюдения</h3><ul class="rep-list">${li(r.insights, 'sparkles', 'ins')}</ul></div>` : ''}
+      ${r.next?.length ? `<div class="card rep-next"><h3 class="h-ic">${icon('target')} 3 шага на следующую неделю</h3><ol class="rep-steps">${r.next.map(x => `<li>${esc(x)}</li>`).join('')}</ol>
+        <button class="btn primary wide" data-act="rep-take" data-w="${ws}">${icon('plus')} Взять в «3 задачи» на понедельник</button></div>` : ''}
+    </div></div>`;
 }
 // воскресенье вечером (или понедельник) — письмо «отчёт готов»
 async function checkWeekly() {
@@ -1133,79 +1521,82 @@ function settingsView() {
   const calls = (store.data.ai_calls || []).slice().sort((a, b) => a.time.localeCompare(b.time));
   const iosNeedsInstall = isIOS() && !isStandalone();
   return `<header class="top"><h1>Настройки</h1></header>
-    <div class="card"><form id="profile-form" class="form"><label>Name<input name="name" value="${esc(p.name)}" placeholder="Name" autocomplete="nickname"></label><button class="btn small" type="submit">Сохранить</button></form>
-      <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
-    ${isOwner() ? `<button class="card nav-card" data-act="settings-users">
-      <div class="row gap">
-        <span class="nav-card-ic">${icon('users')}</span>
-        <div class="grow">
-          <b>Пользователи</b>
-          <div class="small muted">Пользователи Gemini и их лимиты (∞, тысячи, сотни, десятки)</div>
+    <div class="desk-cols"><div class="desk-col">
+      <div class="card"><form id="profile-form" class="form"><label>Name<input name="name" value="${esc(p.name)}" placeholder="Name" autocomplete="nickname"></label><button class="btn small" type="submit">Сохранить</button></form>
+        <div class="muted small">Аккаунт: ${esc(store.user.email)}</div></div>
+      ${isOwner() ? `<button class="card nav-card" data-act="settings-users">
+        <div class="row gap">
+          <span class="nav-card-ic">${icon('users')}</span>
+          <div class="grow">
+            <b>Пользователи</b>
+            <div class="small muted">Пользователи Gemini и их лимиты (∞, тысячи, сотни, десятки)</div>
+          </div>
+          ${icon('chevR', 'sm')}
         </div>
-        ${icon('chevR', 'sm')}
+      </button>` : ''}
+      <div class="card"><h3 class="h-ic">${icon('sparkles')} Помощник</h3>
+        <label class="small muted" for="settings-model">Модель Gemini (если она занята — автоматически ответит другая)</label>
+        <select id="settings-model" class="mt6">${['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))].map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
+        <div class="row gap wrap mt10"><button class="btn small" data-act="go-ai" data-v="chat">${icon('sparkles')} Открыть чат</button><button class="btn small" data-act="go-ai" data-v="chats">${icon('chats')} Мои чаты</button><button class="btn small" data-act="go-ai" data-v="memory">${icon('brain')} Память</button></div>
       </div>
-    </button>` : ''}
-    <div class="card"><h3 class="h-ic">${icon('sparkles')} Помощник</h3>
-      <label class="small muted" for="settings-model">Модель Gemini (если она занята — автоматически ответит другая)</label>
-      <select id="settings-model" class="mt6">${['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))].map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
-      <div class="row gap wrap mt10"><button class="btn small" data-act="go-ai" data-v="chat">${icon('sparkles')} Открыть чат</button><button class="btn small" data-act="go-ai" data-v="chats">${icon('chats')} Мои чаты</button><button class="btn small" data-act="go-ai" data-v="memory">${icon('brain')} Память</button></div>
-    </div>
-    <div class="card"><div class="row"><h3 class="grow h-ic">${icon('phoneCall')} Звонки и уведомления ИИ</h3><button class="btn small primary" data-act="call-new">${icon('plus')} Звонок</button></div>
-      <p class="small muted">Попроси помощника в чате: «Позвони мне в 18:00 и предупреди о делах» — в нужное время придёт уведомление (даже если приложение закрыто), зазвонит экран звонка и ИИ голосом всё расскажет.</p>
-      <div class="push-status ${pushState.subscribed ? 'on' : ''}">
-        <span class="grow small">${pushState.subscribed
-          ? '<b>✓ Уведомления на этом устройстве включены</b><br><span class="muted">Звонки ИИ и напоминания придут даже при закрытом приложении.</span>'
-          : iosNeedsInstall
-            ? '<b>На iPhone сначала установи приложение</b><br><span class="muted">Safari → «Поделиться» → «На экран Домой», затем включи здесь уведомления.</span>'
-            : !pushState.supported
-              ? '<b>Браузер не поддерживает фоновые push</b><br><span class="muted">Звонки сработают, пока приложение открыто.</span>'
-              : notifPerm() === 'denied'
-                ? '<b>Уведомления заблокированы браузером</b><br><span class="muted">Нажми кнопку ниже — покажу, как быстро разрешить их в 2 клика.</span>'
-                : '<b>Фоновые уведомления выключены</b><br><span class="muted">Включи, чтобы ИИ дозванивался даже когда приложение закрыто.</span>'}</span>
-      </div>
-      <div class="row gap wrap">
-        ${iosNeedsInstall
-          ? `<button class="btn small primary" data-act="push-enable">${icon('bell')} Как включить на iPhone</button>`
-          : pushState.supported ? (pushState.subscribed
-            ? `<button class="btn small" data-act="push-test" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} Тест push</button><button class="btn small" data-act="push-disable" ${pushState.busy ? 'disabled' : ''}>Отключить push</button>`
-            : `<button class="btn small primary" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} ${notifPerm() === 'denied' ? 'Разблокировать уведомления' : 'Включить уведомления'}</button>`) : ''}
-        <button class="btn small" data-act="call-test">${icon('phoneCall')} Проверить звонок</button>
-      </div>
-      <label class="small muted mt10" for="settings-call-voice" style="display:block">Голос ИИ при звонке (живой нейросетевой)</label>
-      <select id="settings-call-voice" class="mt6">${callVoices().map(([id, label]) => `<option value="${id}" ${id === getCallVoice() ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
-      ${calls.length ? `<div class="mt10">${calls.map(c => `<div class="call-row ${c.active === false ? 'off' : ''}" data-act="call-edit" data-id="${c.id}" role="button" tabindex="0">
-        <span class="mono">${esc(c.time)}</span>
-        <div class="grow"><b>${c.kind === 'notify' ? '🔔 ' : '📞 '}${esc(c.title)}</b>
-          <div class="call-row-msg">${esc(c.message)}</div>
-          <div class="muted small">${esc(repeatLabel(c))}${c.active === false ? ' · выкл' : ''}</div>
+      <div class="card"><div class="row"><h3 class="grow h-ic">${icon('phoneCall')} Звонки и уведомления ИИ</h3><button class="btn small primary" data-act="call-new">${icon('plus')} Звонок</button></div>
+        <p class="small muted">Попроси помощника в чате: «Позвони мне в 18:00 и предупреди о делах» — в нужное время придёт уведомление (даже если приложение закрыто), зазвонит экран звонка и ИИ голосом всё расскажет.</p>
+        <div class="push-status ${pushState.subscribed ? 'on' : ''}">
+          <span class="grow small">${pushState.subscribed
+            ? '<b>✓ Уведомления на этом устройстве включены</b><br><span class="muted">Звонки ИИ и напоминания придут даже при закрытом приложении.</span>'
+            : iosNeedsInstall
+              ? '<b>На iPhone сначала установи приложение</b><br><span class="muted">Safari → «Поделиться» → «На экран Домой», затем включи здесь уведомления.</span>'
+              : !pushState.supported
+                ? '<b>Браузер не поддерживает фоновые push</b><br><span class="muted">Звонки сработают, пока приложение открыто.</span>'
+                : notifPerm() === 'denied'
+                  ? '<b>Уведомления заблокированы браузером</b><br><span class="muted">Нажми кнопку ниже — покажу, как быстро разрешить их в 2 клика.</span>'
+                  : '<b>Фоновые уведомления выключены</b><br><span class="muted">Включи, чтобы ИИ дозванивался даже когда приложение закрыто.</span>'}</span>
         </div>
-        <button type="button" class="call-play-btn" data-act="call-now" data-id="${c.id}" aria-label="Проверить сейчас" title="Проверить сейчас">${icon('play', 'sm')}</button>
-      </div>`).join('')}</div>` : '<p class="muted small mt10">Запланированных звонков пока нет. Попроси Gemini в чате или нажми «+ Звонок».</p>'}
-    </div>
-    <div class="card"><h3 class="h-ic">${icon('mail')} Мотивационные письма</h3>
-      <p class="small muted">Каждое утро и к началу каждого блока — письмо от помощника (пишет ИИ, один раз в день). За каждый выполненный шаг — маленький конверт с похвалой.</p>
-      <div class="row gap wrap">${[['morning', 'Утром'], ['blocks', 'К началу блока'], ['steps', 'За каждый шаг']].map(([k, v]) => `<label class="chk"><input type="checkbox" data-pref="${k}" ${lettersPrefs()[k] ? 'checked' : ''}> ${v}</label>`).join('')}</div>
-    </div>
-    <div class="card"><h3>Тема</h3><div class="seg">${[['light', 'sunSmall', 'Светлая'], ['dark', 'moon', 'Тёмная'], ['system', 'auto', 'Авто']].map(([k, ic, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></div>
-    <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">${icon('plus')} Блок</button></div>
-      <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
-      ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(isIelts() ? (KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : '')) : (b.kind?.startsWith('skill:') ? 'Навык' : `${(b.steps_text || '').split('\n').filter(Boolean).length} шаг.`))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
-      ${isIelts() ? '<button class="link small" data-act="schedule-reset">Вернуть распорядок по умолчанию</button>' : ''}
-    </div>
-    <div class="card"><div class="row"><h3 class="grow h-ic">${icon('bell')} Напоминания</h3><button class="btn small primary" data-act="rem-new">${icon('plus')} Добавить</button></div>
-      ${store.data.reminders.slice().sort((a, b) => a.time.localeCompare(b.time)).map(r => `<button class="sched-row" data-act="rem-edit" data-id="${r.id}" style="--ac:var(--accent)"><span class="mono">${esc(r.time)}</span><span class="grow">${esc(r.title)}</span><span class="muted small">${esc(repeatLabel(r))}</span></button>`).join('') || '<p class="muted small">Пока нет. Добавь, например: «07:00 Выпить воду» каждый день.</p>'}
-      <p class="muted small">${pushState.subscribed ? 'Напоминания придут по push-уведомлению даже при закрытом приложении.' : 'Включи уведомления выше, чтобы напоминания приходили даже при закрытом приложении, или добавь их в календарь телефона.'}</p>
-      ${'Notification' in window && Notification.permission !== 'granted' ? `<button class="btn small" data-act="notif-allow">${icon('bell')} Разрешить уведомления</button>` : ''}
-    </div>
-    <div class="card"><h3>Данные</h3>
-      <p class="small">Всё хранится в Supabase и доступно с любого телефона после входа. ${syncBadge()}</p>
-      <div class="row gap wrap"><button class="btn small" data-act="sync-now">${icon('refresh')} Синхронизировать</button><button class="btn small" data-act="export">${icon('download')} Экспорт JSON</button><label class="btn small">${icon('upload')} Импорт JSON<input type="file" accept="application/json,.json" id="import-file" hidden></label></div>
-    </div>
-    <div class="card"><h3>Установить на телефон</h3>
-      <p class="small"><b>Android (Chrome):</b> меню ⋮ → «Добавить на главный экран».<br><b>iPhone (Safari):</b> кнопка «Поделиться» → «На экран Домой».</p>
-      ${isStandalone() ? '<p class="small">✓ Приложение уже установлено.</p>' : `<button class="btn small primary" data-act="install">${icon('phone')} Установить приложение</button>`}</div>
-    <button class="btn wide danger" data-act="logout">${icon('logout')} Выйти из аккаунта</button>
-    <p class="muted small center pad">Мой день · v${window.APP_VERSION || ''}</p>`;
+        <div class="row gap wrap">
+          ${iosNeedsInstall
+            ? `<button class="btn small primary" data-act="push-enable">${icon('bell')} Как включить на iPhone</button>`
+            : pushState.supported ? (pushState.subscribed
+              ? `<button class="btn small" data-act="push-test" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} Тест push</button><button class="btn small" data-act="push-disable" ${pushState.busy ? 'disabled' : ''}>Отключить push</button>`
+              : `<button class="btn small primary" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell')} ${notifPerm() === 'denied' ? 'Разблокировать уведомления' : 'Включить уведомления'}</button>`) : ''}
+          <button class="btn small" data-act="call-test">${icon('phoneCall')} Проверить звонок</button>
+        </div>
+        <label class="small muted mt10" for="settings-call-voice" style="display:block">Голос ИИ при звонке (живой нейросетевой)</label>
+        <select id="settings-call-voice" class="mt6">${callVoices().map(([id, label]) => `<option value="${id}" ${id === getCallVoice() ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+        ${calls.length ? `<div class="mt10">${calls.map(c => `<div class="call-row ${c.active === false ? 'off' : ''}" data-act="call-edit" data-id="${c.id}" role="button" tabindex="0">
+          <span class="mono">${esc(c.time)}</span>
+          <div class="grow"><b>${c.kind === 'notify' ? '🔔 ' : '📞 '}${esc(c.title)}</b>
+            <div class="call-row-msg">${esc(c.message)}</div>
+            <div class="muted small">${esc(repeatLabel(c))}${c.active === false ? ' · выкл' : ''}</div>
+          </div>
+          <button type="button" class="call-play-btn" data-act="call-now" data-id="${c.id}" aria-label="Проверить сейчас" title="Проверить сейчас">${icon('play', 'sm')}</button>
+        </div>`).join('')}</div>` : '<p class="muted small mt10">Запланированных звонков пока нет. Попроси Gemini в чате или нажми «+ Звонок».</p>'}
+      </div>
+      <div class="card"><h3 class="h-ic">${icon('mail')} Мотивационные письма</h3>
+        <p class="small muted">Каждое утро и к началу каждого блока — письмо от помощника (пишет ИИ, один раз в день). За каждый выполненный шаг — маленький конверт с похвалой.</p>
+        <div class="row gap wrap">${[['morning', 'Утром'], ['blocks', 'К началу блока'], ['steps', 'За каждый шаг']].map(([k, v]) => `<label class="chk"><input type="checkbox" data-pref="${k}" ${lettersPrefs()[k] ? 'checked' : ''}> ${v}</label>`).join('')}</div>
+      </div>
+    </div><div class="desk-col">
+      <div class="card"><h3>Тема</h3><div class="seg">${[['light', 'sunSmall', 'Светлая'], ['dark', 'moon', 'Тёмная'], ['system', 'auto', 'Авто']].map(([k, ic, v]) => `<button class="${theme === k ? 'on' : ''}" data-act="theme" data-t="${k}">${icon(ic, 'sm')} ${v}</button>`).join('')}</div></div>
+      <div class="card"><div class="row"><h3 class="grow">Мой распорядок</h3><button class="btn small primary" data-act="block-new">${icon('plus')} Блок</button></div>
+        <div class="seg">${Object.entries(dts).map(([k, v]) => `<button class="${ui.dayTypeEdit === k ? 'on' : ''}" data-act="dt-edit" data-dt="${k}">${v}</button>`).join('')}</div>
+        ${blocks.map(b => `<button class="sched-row" data-act="block-edit" data-id="${b.id}" style="--ac:${AREAS[b.area]?.color || 'var(--c-rest)'}"><span class="mono">${b.start_time}–${b.end_time}</span><span class="grow">${esc(b.title)}</span><span class="muted small">${esc(isIelts() ? (KINDS[b.kind] || (b.kind?.startsWith('skill:') ? 'Навык' : '')) : (b.kind?.startsWith('skill:') ? 'Навык' : `${(b.steps_text || '').split('\n').filter(Boolean).length} шаг.`))}</span></button>`).join('') || '<p class="muted small">Нет блоков.</p>'}
+        ${isIelts() ? '<button class="link small" data-act="schedule-reset">Вернуть распорядок по умолчанию</button>' : ''}
+      </div>
+      <div class="card"><div class="row"><h3 class="grow h-ic">${icon('bell')} Напоминания</h3><button class="btn small primary" data-act="rem-new">${icon('plus')} Добавить</button></div>
+        ${store.data.reminders.slice().sort((a, b) => a.time.localeCompare(b.time)).map(r => `<button class="sched-row" data-act="rem-edit" data-id="${r.id}" style="--ac:var(--accent)"><span class="mono">${esc(r.time)}</span><span class="grow">${esc(r.title)}</span><span class="muted small">${esc(repeatLabel(r))}</span></button>`).join('') || '<p class="muted small">Пока нет. Добавь, например: «07:00 Выпить воду» каждый день.</p>'}
+        <p class="muted small">${pushState.subscribed ? 'Напоминания придут по push-уведомлению даже при закрытом приложении.' : 'Включи уведомления выше, чтобы напоминания приходили даже при закрытом приложении, или добавь их в календарь телефона.'}</p>
+        ${'Notification' in window && Notification.permission !== 'granted' ? `<button class="btn small" data-act="notif-allow">${icon('bell')} Разрешить уведомления</button>` : ''}
+      </div>
+      <div class="card"><h3>Данные</h3>
+        <p class="small">Всё хранится в Supabase и доступно с любого телефона после входа. ${syncBadge()}</p>
+        <div class="row gap wrap"><button class="btn small" data-act="sync-now">${icon('refresh')} Синхронизировать</button><button class="btn small" data-act="export">${icon('download')} Экспорт JSON</button><label class="btn small">${icon('upload')} Импорт JSON<input type="file" accept="application/json,.json" id="import-file" hidden></label></div>
+      </div>
+      <div class="card"><h3>Установить на телефон</h3>
+        <p class="small"><b>Android (Chrome):</b> меню ⋮ → «Добавить на главный экран».<br><b>iPhone (Safari):</b> кнопка «Поделиться» → «На экран Домой».</p>
+        ${isStandalone() ? '<p class="small">✓ Приложение уже установлено.</p>' : `<button class="btn small primary" data-act="install">${icon('phone')} Установить приложение</button>`}</div>
+      <button class="btn wide danger" data-act="logout">${icon('logout')} Выйти из аккаунта</button>
+    </div></div>
+    <p class="muted small center pad full-span">Мой день · v${window.APP_VERSION || ''}</p>`;
 }
 
 // ---------- Пользователи Gemini и управление лимитами (только владелец) ----------
@@ -1281,7 +1672,7 @@ function usersAdminView() {
       </div>
       <div class="small muted">По умолчанию у новых пользователей <b>${adminUsers.defaultLimit}</b> запросов в день. Здесь можно выдать безлимит (∞) или любой дневной лимит — от десятков до десятков тысяч.</div>
     </div>
-    <div id="admin-users-list">${renderAdminUsersList()}</div>`;
+    <div id="admin-users-list" class="desk-grid">${renderAdminUsersList()}</div>`;
 }
 async function loadAdminUsers(force = false) {
   if (!isOwner() || (adminUsers.loading && !force)) return;
@@ -1347,7 +1738,7 @@ function openCallModal(c = null) {
   modal(row.id ? 'Звонок ИИ' : 'Новый звонок ИИ', `
     <label>Формат<select name="kind"><option value="call" ${row.kind !== 'notify' ? 'selected' : ''}>📞 Входящий звонок с мелодией и голосом</option><option value="notify" ${row.kind === 'notify' ? 'selected' : ''}>🔔 Push-уведомление</option></select></label>
     <label>Заголовок (что на экране)<input name="title" required maxlength="100" value="${esc(row.title)}" placeholder="Пора заниматься IELTS"></label>
-    <label>Что ИИ скажет голосом<textarea name="message" required rows="4" maxlength="800" placeholder="Привет! Время 18:00. Сейчас у тебя по плану IELTS Speaking — отложи телефон и начни с 5 минут.">${esc(row.message)}</textarea></label>
+    <label>Что ИИ скажет голосом<textarea name="message" required rows="4" maxlength="800" placeholder="Привет! Время 18:00. Сейчас у тебя по плану IELTS Speaking — отложи телефон и начни с 2 минут.">${esc(row.message)}</textarea></label>
     <label>Время (Душанбе)<input type="time" name="time" required value="${esc(row.time)}"></label>
     <label>Повтор<select name="repeat" id="call-repeat"><option value="once" ${once ? 'selected' : ''}>Один раз</option><option value="days" ${!once ? 'selected' : ''}>По дням недели</option></select></label>
     <label id="call-date" ${once ? '' : 'hidden'}>Дата<input type="date" name="date" value="${esc(row.date || ui.date || today())}"></label>
@@ -1403,9 +1794,73 @@ document.addEventListener('click', async e => {
     case 'day-next': ui.date = addDays(ui.date || today(), 1); render(); break;
     case 'day-today': ui.date = null; render(); break;
     case 'journal-toggle': ui.journalOpen = !ui.journalOpen; render(); break;
-    case 'timer-start': { const m = Number(el.dataset.min) || 25; timer.start(el.dataset.area, el.dataset.label, m); toast(m < 25 ? 'Всего 5 минут — просто начни. Телефон в сторону 🙂' : '🍅 25 минут фокуса. Телефон — в другую комнату'); break; }
+    case 'timer-start': {
+      const m = Number(el.dataset.min) || 25;
+      timer.start(el.dataset.area, el.dataset.label, m);
+      toast(m <= 2
+        ? '⚡ Всего 2 минуты — прозвенит таймер, и имеешь право всё закрыть. Просто начни!'
+        : m < 25 ? 'Всего 5 минут — просто начни. Телефон в сторону 🙂' : '🍅 25 минут фокуса. Телефон — в другую комнату');
+      break;
+    }
     case 'timer-pause': timer.pause(); break;
     case 'timer-stop': timer.stop(); break;
+    case 'env-add': {
+      modal('Новый пункт среды (+20 сек трения)', `
+        <p class="small muted">Сделай отвлечения неудобными (+20 сек), а нужное дело — в 1 клик.</p>
+        <label>Когда готовить<select name="timing"><option value="Перед блоком">Перед блоком</option><option value="С вечера">С вечера</option><option value="Утром">Утром</option></select></label>
+        <label>Что сделать со средой<input name="text" required maxlength="180" placeholder="Например: выйти из соцсетей на ноутбуке / поставить воду на стол"></label>`,
+      fd => {
+        const text = String(fd.get('text') || '').trim(); if (!text) return;
+        const list = [...envItems(), { id: 'env-' + Date.now().toString(36), timing: String(fd.get('timing') || ''), text }];
+        saveSettingsPatch({ env_items: list });
+        closeModal(); toast('Пункт среды добавлен ✓');
+      }, 'Добавить');
+      break;
+    }
+    case 'env-del': {
+      const list = envItems().filter(x => x.id !== el.dataset.id);
+      saveSettingsPatch({ env_items: list });
+      toast('Пункт удалён');
+      break;
+    }
+    case 'ifthen-new': case 'ifthen-edit': {
+      const cur = ifThenList().find(x => x.id === el.dataset.id) || { trigger: '', action: '', kind: 'focus' };
+      modal(cur.id ? 'Изменить «Если — То»' : 'Новое правило «Если — То»', `
+        <p class="small muted">Метод Питера Гольвитцера: прими решение заранее одной фразой, чтобы в момент лени не спорить с мозгом.</p>
+        <label>ЕСЛИ (ситуация / триггер)<textarea name="trigger" required rows="2" maxlength="180" placeholder="в 16:00 мне хочется открыть Reels/YouTube">${esc(cur.trigger)}</textarea></label>
+        <label>ТО (конкретное действие)<textarea name="action" required rows="2" maxlength="220" placeholder="я кладу телефон на шкаф, умываюсь холодной водой и нажимаю «Старт 2 мин»">${esc(cur.action)}</textarea></label>
+        <label>Где подсказывать<select name="kind"><option value="focus" ${cur.kind !== 'call' ? 'selected' : ''}>На экране дня и в стратегии</option><option value="call" ${cur.kind === 'call' ? 'selected' : ''}>Также во время входящего звонка ИИ</option></select></label>`,
+      fd => {
+        const trigger = String(fd.get('trigger') || '').trim();
+        const action = String(fd.get('action') || '').trim();
+        if (!trigger || !action) return toast('Заполни обе части: ЕСЛИ и ТО');
+        const list = ifThenList().slice();
+        const item = { id: cur.id || ('it-' + Date.now().toString(36)), trigger, action, kind: fd.get('kind') === 'call' ? 'call' : 'focus' };
+        const idx = list.findIndex(x => x.id === item.id);
+        if (idx >= 0) list[idx] = item; else list.push(item);
+        saveIfThenList(list);
+        closeModal(); toast('Правило «Если — То» сохранено 🎯');
+      }, 'Сохранить');
+      break;
+    }
+    case 'ifthen-del': {
+      const cur = ifThenList().find(x => x.id === el.dataset.id);
+      if (cur && confirm('Удалить это правило «Если — То»?')) {
+        saveIfThenList(ifThenList().filter(x => x.id !== cur.id));
+        toast('Правило удалено');
+      }
+      break;
+    }
+    case 'ifthen-hit': {
+      const ok = toggleIfThenDone(el.dataset.id);
+      if (ok) {
+        const r = el.getBoundingClientRect();
+        burst(r.left + r.width / 2, r.top + r.height / 2);
+        toast('«Если — То» сработало! +1 микродействие 🔥');
+      }
+      break;
+    }
+    case 'r31-dismiss': ui.r31Dismissed = true; renderAI(); break;
     case 'modal-close': closeModal(); break;
     case 'mandala-dir': ui.mandalaDir = el.dataset.d || null; render(); if (ui.mandalaDir) setTimeout(() => document.querySelector('.mdetail')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 60); break;
     case 'mandala-mark': { const cell = el.dataset.cell; const d = today(); const key = `mandala:${cell}`; const done = isDone(d, key);
@@ -1542,12 +1997,12 @@ document.addEventListener('click', async e => {
     case 'hist-chat': setChat(el.dataset.id); ai.fresh = false; ai.pendingView = 'chat'; goTab('ai'); break;
     case 'carry-all': ui.carryAll = true; render(); break;
     case 'light-day': {
-      const d = ui.date || today(); const st = { ...(profile().settings || {}) }; const light = { ...(st.light || {}) };
+      const d = ui.tab === 'today' ? (ui.date || today()) : today(); const st = { ...(profile().settings || {}) }; const light = { ...(st.light || {}) };
       if (light[d]) delete light[d]; else light[d] = true;
       for (const k of Object.keys(light)) if (k < addDays(today(), -30)) delete light[k];
       save('profiles', { ...profile(), id: store.user.id, settings: { ...st, light } });
       logUser('light', `${humanDate(d).split(',')[0]}: ${light[d] ? 'включён режим «Тяжёлый день — минимум»' : 'выключен режим минимума'}`, d);
-      toast(light[d] ? 'Минимум на сегодня: только самое важное и по 2 шага. Маленький шаг лучше нуля 💙' : 'Обычный план вернулся');
+      toast(light[d] ? 'Минимум (1%): закрой хотя бы 1 шаг — цепочка сохранится 💙' : 'Обычный план вернулся');
       break;
     }
     case 'task-new': case 'task-edit': {
@@ -1574,7 +2029,7 @@ document.addEventListener('click', async e => {
     case 'task-del': { const t = store.data.day_tasks.find(x => x.id === el.dataset.id); if (t && confirm(`Удалить дело «${t.title}»?`)) { remove('day_tasks', t); logUser('task_del', `Удалено дело «${t.title}»`, t.date); closeModal(); } break; }
     case 'letter-close': closeLetter(); break;
     case 'letter-day': openDailyLetter(today()); break;
-    case 'letter-web': openFreshWebLetter(el); break;
+    case 'letter-fresh': case 'letter-web': openFreshLetter(el); break;
     case 'letter-start-2m': {
       const lbl = el.dataset.label || 'Старт на 2 минуты';
       closeLetter();
@@ -1679,6 +2134,16 @@ document.addEventListener('change', async e => {
     document.querySelectorAll('[data-act="admin-preset-limit"]').forEach(b => b.classList.toggle('on', el.checked ? b.dataset.v === 'inf' : (num && b.dataset.v === num.value)));
     return;
   }
+  if (el.dataset.act === 'env-check') {
+    const ok = toggleEnvCheck(el.dataset.id, el.dataset.date || today(), el.checked);
+    if (ok) {
+      navigator.vibrate?.(15);
+      const box = el.parentElement?.querySelector('.box')?.getBoundingClientRect();
+      if (box) burst(box.left + box.width / 2, box.top + box.height / 2);
+      toast('Среда подготовлена (+20 сек трения) ✓');
+    }
+    return;
+  }
   if (el.dataset.act === 'check') {
     const { date, key, area, min, m } = el.dataset;
     save('checks', { date, step_key: key, done: el.checked, area: area || null, minutes: Number(min) || 0, mandala: m || null });
@@ -1735,6 +2200,7 @@ document.addEventListener('submit', e => {
 
 document.querySelectorAll('[data-ic]').forEach(el => { el.innerHTML = icon(el.dataset.ic); });
 function goTab(tab) {
+  if (!tab) return;
   if (ui.tab === tab) {
     if (tab === 'ai') { ai.view = ai.pendingView || 'chat'; ai.pendingView = null; if (ai.view === 'memory') loadMemory().then(renderAI); else renderAI(); }
     else if (tab === 'settings' && ui.settingsSub) { ui.settingsSub = null; render(); window.scrollTo(0, 0); }
@@ -1742,7 +2208,7 @@ function goTab(tab) {
     return;
   }
   if (tab === 'ai' && ui.tab && ui.tab !== 'ai') ui.prevTab = ui.tab;
-  document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === tab); b.classList.remove('active-m'); });
+  document.querySelectorAll('#nav button[data-tab]').forEach(b => { b.classList.toggle('active', b.dataset.tab === tab); b.classList.remove('active-m'); });
   const app = $('#app'); app.classList.add('leave');
   setTimeout(() => { ui.tab = tab; if (tab === 'today') ui.date = null; if (tab !== 'settings') ui.settingsSub = null; if (tab === 'settings' && ownerRole === null && navigator.onLine) checkOwnerRole(); ui.resetScroll = true; render(); app.classList.remove('leave'); }, 90);
   if (Date.now() - (store.pulledAt || 0) > 15000) setTimeout(() => pull(), 400); // свежие данные (например, изменённые помощником)
@@ -1751,7 +2217,7 @@ function exitAI() {
   closeAI();
   goTab(ui.prevTab && ui.prevTab !== 'ai' ? ui.prevTab : 'today');
 }
-document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => goTab(b.dataset.tab)));
+document.querySelectorAll('#nav button[data-tab]').forEach(b => b.addEventListener('click', () => goTab(b.dataset.tab)));
 
 // Волна (ripple) на всех кнопках
 document.addEventListener('pointerdown', e => {
@@ -1841,6 +2307,15 @@ function aiContext() {
     p.items.forEach(i => { const done = i.steps.filter(x => isDone(d, x.key)).length; out.push(`  ${i.block.start_time}–${i.block.end_time} ${i.title}${i.block.task ? ` [дело id ${i.block.task.id}]` : ` [блок id ${i.block.id}]`} (${done}/${i.steps.length})${i.steps.length ? ': ' + i.steps.slice(0, 12).map(x => `[${ref(d, x)}] ${x.t.slice(0, 90)}`).join('; ') : ''}`); });
     out.push(`  Выполнено: ${Math.round(p.ratio * 100)}%`);
   }
+  const r31 = rule31Info();
+  const env = envItems();
+  const ed = envDoneMap(t);
+  const envDone = env.filter(x => ed[x.id]).length;
+  const rules = ifThenList();
+  out.push(`ПСИХОЛОГИЯ ВЫХОДА ИЗ КОМФОРТА СЕГОДНЯ:`);
+  out.push(`  Правило 3:1: микродействий ${r31.actions}, сообщений ИИ ${r31.talks} (${r31.needFirst ? 'ещё не было ни одного микродействия сегодня!' : r31.status})`);
+  out.push(`  Подготовка среды (20 сек): ${envDone}/${env.length}`);
+  if (rules.length) out.push('  Программы «Если — То»: ' + rules.slice(0, 6).map(r => `ЕСЛИ ${r.trigger} → ТО ${r.action}`).join(' | '));
   return out.join('\n');
 }
 async function loadChats() {
@@ -1927,8 +2402,19 @@ function renderAI() {
     </div>`;
     return;
   }
+  const r31 = rule31Info();
+  const tgt = currentActionTarget();
+  const r31Nudge = r31.needFirst && !ui.r31Dismissed ? `<div class="ai-r31">
+      <div class="ai-r31-t"><b>Правило 3:1: сначала 1 микродействие → потом чат</b><span>Чтобы мозг получал дофамин от дел, а не от планирования, сделай 1 галочку или 2 минуты.</span></div>
+      <div class="ai-r31-acts">
+        <button type="button" class="btn small primary" data-act="timer-start" data-min="2" data-area="${esc(tgt.area)}" data-label="${esc(tgt.label)}">${icon('bolt', 'sm')} Старт 2 мин</button>
+        <button type="button" class="btn small" data-act="ai-exit">К шагам дня</button>
+        <button type="button" class="icon-btn sm" data-act="r31-dismiss" aria-label="Скрыть">${icon('x', 'sm')}</button>
+      </div>
+    </div>` : '';
   el.innerHTML = `${head}
-    <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select></div>
+    <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select><span class="grow"></span><span class="r31-pill ${r31.balanced ? 'ok' : (r31.needFirst ? 'warn' : '')}" title="Правило 3:1: микродействий к сообщениям ИИ сегодня">3:1 · ${r31.actions} / ${r31.talks}</span></div>
+    ${r31Nudge}
     <div class="ai-list" id="ai-list">
       ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания, дневник и прогресс и могу их менять. Я помню важное о тебе во всех чатах. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
       ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
@@ -2042,6 +2528,7 @@ async function sendAI(text) {
     autoPushPromise = enablePush({ fromChat: true });
   }
   ai.view = 'chat'; ai.fresh = false; ai.att = [];
+  bumpAiTalks();
   const local = att.map(a => ({ path: 'local:' + a.id, name: a.name, mime: a.mime, size: a.blob.size }));
   att.forEach(a => { ai.urls['local:' + a.id] = a.url; });
   ai.anchor = null; ai.msgs.push({ role: 'user', content: text, files: local.length ? local : undefined }); ai.busy = true; renderAI();
@@ -2094,7 +2581,7 @@ function toggleMic() {
   ai.rec = rec; rec.start(); $('.mic')?.classList.add('on');
 }
 
-// ---------- Мотивационные письма и живая мотивация из интернета ----------
+// ---------- Мотивационные письма и импульс дня ----------
 const LOCAL_MORNING = [
   'Новый день — новая страница. Не нужно делать всё идеально: просто начни с первого маленького шага, а дальше пойдёт само. Я в тебя верю.',
   'Доброе утро! Сегодня ты на шаг ближе к своей цели, чем вчера. Выбери одно главное дело и сделай его первым, пока есть силы.',
@@ -2117,14 +2604,14 @@ const LOCAL_QUOTES = [
   { quote: 'Если каждый день делать на 1% больше, чем вчера, через год ты станешь сильнее в 37 раз. Главное — не ноль.', author: 'Джеймс Клир', micro_step: 'Сделай сегодня минимум — один шаг на 2 минуты, чтобы цепочка не прервалась.' },
 ];
 const LOCAL_BLOCK = {
-  ielts: ['Время английского. Телефон в другую комнату, таймер на 25 минут — и только ты и задание. Каждая такая помидорка приближает 6.5.', 'Сейчас твой главный блок. Начни всего на 5 минут — дальше втянешься. Ошибки — это не провал, это подсказки.'],
-  sport: ['Тело ждёт движения! 30 минут — и голова станет яснее, а учёба пойдёт легче. Поехали.', 'Спорт — это зарядка для мозга. Сделай хотя бы первый подход, остальное приложится.'],
-  books: ['Время книги. 20 минут чтения — и ты умнее, чем был утром. Закрой книгу и запиши 3 мысли своими словами.', 'Книга — лучший способ отдохнуть с пользой. Прочитай немного и найди одну идею для себя.'],
-  code: ['Код ждёт тебя! Одна задача за раз. Не понимаешь — объясни себе вслух, и решение придёт.', 'Программирование — это навык упорства. Сделай одну маленькую задачу прямо сейчас.'],
+  ielts: ['Время английского. Телефон в другую комнату, таймер на 2 минуты — а там включится эффект Зейгарник. Каждая такая сессия приближает 6.5.', 'Сейчас твой главный блок. Начни всего на 2 минуты — дальше втянешься. Ошибки — это не провал, это подсказки.'],
+  sport: ['Тело ждёт движения! 30 минут — и голова станет яснее, а учёба пойдёт легче. Поехали.', 'Спорт — это зарядка для мозга. Сделай хотя бы первый подход на 2 минуты, остальное приложится.'],
+  books: ['Время книги. 20 минут чтения — и ты умнее, чем был утром. Закрой книгу и запиши 3 мысли своими словами.', 'Книга — лучший способ отдохнуть с пользой. Прочитай первые 2 минуты и найди одну идею для себя.'],
+  code: ['Код ждёт тебя! Одна задача за раз. Не понимаешь — объясни себе вслух, и решение придёт.', 'Программирование — это навык упорства. Открой редактор ровно на 2 минуты прямо сейчас.'],
   uni: ['Шаг к поступлению. Сегодня — одно маленькое действие по вузам, без стресса. Будущее строится постепенно.'],
   mind: ['Небольшая пауза для себя. Сделай этот блок спокойно — это тоже часть роста.', 'Ты держишь ритм — это и есть сила. Отметь этот блок, и день станет ещё лучше.'],
   rest: ['Время восстановиться. Отдых — часть плана, а не слабость. Наберись сил.'],
-  other: ['Новый блок дня начался. Сделай первый шаг — и всё получится.'],
+  other: ['Новый блок дня начался. Сделай первый шаг на 2 минуты — и всё получится.'],
 };
 const LOCAL_CHEERS = ['Отлично! Так держать 💪', 'Ещё один шаг ближе к цели!', 'Супер, ты молодец!', 'Вот это дисциплина 🔥', 'Шаг за шагом — и всё получится', 'Красота! Продолжай в том же духе', 'Сделано! Горжусь тобой', 'Мозг сказал спасибо 🧠', 'Маленькая победа — большой путь', 'Так и становятся сильнее', 'Ещё галочка — ещё чуть-чуть до мечты', 'Ты сильнее, чем думаешь'];
 const hashStr = t => [...String(t)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
@@ -2132,7 +2619,6 @@ const lettersPrefs = () => ({ morning: true, blocks: true, steps: true, ...(prof
 const letters = { data: {}, live: {}, loading: {}, queue: [], showing: false, fetchingWeb: false, recentQuotes: [], localIdx: 0 };
 const lKey = d => `myday:letters:${store.user?.id}:${d}`;
 function lettersFor(date) { return letters.data[date] || lsGet(lKey(date), null); }
-function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } }
 function hasSeenMorning(d = today()) {
   if (!store.user) return true;
   return !!lsGet(`myday:seen:${store.user.id}:${d}`, {}).morning;
@@ -2144,13 +2630,17 @@ function markSeen(k, d = today()) {
   seen[k] = 1;
   lsSet(key, seen);
 }
+function cleanLetterSub(s) {
+  const txt = String(s || '').replace(/^Из интернета\s*·\s*/i, '').trim();
+  return txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : '';
+}
 function dailyMotivation(d = today()) {
   const live = letters.live[lKey(d)];
-  if (live?.quote) return { quote: live.quote, author: live.author || 'Интернет', source_title: live.source_title || '', source_url: live.source_url || '', micro_step: live.micro_step || '', fromWeb: true };
+  if (live?.quote) return { quote: live.quote, author: live.author || 'Наставник', micro_step: live.micro_step || '', hasFresh: true };
   const l = lettersFor(d);
-  if (l?.quote) return { quote: l.quote, author: l.author || 'Наставник', source_title: l.source_title || '', source_url: l.source_url || '', micro_step: l.micro_step || '', fromWeb: !!l.web_at };
+  if (l?.quote) return { quote: l.quote, author: l.author || 'Наставник', micro_step: l.micro_step || '', hasFresh: !!l.web_at };
   const q = LOCAL_QUOTES[hashStr(d) % LOCAL_QUOTES.length];
-  return { quote: q.quote, author: q.author, source_title: '', source_url: '', micro_step: q.micro_step, fromWeb: false };
+  return { quote: q.quote, author: q.author, micro_step: q.micro_step, hasFresh: false };
 }
 function lettersPlanText(date) {
   const p = dayPlan(date);
@@ -2209,16 +2699,15 @@ function cheerText(area) {
 }
 function openDailyLetter(d = today()) {
   markSeen('morning', d);
-  document.querySelectorAll('.qa-letter.fresh').forEach(b => b.classList.remove('fresh'));
+  document.querySelectorAll('.qa-letter.fresh, .sd-mini.fresh').forEach(b => b.classList.remove('fresh'));
   const m = dailyMotivation(d);
   queueLetter({
     title: 'Письмо на сегодня', sub: humanDate(d), text: morningText(d), icon: 'sunSmall',
-    quote: m.quote, author: m.author, source_title: m.source_title, source_url: m.source_url,
-    micro_step: m.micro_step, webTag: m.fromWeb ? 'Мотивация из интернета' : 'Настрой дня',
+    quote: m.quote, author: m.author, micro_step: m.micro_step, tag: 'Настрой дня',
   });
-  if (!m.fromWeb && navigator.onLine) ensureLetters(d);
+  if (!m.hasFresh && navigator.onLine) ensureLetters(d);
 }
-async function openFreshWebLetter(btnEl) {
+async function openFreshLetter(btnEl) {
   if (letters.fetchingWeb) return;
   letters.fetchingWeb = true;
   if (btnEl) { btnEl.classList.add('loading'); btnEl.disabled = true; }
@@ -2228,8 +2717,17 @@ async function openFreshWebLetter(btnEl) {
     if (navigator.onLine && store.user) {
       const res = await motivationCall({ action: 'fresh', date: d, avoid: letters.recentQuotes.slice(-6) });
       if (res.ok && res.letter?.text) {
-        item = { ...res.letter, icon: 'sparkles', webTag: 'Свежее из интернета' };
-        letters.live[lKey(d)] = res.letter;
+        item = {
+          title: res.letter.title || 'Импульс дня',
+          sub: cleanLetterSub(res.letter.sub),
+          text: res.letter.text,
+          quote: res.letter.quote,
+          author: res.letter.author,
+          micro_step: res.letter.micro_step,
+          icon: 'sparkles',
+          tag: 'Импульс дня',
+        };
+        letters.live[lKey(d)] = item;
         if (ui.tab === 'today') scheduleRender();
       }
     }
@@ -2240,9 +2738,9 @@ async function openFreshWebLetter(btnEl) {
         sub: navigator.onLine ? 'Из подборки дня' : 'Офлайн-подборка',
         text: LOCAL_MORNING[letters.localIdx % LOCAL_MORNING.length],
         quote: q.quote, author: q.author, micro_step: q.micro_step,
-        icon: 'sparkles', webTag: navigator.onLine ? 'Импульс дня' : 'Офлайн',
+        icon: 'sparkles', tag: navigator.onLine ? 'Импульс дня' : 'Офлайн',
       };
-      if (!navigator.onLine) toast('Нет интернета — открыл письмо из сохранённой коллекции');
+      if (!navigator.onLine) toast('Нет сети — открыл письмо из сохранённой коллекции');
     }
     if (item.quote) {
       letters.recentQuotes.push(item.quote.slice(0, 70));
@@ -2331,19 +2829,19 @@ function nextLetter() {
     const sz = 4 + (i % 4) * 2;
     return `<i style="left:${left}%;width:${sz}px;height:${sz}px;animation-delay:-${delay}s;animation-duration:${dur}s"></i>`;
   }).join('')}</div>`;
-  const srcOk = l.source_url && /^https?:\/\//i.test(l.source_url);
   const quoteHtml = l.quote ? `<div class="l-quote l-stagger">
       <div class="l-qmark" aria-hidden="true">“</div>
       <blockquote>${esc(l.quote)}</blockquote>
       <div class="l-qfoot">
-        <span class="l-qauthor">— ${esc(l.author || 'Из интернета')}</span>
-        ${srcOk ? `<a class="l-qsrc" href="${esc(l.source_url)}" target="_blank" rel="noopener noreferrer">${esc(l.source_title || hostOf(l.source_url))} ↗</a>` : ''}
+        <span class="l-qauthor">— ${esc(l.author || 'Наставник')}</span>
       </div>
     </div>` : '';
   const microHtml = l.micro_step ? `<div class="l-micro l-stagger">
       <div class="l-micro-t"><span>⚡ Шаг на 2 минуты</span><p>${esc(l.micro_step)}</p></div>
       <button class="btn small primary" data-act="letter-start-2m" data-label="${esc(l.micro_step)}">${icon('play', 'sm')} Старт 2 мин</button>
     </div>` : '';
+  const subText = cleanLetterSub(l.sub);
+  const tagText = l.tag || '';
 
   const ov = document.createElement('div'); ov.className = 'letter-ov'; ov.id = 'letter';
   ov._timers = [];
@@ -2354,9 +2852,9 @@ function nextLetter() {
         <div class="l-head l-stagger">
           <div class="l-ico">${icon(l.icon || 'sparkles')}</div>
           <div class="grow">
-            ${l.webTag ? `<span class="l-pill">${esc(l.webTag)}</span>` : ''}
+            ${tagText ? `<span class="l-pill">${esc(tagText)}</span>` : ''}
             <b>${esc(l.title)}</b>
-            ${l.sub ? `<div class="small muted">${esc(l.sub)}</div>` : ''}
+            ${subText ? `<div class="small muted">${esc(subText)}</div>` : ''}
           </div>
           <button class="icon-btn sm l-x" data-act="letter-close" aria-label="Закрыть">${icon('x', 'sm')}</button>
         </div>
@@ -2365,7 +2863,7 @@ function nextLetter() {
         ${microHtml}
         <div class="l-sign l-stagger">— твой помощник ✨</div>
         <div class="l-actions l-stagger">
-          <button class="btn" data-act="letter-web">${icon('sparkles', 'sm')} Ещё из интернета</button>
+          <button class="btn" data-act="letter-fresh">${icon('sparkles', 'sm')} Другое письмо</button>
           <button class="btn primary" data-act="letter-close">Поехали!</button>
         </div>
       </div></div>
@@ -2481,8 +2979,7 @@ function checkLetters() {
     const m = dailyMotivation(d);
     queueLetter({
       title: 'Письмо на сегодня', sub: humanDate(d), text: morningText(d), icon: 'sunSmall',
-      quote: m.quote, author: m.author, source_title: m.source_title, source_url: m.source_url,
-      micro_step: m.micro_step, webTag: m.fromWeb ? 'Мотивация из интернета' : 'Настрой дня',
+      quote: m.quote, author: m.author, micro_step: m.micro_step, tag: 'Настрой дня',
     });
   }
   if (prefs.blocks) {
@@ -3060,6 +3557,7 @@ function renderCallOverlay() {
   const c = callUI.active;
   if (!c) { box.hidden = true; box.className = 'call-overlay'; box.style.setProperty('--lvl', '0'); box.innerHTML = ''; return; }
   const isRing = c.phase === 'ringing';
+  const callRule = ifThenList().find(r => r.kind === 'call' || /звон/i.test(r.trigger || ''));
   box.hidden = false;
   box.className = `call-overlay ${c.phase}${c.speaking ? ' speaking' : ''}${c.loadingVoice ? ' connecting' : ''}${c.finishing ? ' finishing' : ''}`;
   box.innerHTML = `
@@ -3081,6 +3579,7 @@ function renderCallOverlay() {
           <div class="call-wave ${c.speaking ? 'on' : ''}" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
           ${c.ttsBlocked ? `<button class="call-unmute" data-act="call-repeat">${icon('volume', 'sm')} Включить голос</button>` : ''}
         `}
+        ${callRule ? `<div class="call-ifthen"><span>Если — То</span><b>ЕСЛИ ${esc(callRule.trigger)} → ТО ${esc(callRule.action)}</b></div>` : ''}
       </div>
       <div class="call-dock">
         <div class="call-actions">

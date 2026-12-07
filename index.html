@@ -18,7 +18,7 @@
   <link rel="stylesheet" href="css/style.css">
   <script>try { if (sessionStorage.getItem('myday:splash') === '1' || /[?&](call|snooze)=/.test(location.search)) document.documentElement.classList.add('no-splash'); } catch (e) {}</script>
   <style>.no-splash #splash { display: none !important; }</style>
-  <script>window.APP_VERSION = '2.9.3';</script>
+  <script>window.APP_VERSION = '3.0.0';</script>
 </head>
 <body>
   <div class="bgfx" aria-hidden="true"></div>
@@ -120,13 +120,24 @@
   <main id="app"><div class="loading"><img src="icons/logo-256.png" alt="" width="88" height="88"></div></main>
   <div id="timerbar" class="timerbar" hidden></div>
   <nav id="nav" class="nav" hidden>
-    <div class="side-brand"><img src="icons/logo-256.png" alt="" width="40" height="40"><span>Мой день</span></div>
-    <button data-tab="today" aria-label="Сегодня"><span class="ni" data-ic="today"></span><b>Сегодня</b></button>
-    <button data-tab="progress" aria-label="Прогресс"><span class="ni" data-ic="progress"></span><b>Прогресс</b></button>
-    <button data-tab="ai" class="nav-ai" aria-label="Помощник"><span class="ni" data-ic="sparkles"></span><b>Помощник</b></button>
-    <button data-tab="plan" aria-label="План"><span class="ni" data-ic="plan"></span><b>План</b></button>
-    <button data-tab="unis" aria-label="Вузы"><span class="ni" data-ic="unis"></span><b>Вузы</b></button>
-    <button data-tab="settings" aria-label="Настройки"><span class="ni" data-ic="settings"></span><b>Настройки</b></button>
+    <div class="side-brand">
+      <img src="icons/logo-256.png" alt="" width="40" height="40">
+      <div class="side-brand-t">
+        <span>Мой день</span>
+        <small id="side-date" class="muted"></small>
+      </div>
+    </div>
+    <div class="side-sec-lbl">Разделы</div>
+    <div class="nav-links">
+      <button data-tab="today" aria-label="Сегодня"><span class="ni" data-ic="today"></span><b>Сегодня</b><i class="nav-badge" id="nb-today"></i></button>
+      <button data-tab="progress" aria-label="Прогресс"><span class="ni" data-ic="progress"></span><b>Прогресс</b><i class="nav-badge" id="nb-progress"></i></button>
+      <button data-tab="ai" class="nav-ai" aria-label="Помощник"><span class="ni" data-ic="sparkles"></span><b>ИИ-помощник</b><i class="nav-badge" id="nb-ai"></i></button>
+      <button data-tab="plan" aria-label="План"><span class="ni" data-ic="plan"></span><b>План</b></button>
+      <button data-tab="mindset" aria-label="Стратегия"><span class="ni" data-ic="compass"></span><b>Стратегия</b><i class="nav-badge" id="nb-mindset"></i></button>
+      <button data-tab="unis" aria-label="Вузы"><span class="ni" data-ic="unis"></span><b>Вузы</b><i class="nav-badge" id="nb-unis"></i></button>
+      <button data-tab="settings" aria-label="Настройки"><span class="ni" data-ic="settings"></span><b>Настройки</b></button>
+    </div>
+    <div id="side-dock" class="side-dock"></div>
   </nav>
   <div id="modal" class="modal" hidden></div>
   <div id="call-overlay" class="call-overlay" hidden></div>
