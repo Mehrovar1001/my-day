@@ -241,12 +241,14 @@ function rangeRatio(from, to) {
 }
 
 // ---------- Таймер помидорки ----------
+let timerMem = lsGet('myday:timer', null);
+let timerLastSaved = 0;
 const timer = {
-  get s() { return lsGet('myday:timer', null); },
-  set s(v) { lsSet('myday:timer', v); },
+  get s() { return timerMem ?? lsGet('myday:timer', null); },
+  set s(v) { timerMem = v; lsSet('myday:timer', v); },
   start(area, label, mins = 25) { this.s = { mode: 'work', mins, endsAt: Date.now() + mins * 60000, area: area || 'ielts', label: label || '', count: (this.s?.count || 0), paused: null }; tick(); },
   stop() { this.s = null; tick(); },
-  pause() { const s = this.s; if (!s) return; if (s.paused) { s.endsAt = Date.now() + s.paused; s.paused = null; } else s.paused = s.endsAt - Date.now(); this.s = s; tick(); },
+  pause() { const s = this.s; if (!s) return; if (s.paused) { s.endsAt = Date.now() + s.paused; s.paused = null; } else s.paused = s.endsAt - Date.now(); this.s = { ...s }; tick(); },
 };
 function beep() {
   try {
@@ -259,20 +261,38 @@ function tick() {
   const bar = $('#timerbar'); const s = timer.s;
   if (!bar) return;
   if (!s) { bar.hidden = true; return; }
-  let left = s.paused ?? (s.endsAt - Date.now());
+  const nowMs = Date.now();
+  const left = s.paused ?? (s.endsAt - nowMs);
   if (left <= 0 && !s.paused) {
+    const endedAt = s.endsAt;
+    const stale = nowMs - endedAt > 120000; // истёк давно, пока вкладка была закрыта — не зацикливаем
+    const canSave = store.user && s.mode === 'work' && timerLastSaved !== endedAt && (nowMs - endedAt) < 3600000;
+    if (canSave) timerLastSaved = endedAt;
+    // ВАЖНО: сначала обновляем timer.s, и только ПОТОМ save('pomodoros'), чтобы store.emit()->render()->tick() не вызвал повторное сохранение!
+    if (stale) {
+      timer.s = null;
+      if (canSave) save('pomodoros', { date: today(), area: s.area, minutes: s.mins || 25 });
+      toast('Таймер завершился ⏱');
+      return tick();
+    }
     beep();
     if (s.mode === 'work') {
       const n = s.count + 1;
-      if (store.user) save('pomodoros', { date: today(), area: s.area, minutes: s.mins || 25 });
-      if ((s.mins || 25) < 25) { // разгон 5 минут закончен — предлагаем продолжить полноценной помидоркой
-        timer.s = { ...s, mode: 'work', mins: 20, count: n, endsAt: Date.now() + 20 * 60000 };
-        toast('5 минут позади — ты уже в процессе! Продолжаем ещё 20 минут 💪'); return tick();
+      const minsDone = s.mins || 25;
+      if (minsDone < 25) {
+        timer.s = { ...s, mode: 'work', mins: 20, count: n, endsAt: nowMs + 20 * 60000 };
+        if (canSave) save('pomodoros', { date: today(), area: s.area, minutes: minsDone });
+        toast(`${minsDone} мин позади — ты уже в процессе! Продолжаем ещё 20 минут 💪`);
+        return tick();
       }
       const long = n % 4 === 0;
-      timer.s = { ...s, mode: 'break', count: n, endsAt: Date.now() + (long ? 20 : 5) * 60000 };
+      timer.s = { ...s, mode: 'break', count: n, endsAt: nowMs + (long ? 20 : 5) * 60000 };
+      if (canSave) save('pomodoros', { date: today(), area: s.area, minutes: minsDone });
       toast(long ? '4 помидорки! Длинный перерыв 20 минут 🎉' : 'Помидорка готова. Перерыв 5 минут');
-    } else { timer.s = { ...s, mode: 'work', mins: 25, endsAt: Date.now() + 25 * 60000 }; toast('Перерыв окончен. Следующая помидорка'); }
+    } else {
+      timer.s = { ...s, mode: 'work', mins: 25, endsAt: nowMs + 25 * 60000 };
+      toast('Перерыв окончен. Следующая помидорка');
+    }
     return tick();
   }
   const mm = String(Math.floor(left / 60000)).padStart(2, '0'), ss = String(Math.floor((left % 60000) / 1000)).padStart(2, '0');
@@ -360,17 +380,19 @@ function renderInner() {
     app.classList.remove('enter'); clearTimeout(enterT);
   }
   setTimeout(maybeInstall, 1500);
-  if (!store.user) { app.dataset.tab = 'auth'; app.innerHTML = authView(); $('#nav').hidden = true; ai.open = false; return; }
-  $('#nav').hidden = false;
+  if (!store.user) { document.body.classList.remove('ai-fullscreen'); app.dataset.tab = 'auth'; app.innerHTML = authView(); $('#nav').hidden = true; ai.open = false; return; }
+  const isAI = ui.tab === 'ai';
+  $('#nav').hidden = isAI;
+  document.body.classList.toggle('ai-fullscreen', isAI);
   const unisBtn = document.querySelector('#nav [data-tab=unis]'); if (unisBtn) unisBtn.hidden = !isIelts();
   if (ui.tab === 'unis' && !isIelts()) ui.tab = 'today';
   if (isIelts() && store.loaded && !store.data.schedule_blocks.length && !seeded) { seeded = true; seedSchedule(); return; }
   document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === ui.tab); b.classList.toggle('active-m', ui.tab === 'unis' && b.dataset.tab === 'plan'); });
-  if (ui.tab !== 'ai') ai.open = false;
-  if (ui.tab === 'ai') {
+  if (!isAI) ai.open = false;
+  if (isAI) {
     // раздел помощника не перерисовываем целиком при каждом обновлении данных — чтобы не терять ввод
     if (app.dataset.tab === 'ai' && $('#ai')) return;
-    app.dataset.tab = 'ai'; app.innerHTML = '<div id="ai" class="ai-panel in-page" aria-label="ИИ-помощник"></div>';
+    app.dataset.tab = 'ai'; app.innerHTML = '<div id="ai" class="ai-panel in-page ai-fs" aria-label="ИИ-помощник"></div>';
     openAI(); return;
   }
   const views = { today: todayView, progress: progressView, plan: planView, unis: unisView, settings: settingsView };
@@ -510,7 +532,7 @@ function todayView() {
       <div class="grow center"><div class="h-date">${isToday ? 'Сегодня, ' : ''}${humanDate(date)}</div>${isIelts() ? `<div class="muted small">${esc(PHASE_LABEL(date))}</div>` : ''}</div>
       <button class="icon-btn" data-act="day-next" aria-label="Следующий день">${icon('chevR')}</button></div>
       ${!isToday ? `<button class="link small" data-act="day-today">← вернуться к сегодня</button>` : `<div class="quick">
-        <button class="qa" data-act="letter-day"><span class="qa-ic">${icon('mail')}</span><span class="qa-t">Письмо</span></button>
+        <button class="qa qa-letter ${!hasSeenMorning(date) ? 'fresh' : ''}" data-act="letter-day"><span class="qa-ic">${icon('mail')}</span><span class="qa-t">Письмо</span></button>
         <button class="qa" data-act="task-new"><span class="qa-ic">${icon('plus')}</span><span class="qa-t">Дело</span></button>
         <button class="qa ${plan.light ? 'on' : ''}" data-act="light-day"><span class="qa-ic">${icon('auto')}</span><span class="qa-t">${plan.light ? 'Минимум ✓' : 'Минимум'}</span></button>
       </div>`}
@@ -527,11 +549,31 @@ function todayView() {
     <div class="o9">${nowLine}</div>
     <section class="timeline o10">${timeline || emptyDay(date)}</section>
     </div><aside class="tside">
-    <div class="o5">${whyCard()}${nowCard}</div><div class="o6">${topCard}${carryCard}</div><div class="o7">${remCard(date, plan)}</div>
+    <div class="o5">${isToday ? motivationCard(date) : ''}${whyCard()}${nowCard}</div><div class="o6">${topCard}${carryCard}</div><div class="o7">${remCard(date, plan)}</div>
     <div class="o8">${isIelts() && date <= EXAM_DAY && date >= PLAN_START ? `<div class="card slim"><span class="muted small">Неделя ${w}: </span><b class="small">${esc(WEEKS[Math.min(w, 5)].focus)}</b><div class="muted small">Цель недели: ${esc(WEEKS[Math.min(w, 5)].goal)}</div></div>` : ''}</div>
     <div class="o11">${journalCard(date, now)}</div>
     <div class="muted small center pad o12">${syncBadge()}</div>
     </aside></div>`;
+}
+
+function motivationCard(date) {
+  const m = dailyMotivation(date);
+  return `<div class="card mot-card">
+    <div class="mot-top">
+      <span class="mot-tag">${icon('sparkles', 'sm')} Мотивация из интернета</span>
+      <button class="mot-refresh" data-act="letter-web" title="Найти свежую мотивацию в интернете" aria-label="Свежая мотивация">${icon('refresh', 'sm')}</button>
+    </div>
+    <blockquote class="mot-q">«${esc(m.quote)}»</blockquote>
+    <div class="mot-meta">
+      <span class="mot-author">— ${esc(m.author)}</span>
+      ${m.source_url && /^https?:\/\//i.test(m.source_url) ? `<a class="mot-src" href="${esc(m.source_url)}" target="_blank" rel="noopener noreferrer">${esc(m.source_title || hostOf(m.source_url))} ↗</a>` : ''}
+    </div>
+    ${m.micro_step ? `<div class="mot-step"><b>Шаг на 2 мин:</b> ${esc(m.micro_step)}</div>` : ''}
+    <div class="row gap wrap mt10">
+      <button class="btn small primary" data-act="letter-day">${icon('mail', 'sm')} Открыть письмо</button>
+      <button class="btn small" data-act="letter-web">${icon('sparkles', 'sm')} Ещё из интернета</button>
+    </div>
+  </div>`;
 }
 
 function whyCard() {
@@ -1463,6 +1505,7 @@ document.addEventListener('click', async e => {
     case 'notif-allow': askNotify(true); break;
     case 'ov-clear': { const o = overrideFor(el.dataset.date); if (o) { remove('day_overrides', o); logUser('override_clear', `${humanDate(o.date).split(',')[0]}: вернул обычный распорядок вместо ${o.mode === 'off' ? 'дня отдыха' : 'особого расписания'}`, o.date); toast('Обычный распорядок вернулся'); } break; }
     case 'go-ai': ai.pendingView = el.dataset.v || 'chat'; goTab('ai'); break;
+    case 'ai-exit': exitAI(); break;
     case 'ai-chip': sendAI(el.dataset.q); break;
     case 'ai-mic': toggleMic(); break;
     case 'ai-attach': $('#ai-file')?.click(); break;
@@ -1530,8 +1573,16 @@ document.addEventListener('click', async e => {
     }
     case 'task-del': { const t = store.data.day_tasks.find(x => x.id === el.dataset.id); if (t && confirm(`Удалить дело «${t.title}»?`)) { remove('day_tasks', t); logUser('task_del', `Удалено дело «${t.title}»`, t.date); closeModal(); } break; }
     case 'letter-close': closeLetter(); break;
-    case 'letter-day': queueLetter({ title: 'Письмо на сегодня', sub: humanDate(today()), text: morningText(today()), icon: 'sunSmall' }); break;
-    case 'letter-blk': { const it = dayPlan(el.dataset.date).items.find(i => i.block.id === el.dataset.id); if (it) queueLetter({ title: it.title, sub: `${it.block.start_time}–${it.block.end_time}`, text: blockText(el.dataset.date, it), icon: 'timer' }); break; }
+    case 'letter-day': openDailyLetter(today()); break;
+    case 'letter-web': openFreshWebLetter(el); break;
+    case 'letter-start-2m': {
+      const lbl = el.dataset.label || 'Старт на 2 минуты';
+      closeLetter();
+      timer.start('other', lbl.slice(0, 42), 2);
+      toast('Поехали! Всего 2 минуты — самое трудное уже позади 🔥');
+      break;
+    }
+    case 'letter-blk': { const it = dayPlan(el.dataset.date).items.find(i => i.block.id === el.dataset.id); if (it) { const nextSt = it.steps.find(s => !isDone(el.dataset.date, s.key)) || it.steps[0]; queueLetter({ title: it.title, sub: `${it.block.start_time}–${it.block.end_time}`, text: blockText(el.dataset.date, it), micro_step: nextSt?.t ? `Сделай первые 2 минуты: ${nextSt.t}` : '', icon: 'timer' }); } break; }
     case 'ai-distill': {
       if (ai.busy) break; ai.busy = true; renderAI();
       const r = await aiCall({ action: 'distill' }); ai.busy = false;
@@ -1690,10 +1741,15 @@ function goTab(tab) {
     else window.scrollTo({ top: 0, behavior: 'smooth' });
     return;
   }
+  if (tab === 'ai' && ui.tab && ui.tab !== 'ai') ui.prevTab = ui.tab;
   document.querySelectorAll('#nav button').forEach(b => { b.classList.toggle('active', b.dataset.tab === tab); b.classList.remove('active-m'); });
   const app = $('#app'); app.classList.add('leave');
   setTimeout(() => { ui.tab = tab; if (tab === 'today') ui.date = null; if (tab !== 'settings') ui.settingsSub = null; if (tab === 'settings' && ownerRole === null && navigator.onLine) checkOwnerRole(); ui.resetScroll = true; render(); app.classList.remove('leave'); }, 90);
   if (Date.now() - (store.pulledAt || 0) > 15000) setTimeout(() => pull(), 400); // свежие данные (например, изменённые помощником)
+}
+function exitAI() {
+  closeAI();
+  goTab(ui.prevTab && ui.prevTab !== 'ai' ? ui.prevTab : 'today');
 }
 document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => goTab(b.dataset.tab)));
 
@@ -1706,8 +1762,13 @@ document.addEventListener('pointerdown', e => {
   btn.appendChild(sp); setTimeout(() => sp.remove(), 600);
 }, { passive: true });
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
-document.addEventListener('click', e => { if (e.target.id === 'letter' && e.target.classList.contains('s3')) closeLetter(); });
-document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (!$('#modal').hidden) closeModal(); });
+document.addEventListener('click', e => { if (e.target.id === 'letter' && (e.target.classList.contains('s3') || e.target.classList.contains('s4'))) closeLetter(); });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (!$('#modal').hidden) return closeModal();
+  if ($('#letter')) return closeLetter();
+  if (ui.tab === 'ai' && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName || '')) exitAI();
+});
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__installPrompt = e; if (installShown && !$('#modal').hidden && $('.install')) { installShown = false; closeModal(); maybeInstall(); } });
 
 // ---------- ИИ-помощник (Gemini через Edge Function) ----------
@@ -1827,6 +1888,7 @@ function renderAI() {
   const chat = ai.chats.find(c => c.id === ai.chatId);
   const models = ['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))];
   const head = `<div class="ai-head">
+      <button class="btn small ai-exit-btn" data-act="ai-exit" aria-label="Выйти из помощника" title="Выйти">${icon('back', 'sm')}<span>Выйти</span></button>
       <div class="ai-av">${icon('sparkles')}</div>
       <div class="grow ai-title"><b>${esc(ai.view === 'chat' ? (chat?.title || 'Новый чат') : 'Помощник')}</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
       <button class="btn small" data-act="ai-new" title="Новый чат">${icon('newChat')}<span class="lbl">Новый чат</span></button></div>
@@ -2032,13 +2094,27 @@ function toggleMic() {
   ai.rec = rec; rec.start(); $('.mic')?.classList.add('on');
 }
 
-// ---------- Мотивационные письма ----------
+// ---------- Мотивационные письма и живая мотивация из интернета ----------
 const LOCAL_MORNING = [
   'Новый день — новая страница. Не нужно делать всё идеально: просто начни с первого маленького шага, а дальше пойдёт само. Я в тебя верю.',
   'Доброе утро! Сегодня ты на шаг ближе к своей цели, чем вчера. Выбери одно главное дело и сделай его первым, пока есть силы.',
-  'Помни: дисциплина — это не настроение, а решение. Решение уже принято, осталось выполнить. Начни с 5 минут — и ты удивишься, как легко пойдёт.',
-  'Сегодня отличный день, чтобы стать немного лучше. Не сравнивай себя с другими — только со вчерашним собой. Вперёд!',
+  'Помни: дисциплина — это не настроение, а решение. Решение уже принято, осталось выполнить. Начни с 2 минут — и ты удивишься, как легко пойдёт.',
+  'Сегодня отличный день, чтобы выйти из привычной инерции хотя бы на один шаг. Не сравнивай себя с другими — только со вчерашним собой. Вперёд!',
   'Каждый отмеченный шаг — это кирпичик в твоём будущем. Сегодня построим ещё немного. Спокойно, без спешки, по плану.',
+];
+const LOCAL_QUOTES = [
+  { quote: 'Вам не нужно ждать вдохновения, чтобы начать. Действие почти всегда рождает мотивацию, а не наоборот.', author: 'Джеймс Клир, «Атомные привычки»', micro_step: 'Убери телефон в другую комнату и открой первую задачу ровно на 2 минуты.' },
+  { quote: 'Препятствие на пути становится самим путём. То, что стоит поперёк дороги, и есть твоя тренировка.', author: 'Марк Аврелий', micro_step: 'Выбери самое неприятное маленькое дело и сделай первый микрошаг прямо сейчас.' },
+  { quote: 'Не потому мы не решаемся, что трудно — а трудно потому, что мы не решаемся начать.', author: 'Сенека', micro_step: 'Поставь таймер на 2 минуты и просто начни — без цели закончить идеально.' },
+  { quote: 'У тебя есть ровно 5 секунд до того, как мозг придумает правдоподобную отговорку остаться в комфорте. Отсчитай 5-4-3-2-1 и встань.', author: 'Мел Роббинс, «Правило 5 секунд»', micro_step: 'Отсчитай 5-4-3-2-1 вслух, встань со стула/кровати и сделай одно действие.' },
+  { quote: 'Люди с мышлением роста воспринимают дискомфорт не как знак «это не моё», а как сигнал: мозг прямо сейчас строит новые связи.', author: 'Кэрол Дуэк, психолог Стэнфорда', micro_step: 'Сделай одно упражнение чуть сложнее обычного и запиши одну вещь, которую понял.' },
+  { quote: 'Зона комфорта — прекрасное место, но там ничего не растёт. Рост начинается там, где слегка неуютно.', author: 'Джон Ассараф', micro_step: 'Выключи ленту и уведомления на 15 минут и начни текущий блок дня.' },
+  { quote: 'Сопротивление — главный признак того, что дело действительно важно для твоего будущего. Чем сильнее хочется отложить, тем ценнее шаг.', author: 'Стивен Прессфилд, «Война за креатив»', micro_step: 'Открой тетрадь или задание и напиши/прочитай первые 3 строки прямо сейчас.' },
+  { quote: 'Между импульсом отложить и твоим действием есть короткая пауза. Именно в этой паузе живёт твоя свобода и новая жизнь.', author: 'Виктор Франкл', micro_step: 'Сделай три глубоких вдоха и осознанно нажми старт таймера на 2 минуты.' },
+  { quote: 'Я промахивался больше 9000 раз за карьеру. Я проигрывал снова и снова — и именно поэтому добился успеха.', author: 'Майкл Джордан', micro_step: 'Не бойся сделать криво — сделай черновой первый подход за 2 минуты.' },
+  { quote: 'Талант без усилий — это просто потенциал. Усилия, повторенные день за днём, превращаются в навык, а потом — в результат.', author: 'Анжела Дакворт, «Твёрдость характера»', micro_step: 'Закрой один самый простой пункт из сегодняшнего списка, чтобы запустить импульс.' },
+  { quote: 'Дофамин вырабатывается не от лежания на диване, а от движения к цели. Маленькое усилие само запускает энергию для следующего шага.', author: 'Эндрю Хуберман, нейробиолог', micro_step: 'Умойся прохладной водой и сразу начни первый 2-минутный отрезок.' },
+  { quote: 'Если каждый день делать на 1% больше, чем вчера, через год ты станешь сильнее в 37 раз. Главное — не ноль.', author: 'Джеймс Клир', micro_step: 'Сделай сегодня минимум — один шаг на 2 минуты, чтобы цепочка не прервалась.' },
 ];
 const LOCAL_BLOCK = {
   ielts: ['Время английского. Телефон в другую комнату, таймер на 25 минут — и только ты и задание. Каждая такая помидорка приближает 6.5.', 'Сейчас твой главный блок. Начни всего на 5 минут — дальше втянешься. Ошибки — это не провал, это подсказки.'],
@@ -2053,31 +2129,77 @@ const LOCAL_BLOCK = {
 const LOCAL_CHEERS = ['Отлично! Так держать 💪', 'Ещё один шаг ближе к цели!', 'Супер, ты молодец!', 'Вот это дисциплина 🔥', 'Шаг за шагом — и всё получится', 'Красота! Продолжай в том же духе', 'Сделано! Горжусь тобой', 'Мозг сказал спасибо 🧠', 'Маленькая победа — большой путь', 'Так и становятся сильнее', 'Ещё галочка — ещё чуть-чуть до мечты', 'Ты сильнее, чем думаешь'];
 const hashStr = t => [...String(t)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
 const lettersPrefs = () => ({ morning: true, blocks: true, steps: true, ...(profile().settings?.letters || {}) });
-const letters = { data: {}, loading: {}, queue: [], showing: false };
+const letters = { data: {}, live: {}, loading: {}, queue: [], showing: false, fetchingWeb: false, recentQuotes: [], localIdx: 0 };
 const lKey = d => `myday:letters:${store.user?.id}:${d}`;
 function lettersFor(date) { return letters.data[date] || lsGet(lKey(date), null); }
+function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } }
+function hasSeenMorning(d = today()) {
+  if (!store.user) return true;
+  return !!lsGet(`myday:seen:${store.user.id}:${d}`, {}).morning;
+}
+function markSeen(k, d = today()) {
+  if (!store.user) return;
+  const key = `myday:seen:${store.user.id}:${d}`;
+  const seen = lsGet(key, {});
+  seen[k] = 1;
+  lsSet(key, seen);
+}
+function dailyMotivation(d = today()) {
+  const live = letters.live[lKey(d)];
+  if (live?.quote) return { quote: live.quote, author: live.author || 'Интернет', source_title: live.source_title || '', source_url: live.source_url || '', micro_step: live.micro_step || '', fromWeb: true };
+  const l = lettersFor(d);
+  if (l?.quote) return { quote: l.quote, author: l.author || 'Наставник', source_title: l.source_title || '', source_url: l.source_url || '', micro_step: l.micro_step || '', fromWeb: !!l.web_at };
+  const q = LOCAL_QUOTES[hashStr(d) % LOCAL_QUOTES.length];
+  return { quote: q.quote, author: q.author, source_title: '', source_url: '', micro_step: q.micro_step, fromWeb: false };
+}
 function lettersPlanText(date) {
   const p = dayPlan(date);
   return p.items.filter(i => i.steps.length).map(i => `${i.block.id} | ${i.block.start_time}–${i.block.end_time} | ${i.title} | ${i.steps.slice(0, 3).map(x => x.t.slice(0, 70)).join('; ')}`).join('\n');
 }
+async function motivationCall(body) {
+  const { data } = await sb.auth.getSession();
+  const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 28000);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/motivation`, {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY, Authorization: `Bearer ${data.session?.access_token}` },
+      body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => ({}));
+    return { ok: res.ok && !!j.ok, status: res.status, ...j };
+  } catch (e) { return { ok: false, error: e.name === 'AbortError' ? 'timeout' : 'net' }; }
+  finally { clearTimeout(t); }
+}
 async function ensureLetters(date = today()) {
-  if (!store.user || lettersFor(date) || letters.loading[date]) return lettersFor(date);
+  const cached = lettersFor(date);
+  if (!store.user || (cached?.morning && cached?.quote) || letters.loading[date]) return cached;
   letters.loading[date] = true;
   try {
     const r = await sb.from('ai_letters').select('data').eq('date', date).maybeSingle();
-    if (r.data?.data?.morning) { letters.data[date] = r.data.data; lsSet(lKey(date), r.data.data); return r.data.data; }
-    const tryKey = `myday:letters-try:${date}`;
-    if (!navigator.onLine || Date.now() - lsGet(tryKey, 0) < 20 * 60000) return null;
+    if (r.data?.data?.morning) {
+      letters.data[date] = r.data.data; lsSet(lKey(date), r.data.data);
+      if (r.data.data.quote) { if (ui.tab === 'today') scheduleRender(); return r.data.data; }
+    }
+    const tryKey = `myday:letters-web-try:${date}`;
+    if (!navigator.onLine || Date.now() - lsGet(tryKey, 0) < 15 * 60000) return lettersFor(date);
     lsSet(tryKey, Date.now());
-    const res = await aiCall({ action: 'letters', date, plan: lettersPlanText(date) });
-    if (res.letters?.morning) { letters.data[date] = res.letters; lsSet(lKey(date), res.letters); return res.letters; }
+    const res = await motivationCall({ action: 'daily', date, plan: lettersPlanText(date) });
+    if (res.ok && res.letters?.morning) {
+      letters.data[date] = res.letters; lsSet(lKey(date), res.letters);
+      if (ui.tab === 'today') scheduleRender();
+      return res.letters;
+    }
+    if (!lettersFor(date)?.morning) {
+      const fb = await aiCall({ action: 'letters', date, plan: lettersPlanText(date) });
+      if (fb.letters?.morning) { letters.data[date] = fb.letters; lsSet(lKey(date), fb.letters); return fb.letters; }
+    }
   } catch { /* письма не обязательны */ } finally { letters.loading[date] = false; }
-  return null;
+  return lettersFor(date);
 }
 function morningText(date) { return lettersFor(date)?.morning || LOCAL_MORNING[hashStr(date) % LOCAL_MORNING.length]; }
 function blockText(date, it) {
-  const ai = lettersFor(date)?.blocks?.[it.block.id];
-  if (ai) return ai;
+  const aiB = lettersFor(date)?.blocks?.[it.block.id];
+  if (aiB) return aiB;
   const arr = LOCAL_BLOCK[it.area] || LOCAL_BLOCK.other;
   return arr[hashStr(date + it.block.id) % arr.length];
 }
@@ -2085,8 +2207,107 @@ function cheerText(area) {
   const arr = lettersFor(today())?.cheers?.length ? lettersFor(today()).cheers : LOCAL_CHEERS;
   return arr[Math.floor(Math.random() * arr.length)];
 }
+function openDailyLetter(d = today()) {
+  markSeen('morning', d);
+  document.querySelectorAll('.qa-letter.fresh').forEach(b => b.classList.remove('fresh'));
+  const m = dailyMotivation(d);
+  queueLetter({
+    title: 'Письмо на сегодня', sub: humanDate(d), text: morningText(d), icon: 'sunSmall',
+    quote: m.quote, author: m.author, source_title: m.source_title, source_url: m.source_url,
+    micro_step: m.micro_step, webTag: m.fromWeb ? 'Мотивация из интернета' : 'Настрой дня',
+  });
+  if (!m.fromWeb && navigator.onLine) ensureLetters(d);
+}
+async function openFreshWebLetter(btnEl) {
+  if (letters.fetchingWeb) return;
+  letters.fetchingWeb = true;
+  if (btnEl) { btnEl.classList.add('loading'); btnEl.disabled = true; }
+  const d = today();
+  try {
+    let item = null;
+    if (navigator.onLine && store.user) {
+      const res = await motivationCall({ action: 'fresh', date: d, avoid: letters.recentQuotes.slice(-6) });
+      if (res.ok && res.letter?.text) {
+        item = { ...res.letter, icon: 'sparkles', webTag: 'Свежее из интернета' };
+        letters.live[lKey(d)] = res.letter;
+        if (ui.tab === 'today') scheduleRender();
+      }
+    }
+    if (!item) {
+      const q = LOCAL_QUOTES[(hashStr(d) + (++letters.localIdx)) % LOCAL_QUOTES.length];
+      item = {
+        title: 'Импульс на выход из комфорта',
+        sub: navigator.onLine ? 'Из подборки дня' : 'Офлайн-подборка',
+        text: LOCAL_MORNING[letters.localIdx % LOCAL_MORNING.length],
+        quote: q.quote, author: q.author, micro_step: q.micro_step,
+        icon: 'sparkles', webTag: navigator.onLine ? 'Импульс дня' : 'Офлайн',
+      };
+      if (!navigator.onLine) toast('Нет интернета — открыл письмо из сохранённой коллекции');
+    }
+    if (item.quote) {
+      letters.recentQuotes.push(item.quote.slice(0, 70));
+      if (letters.recentQuotes.length > 8) letters.recentQuotes.shift();
+    }
+    if ($('#letter')) {
+      letters.queue.unshift(item);
+      closeLetter();
+    } else {
+      queueLetter(item);
+    }
+  } finally {
+    letters.fetchingWeb = false;
+    if (btnEl && btnEl.isConnected) { btnEl.classList.remove('loading'); btnEl.disabled = false; }
+  }
+}
 
-// Большой конверт: письмо открывается
+// Нежный живой звук при открытии письма и мини-конверта
+let letterAC = null;
+function playLetterSound(kind = 'open') {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    if (!letterAC) letterAC = new AC();
+    if (letterAC.state === 'suspended') letterAC.resume().catch(() => {});
+    if (letterAC.state !== 'running') return;
+    const now = letterAC.currentTime;
+    const notes = kind === 'cheer' ? [783.99, 1046.5] : [523.25, 659.25, 783.99, 1046.5];
+    const step = kind === 'cheer' ? 0.065 : 0.06;
+    const gainMax = kind === 'cheer' ? 0.032 : 0.04;
+    notes.forEach((freq, i) => {
+      const osc = letterAC.createOscillator();
+      const g = letterAC.createGain();
+      osc.type = i % 2 === 0 ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(freq, now + i * step);
+      g.gain.setValueAtTime(0.0001, now + i * step);
+      g.gain.exponentialRampToValueAtTime(gainMax, now + i * step + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + i * step + (kind === 'cheer' ? 0.28 : 0.55));
+      osc.connect(g); g.connect(letterAC.destination);
+      osc.start(now + i * step);
+      osc.stop(now + i * step + (kind === 'cheer' ? 0.3 : 0.6));
+    });
+  } catch { /* звук не обязателен */ }
+}
+
+// Золотой салют искр при вскрытии сургучной печати
+function burstLetterSparks(x, y, count = 26) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const colors = ['#ffe082', '#fbbf24', '#fff5cc', '#7cc4ff', '#c4b5fd', '#ffffff'];
+  for (let i = 0; i < count; i++) {
+    const p = document.createElement('i');
+    p.className = `l-spark ${i % 3 === 0 ? 'star' : ''}`;
+    const a = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
+    const dist = 48 + Math.random() * 115;
+    const dx = Math.cos(a) * dist;
+    const dy = Math.sin(a) * dist - 22 - Math.random() * 34;
+    const size = i % 3 === 0 ? 10 + Math.random() * 7 : 4 + Math.random() * 6;
+    const dur = 680 + Math.random() * 440;
+    p.style.cssText = `left:${x}px;top:${y}px;width:${size}px;height:${size}px;background:${colors[i % colors.length]};--dx:${dx.toFixed(1)}px;--dy:${dy.toFixed(1)}px;--rot:${Math.round(Math.random() * 360 - 180)}deg;animation-duration:${Math.round(dur)}ms;animation-delay:${Math.round(Math.random() * 70)}ms`;
+    document.body.appendChild(p);
+    setTimeout(() => p.remove(), dur + 120);
+  }
+}
+
+// Живой 3D-конверт: прилёт, сияние, щелчок печати с искрами, разворот бумаги и пошаговое появление текста
 function queueLetter(l) { letters.queue.push(l); if (!letters.showing) nextLetter(); }
 function nextLetter() {
   const l = letters.queue.shift(); if (!l) { letters.showing = false; return; }
@@ -2098,31 +2319,115 @@ function nextLetter() {
       <div class="small muted">Новый значок!</div><h2>${esc(b.title)}</h2><div class="pill tier ${TIERS[b.level - 1][0]}">${TIERS[b.level - 1][1]}</div>
       <p class="small">${esc(b.hint)}: <b>${fmtV(b, b.value)}</b>${b.next ? ` · до следующего уровня: ${fmtV(b, b.next)}` : ' · это максимум!'}</p>
       <button class="btn primary wide" data-act="letter-close">Круто!</button></div>`;
-    document.body.appendChild(ov); requestAnimationFrame(() => ov.classList.add('s1', 's2', 's3')); confetti(); navigator.vibrate?.([40, 60, 40]);
+    document.body.appendChild(ov); requestAnimationFrame(() => ov.classList.add('s1', 's2', 's3', 's4')); confetti(); playLetterSound('open'); navigator.vibrate?.([40, 60, 40]);
     return;
   }
   const name = profile().name;
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const motes = reduced ? '' : `<div class="l-motes" aria-hidden="true">${Array.from({ length: 14 }, (_, i) => {
+    const left = (6 + ((i * 73) % 88)).toFixed(1);
+    const delay = ((i * 0.43) % 3.2).toFixed(2);
+    const dur = (4.2 + (i % 4) * 1.1).toFixed(2);
+    const sz = 4 + (i % 4) * 2;
+    return `<i style="left:${left}%;width:${sz}px;height:${sz}px;animation-delay:-${delay}s;animation-duration:${dur}s"></i>`;
+  }).join('')}</div>`;
+  const srcOk = l.source_url && /^https?:\/\//i.test(l.source_url);
+  const quoteHtml = l.quote ? `<div class="l-quote l-stagger">
+      <div class="l-qmark" aria-hidden="true">“</div>
+      <blockquote>${esc(l.quote)}</blockquote>
+      <div class="l-qfoot">
+        <span class="l-qauthor">— ${esc(l.author || 'Из интернета')}</span>
+        ${srcOk ? `<a class="l-qsrc" href="${esc(l.source_url)}" target="_blank" rel="noopener noreferrer">${esc(l.source_title || hostOf(l.source_url))} ↗</a>` : ''}
+      </div>
+    </div>` : '';
+  const microHtml = l.micro_step ? `<div class="l-micro l-stagger">
+      <div class="l-micro-t"><span>⚡ Шаг на 2 минуты</span><p>${esc(l.micro_step)}</p></div>
+      <button class="btn small primary" data-act="letter-start-2m" data-label="${esc(l.micro_step)}">${icon('play', 'sm')} Старт 2 мин</button>
+    </div>` : '';
+
   const ov = document.createElement('div'); ov.className = 'letter-ov'; ov.id = 'letter';
-  ov.innerHTML = `<div class="env" role="dialog" aria-label="${esc(l.title)}">
+  ov._timers = [];
+  ov.innerHTML = `${motes}<div class="env" role="dialog" aria-label="${esc(l.title)}">
+      <div class="env-glow" aria-hidden="true"></div>
       <div class="env-back"></div>
       <div class="paper"><div class="paper-in">
-        <div class="l-head">${icon(l.icon || 'sparkles')}<div><b>${esc(l.title)}</b>${l.sub ? `<div class="small muted">${esc(l.sub)}</div>` : ''}</div></div>
-        <div class="l-text">${name ? `<p class="l-hi">${esc(name)},</p>` : ''}${esc(l.text).replace(/\n/g, '<br>')}</div>
-        <div class="l-sign">— твой помощник ✨</div>
-        <button class="btn primary wide" data-act="letter-close">Спасибо!</button>
+        <div class="l-head l-stagger">
+          <div class="l-ico">${icon(l.icon || 'sparkles')}</div>
+          <div class="grow">
+            ${l.webTag ? `<span class="l-pill">${esc(l.webTag)}</span>` : ''}
+            <b>${esc(l.title)}</b>
+            ${l.sub ? `<div class="small muted">${esc(l.sub)}</div>` : ''}
+          </div>
+          <button class="icon-btn sm l-x" data-act="letter-close" aria-label="Закрыть">${icon('x', 'sm')}</button>
+        </div>
+        <div class="l-text l-stagger">${name ? `<p class="l-hi">${esc(name)},</p>` : ''}${esc(l.text).replace(/\n/g, '<br>')}</div>
+        ${quoteHtml}
+        ${microHtml}
+        <div class="l-sign l-stagger">— твой помощник ✨</div>
+        <div class="l-actions l-stagger">
+          <button class="btn" data-act="letter-web">${icon('sparkles', 'sm')} Ещё из интернета</button>
+          <button class="btn primary" data-act="letter-close">Поехали!</button>
+        </div>
       </div></div>
-      <div class="env-front"><div class="seal">${icon('sparkles')}</div></div>
+      <div class="env-front"><div class="seal" title="Нажми, чтобы открыть">${icon('sparkles')}</div></div>
       <div class="env-flap"></div>
+      <div class="env-hint" aria-hidden="true">Нажми, чтобы открыть ✨</div>
     </div>`;
   document.body.appendChild(ov);
+
+  const schedule = (fn, ms) => { const id = setTimeout(fn, ms); ov._timers.push(id); return id; };
+  let opened = false;
+  const openEnvelope = () => {
+    if (opened || !ov.isConnected) return;
+    opened = true;
+    const sealEl = ov.querySelector('.seal');
+    if (sealEl) {
+      const r = sealEl.getBoundingClientRect();
+      burstLetterSparks(r.left + r.width / 2, r.top + r.height / 2, 26);
+    }
+    ov.classList.add('s2');
+    playLetterSound('open');
+    navigator.vibrate?.([18, 35, 22]);
+    schedule(() => { if (ov.isConnected) ov.classList.add('s3'); }, reduced ? 20 : 420);
+    schedule(() => { if (ov.isConnected) ov.classList.add('s4'); }, reduced ? 40 : 760);
+  };
+
+  // Нажатие на сам конверт во время прилёта сразу вскрывает печать
+  const envEl = ov.querySelector('.env');
+  envEl?.addEventListener('click', e => {
+    if (!opened && !e.target.closest('button, a')) openEnvelope();
+  });
+
+  // Мягкий 3D-наклон письма при движении курсора / пальца
+  const paperEl = ov.querySelector('.paper');
+  if (paperEl && !reduced && matchMedia('(hover: hover)').matches) {
+    paperEl.addEventListener('pointermove', e => {
+      if (!ov.classList.contains('s4')) return;
+      const r = paperEl.getBoundingClientRect();
+      const px = (e.clientX - r.left) / r.width - 0.5;
+      const py = (e.clientY - r.top) / r.height - 0.5;
+      paperEl.style.setProperty('--rx', `${(-py * 4.5).toFixed(2)}deg`);
+      paperEl.style.setProperty('--ry', `${(px * 5).toFixed(2)}deg`);
+      paperEl.style.setProperty('--mx', `${((px + 0.5) * 100).toFixed(1)}%`);
+      paperEl.style.setProperty('--my', `${((py + 0.5) * 100).toFixed(1)}%`);
+    }, { passive: true });
+    paperEl.addEventListener('pointerleave', () => {
+      paperEl.style.setProperty('--rx', '0deg');
+      paperEl.style.setProperty('--ry', '0deg');
+    }, { passive: true });
+  }
+
   requestAnimationFrame(() => ov.classList.add('s1'));
-  setTimeout(() => ov.classList.add('s2'), 650);
-  setTimeout(() => ov.classList.add('s3'), 1150);
-  navigator.vibrate?.(30);
+  schedule(openEnvelope, reduced ? 20 : 720);
+  navigator.vibrate?.(20);
 }
 function closeLetter() {
-  const ov = $('#letter'); if (!ov) return;
-  ov.classList.add('out'); setTimeout(() => { ov.remove(); letters.showing = false; nextLetter(); }, 280);
+  const ov = $('#letter'); if (!ov || ov._closing) return;
+  ov._closing = true;
+  (ov._timers || []).forEach(id => clearTimeout(id));
+  ov._timers = [];
+  ov.classList.add('out');
+  setTimeout(() => { ov.remove(); letters.showing = false; nextLetter(); }, 280);
 }
 
 // Всплеск частиц у отмеченной галочки и конфетти за большие победы
@@ -2146,17 +2451,23 @@ function confetti() {
   }
 }
 
-// Маленький конверт за выполненный шаг
+// Живой мини-конверт за выполненный шаг
 function showCheer(area) {
   if (!lettersPrefs().steps) return;
   document.querySelectorAll('.cheer').forEach(e => e.remove());
   const el = document.createElement('div'); el.className = 'cheer';
-  el.innerHTML = `<div class="m-env"><div class="m-paper">${esc(cheerText(area))}</div><div class="m-front"></div><div class="m-flap"></div></div>`;
+  el.innerHTML = `<div class="m-env"><div class="m-glow"></div><div class="m-paper">${esc(cheerText(area))}</div><div class="m-front"><span class="m-seal"></span></div><div class="m-flap"></div></div>`;
   document.body.appendChild(el);
   requestAnimationFrame(() => el.classList.add('in'));
-  setTimeout(() => el.classList.add('open'), 380);
-  setTimeout(() => el.classList.add('out'), 3300);
-  setTimeout(() => el.remove(), 3800);
+  setTimeout(() => {
+    if (!el.isConnected) return;
+    el.classList.add('open');
+    playLetterSound('cheer');
+    const r = el.getBoundingClientRect();
+    burst(r.left + r.width / 2, r.top + 10, 12);
+  }, 340);
+  setTimeout(() => el.classList.add('out'), 3400);
+  setTimeout(() => el.remove(), 3950);
 }
 
 // Утреннее письмо и письма к началу блоков
@@ -2165,7 +2476,15 @@ function checkLetters() {
   const now = nowInTZ(); const d = now.date; const prefs = lettersPrefs();
   const seen = lsGet(`myday:seen:${store.user.id}:${d}`, {});
   const mark = k => { seen[k] = 1; lsSet(`myday:seen:${store.user.id}:${d}`, seen); };
-  if (prefs.morning && !seen.morning && now.minutes >= 4 * 60) { mark('morning'); queueLetter({ title: 'Письмо на сегодня', sub: humanDate(d), text: morningText(d), icon: 'sunSmall' }); }
+  if (prefs.morning && !seen.morning && now.minutes >= 4 * 60) {
+    mark('morning');
+    const m = dailyMotivation(d);
+    queueLetter({
+      title: 'Письмо на сегодня', sub: humanDate(d), text: morningText(d), icon: 'sunSmall',
+      quote: m.quote, author: m.author, source_title: m.source_title, source_url: m.source_url,
+      micro_step: m.micro_step, webTag: m.fromWeb ? 'Мотивация из интернета' : 'Настрой дня',
+    });
+  }
   if (prefs.blocks) {
     const p = dayPlan(d);
     const cur = p.items.find(i => toMin(i.block.start_time) <= now.minutes && now.minutes < toMin(i.block.end_time));
