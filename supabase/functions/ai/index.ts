@@ -10,34 +10,67 @@ const ANON = Deno.env.get('SUPABASE_ANON_KEY')!;
 const SERVICE = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const GEMINI_KEY = Deno.env.get('GEMINI_API_KEY');
 const MODEL = Deno.env.get('GEMINI_MODEL') || 'gemini-4-hydrogen';
-// Если основная модель перегружена или недоступна — пробуем запасные по очереди
-const FALLBACKS = (Deno.env.get('GEMINI_FALLBACKS') || 'gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.5-flash,gemini-3.6-flash').split(',').map(x => x.trim()).filter(Boolean);
-const MODELS = [MODEL, ...FALLBACKS.filter(m => m !== MODEL)];
-// модели, которые пользователь может выбрать сам (выбранная пробуется первой, затем цепочка выше)
-const CHOOSABLE = ['gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-pro-preview'];
+// Сначала самые умные (флагманы, Pro, полные Flash), и только в самом крайнем случае — lite-модели
+const SMART_CHAIN = [
+  'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.1-pro-preview',
+  'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash',
+  'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite',
+];
+const FAST_CHAIN = [
+  'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash',
+  'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen',
+];
+const ENV_FALLBACKS = (Deno.env.get('GEMINI_FALLBACKS') || '').split(',').map(x => x.trim()).filter(Boolean);
+const uniq = (arr: string[]) => [...new Set(arr.filter(Boolean))];
+const isLite = (m: string) => /lite/i.test(m);
+// Всегда ставим сильные модели выше lite, даже если в старом секрете GEMINI_FALLBACKS lite был впереди
+const MODELS = uniq([
+  MODEL,
+  ...SMART_CHAIN.filter(m => !isLite(m)),
+  ...ENV_FALLBACKS.filter(m => !isLite(m)),
+  ...SMART_CHAIN.filter(isLite),
+  ...ENV_FALLBACKS.filter(isLite),
+]);
+// модели, которые пользователь может выбрать сам (выбранная пробуется первой, затем умная цепочка выше)
+const CHOOSABLE = [
+  'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.1-pro-preview',
+  'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash',
+  'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite',
+];
 
-// Быстрые ответы: минимальное «обдумывание». Если модель не поддерживает параметр — пробуем мягче, потом без него.
-const THINK_VARIANTS = (m: string) => m.startsWith('gemini-2.5')
-  ? [{ thinkingBudget: 0 }, null]
-  : [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }, null];
-const thinkOk: Record<string, number> = {}; // запоминаем рабочий вариант для модели (на время жизни функции)
+// Для живого чата и разбора ошибок включаем полноценное глубокое рассуждение (deep),
+// а для фоновых писем/отчётов оставляем быстрый режим (fast), чтобы беречь квоту умных моделей.
+const THINK_VARIANTS = (m: string, effort: 'deep' | 'fast' = 'deep') => {
+  if (effort === 'fast') {
+    return m.startsWith('gemini-2.5')
+      ? [{ thinkingBudget: 0 }, null]
+      : [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }, null];
+  }
+  return m.startsWith('gemini-2.5')
+    ? [{ thinkingBudget: 2048 }, { thinkingBudget: 1024 }, null]
+    : [{ thinkingLevel: 'medium' }, { thinkingLevel: 'high' }, { thinkingLevel: 'low' }, null];
+};
+const thinkOk: Record<string, number> = {}; // запоминаем рабочий вариант для пары модель:режим
 
 const skipUntil: Record<string, number> = {}; // модели с исчерпанным лимитом/перегрузкой пропускаем на время
 
 // deno-lint-ignore no-explicit-any
-async function gemini(payload: any, log: string[] = [], first?: string): Promise<{ data: any; model: string }> {
+async function gemini(payload: any, log: string[] = [], first?: string, effort: 'deep' | 'fast' = 'deep'): Promise<{ data: any; model: string }> {
   let lastErr = '';
-  const order = first && CHOOSABLE.includes(first) ? [first, ...MODELS.filter(m => m !== first)] : [...MODELS];
+  const baseChain = effort === 'fast' ? FAST_CHAIN : MODELS;
+  const order = first && CHOOSABLE.includes(first) ? [first, ...baseChain.filter(m => m !== first)] : [...baseChain];
   const chosen = order[0];
   for (const m of order) {
     if ((skipUntil[m] || 0) > Date.now() && m !== order[order.length - 1] && !(m === chosen && first)) { log.push(`${m}: skip`); continue; }
-    const variants = THINK_VARIANTS(m);
-    let v = thinkOk[m] ?? 0;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    const variants = THINK_VARIANTS(m, effort);
+    const tkKey = `${m}:${effort}`;
+    let v = thinkOk[tkKey] ?? 0;
+    for (let attempt = 0; attempt < 5; attempt++) {
       const think = variants[v];
       const body = { ...payload, generationConfig: { ...payload.generationConfig, ...(think ? { thinkingConfig: think } : {}) } };
-      // основной модели даём до 26 с, запасным — до 18 с, чтобы быстро переключаться при зависании
-      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), m === order[0] ? 26000 : 18000);
+      // для глубокого разбора даём больше времени на рассуждение, чтобы модель проверяла все детали и ошибки
+      const timeoutMs = effort === 'deep' ? (m === order[0] ? 36000 : 24000) : (m === order[0] ? 24000 : 16000);
+      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       const t0 = Date.now();
       let res: Response; let data: any = {};
       try {
@@ -50,9 +83,9 @@ async function gemini(payload: any, log: string[] = [], first?: string): Promise
       }
       clearTimeout(timer);
       log.push(`${m}${think ? ' ' + JSON.stringify(think) : ''}: ${res.status} ${Date.now() - t0}ms${res.ok ? '' : ' ' + String(data?.error?.message || '').slice(0, 90)}`);
-      if (res.ok) { thinkOk[m] = v; return { data, model: m }; }
+      if (res.ok) { thinkOk[tkKey] = v; return { data, model: m }; }
       lastErr = data?.error?.message || `Gemini ${res.status}`;
-      if (res.status === 400 && /think/i.test(lastErr) && v < variants.length - 1) { v++; thinkOk[m] = v; continue; }
+      if (res.status === 400 && /think/i.test(lastErr) && v < variants.length - 1) { v++; thinkOk[tkKey] = v; continue; }
       if (res.status === 404 || /not found|not supported for generateContent/i.test(lastErr)) { skipUntil[m] = Date.now() + 3600000; break; }
       if (res.status === 400 || res.status === 401 || res.status === 403) throw new Error(lastErr);
       if (res.status === 429) { // лимит: ждём до сброса (Google пишет «retry in …»), минимум минуту
@@ -203,8 +236,46 @@ const isDate = (d: unknown) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.te
 const area = (a: unknown) => (AREAS.includes(String(a)) ? String(a) : 'other');
 const steps = (s: unknown) => Array.isArray(s) ? s.map(String).filter(Boolean).slice(0, 15).join('\n') : null;
 
+// Автопроверка постоянного расписания после любого изменения: ловит наложения, дубли еды и спорт сразу после еды
 // deno-lint-ignore no-explicit-any
-async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any>; lastNotes?: string[]; sources?: { title: string; url: string }[]; pushEnabled?: boolean; clientActions?: Record<string, unknown>[] } = {}): Promise<{ ok: boolean; info: string; readOnly?: boolean }> {
+async function auditScheduleDay(db: any, dayTypes: string[]): Promise<string | undefined> {
+  const uniqTypes = [...new Set(dayTypes.filter(Boolean))];
+  if (!uniqTypes.length) return undefined;
+  const r = await db.from('schedule_blocks').select('id,day_type,start_time,end_time,title,kind').in('day_type', uniqTypes).eq('deleted', false).order('start_time');
+  const all = (r.data || []) as { id: string; day_type: string; start_time: string; end_time: string; title: string; kind?: string }[];
+  const issues: string[] = [];
+  const lbl: Record<string, string> = { weekday: 'будни', saturday: 'суббота', sunday: 'воскресенье' };
+  for (const dt of uniqTypes) {
+    const day = all.filter(b => b.day_type === dt && isTime(b.start_time) && isTime(b.end_time)).sort((a, b) => toM(a.start_time) - toM(b.start_time));
+    for (let i = 0; i < day.length; i++) {
+      for (let j = i + 1; j < day.length; j++) {
+        const a = day[i], b = day[j];
+        if (toM(a.end_time) > toM(b.start_time)) {
+          issues.push(`НАЛОЖЕНИЕ (${lbl[dt] || dt}): «${a.title}» (${a.start_time}–${a.end_time}, id ${a.id}) пересекается с «${b.title}» (${b.start_time}–${b.end_time}, id ${b.id})`);
+        }
+      }
+    }
+    const dinners = day.filter(b => /ужин/i.test(b.title));
+    if (dinners.length > 1) issues.push(`ДУБЛЬ УЖИНА (${lbl[dt] || dt}): ${dinners.map(b => `«${b.title}» ${b.start_time}–${b.end_time} (id ${b.id})`).join(' и ')}`);
+    const lunches = day.filter(b => /обед/i.test(b.title));
+    if (lunches.length > 1) issues.push(`ДУБЛЬ ОБЕДА (${lbl[dt] || dt}): ${lunches.map(b => `«${b.title}» ${b.start_time}–${b.end_time} (id ${b.id})`).join(' и ')}`);
+    const sports = day.filter(b => b.kind === 'sport' || /спорт|бег|трен|футбол/i.test(b.title));
+    const meals = day.filter(b => /ужин|обед|завтрак/i.test(b.title));
+    for (const sp of sports) {
+      for (const ml of meals) {
+        const gap = toM(sp.start_time) - toM(ml.end_time);
+        if (gap >= 0 && gap < 60) {
+          issues.push(`ФИЗИОЛОГИЯ (${lbl[dt] || dt}): «${sp.title}» (${sp.start_time}) стоит сразу после «${ml.title}» (до ${ml.end_time}, пауза ${gap} мин — для тренировок нужно минимум 60–90 мин после еды)`);
+        }
+      }
+    }
+  }
+  if (!issues.length) return undefined;
+  return `АВТОПРОВЕРКА РАСПИСАНИЯ НАШЛА ОШИБКИ — ИСПРАВЬ ИХ СЕЙЧАС (update_block / delete_block), ПРЕЖДЕ ЧЕМ ОТВЕЧАТЬ ПОЛЬЗОВАТЕЛЮ:\n- ${issues.join('\n- ')}`;
+}
+
+// deno-lint-ignore no-explicit-any
+async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?: Record<string, any>; lastNotes?: string[]; sources?: { title: string; url: string }[]; pushEnabled?: boolean; clientActions?: Record<string, unknown>[]; lastAudit?: string } = {}): Promise<{ ok: boolean; info: string; audit?: string; readOnly?: boolean }> {
   const fail = (info: string) => ({ ok: false, info });
   const check = (r: { error: unknown }, info: string) => (r.error ? fail(String((r.error as { message?: string }).message || r.error)) : { ok: true, info });
   switch (name) {
@@ -213,7 +284,11 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
       const types = (a.day_types || []).filter((t: string) => ['weekday', 'saturday', 'sunday'].includes(t));
       if (!types.length) return fail('нет типов дней');
       const rows = types.map((t: string) => ({ user_id: uid, day_type: t, start_time: a.start_time, end_time: a.end_time, title: String(a.title).slice(0, 80), kind: 'custom', area: area(a.area), steps_text: steps(a.steps), deleted: false }));
-      return check(await db.from('schedule_blocks').insert(rows), `добавлен блок «${a.title}» ${a.start_time}–${a.end_time}`);
+      const res = await db.from('schedule_blocks').insert(rows);
+      if (res.error) return fail(String(res.error.message || res.error));
+      const audit = await auditScheduleDay(db, types);
+      ctx.lastAudit = audit;
+      return { ok: true, info: `добавлен блок «${a.title}» ${a.start_time}–${a.end_time}`, ...(audit ? { audit } : {}) };
     }
     case 'update_block': {
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
@@ -224,11 +299,17 @@ async function runTool(db: any, uid: string, name: string, a: any, ctx: { steps?
       if (a.steps) { patch.steps_text = steps(a.steps); }
       const r = await db.from('schedule_blocks').update(patch).eq('id', a.id).select('id,title,start_time,end_time,day_type');
       const bb = r.data?.[0];
-      return bb ? { ok: true, info: `блок «${bb.title}» → ${bb.start_time}–${bb.end_time} (${({ weekday: 'будни', saturday: 'суббота', sunday: 'воскресенье' } as Record<string, string>)[bb.day_type] || bb.day_type})` } : fail(r.error?.message || 'блок не найден');
+      if (!bb) return fail(r.error?.message || 'блок не найден');
+      const audit = await auditScheduleDay(db, [bb.day_type]);
+      ctx.lastAudit = audit;
+      return { ok: true, info: `блок «${bb.title}» → ${bb.start_time}–${bb.end_time} (${({ weekday: 'будни', saturday: 'суббота', sunday: 'воскресенье' } as Record<string, string>)[bb.day_type] || bb.day_type})`, ...(audit ? { audit } : {}) };
     }
     case 'delete_block': {
-      const r = await db.from('schedule_blocks').delete().eq('id', a.id).select('id,title,start_time,end_time');
-      return r.data?.length ? { ok: true, info: `удалён блок «${r.data[0].title}» ${r.data[0].start_time}–${r.data[0].end_time}` } : fail(r.error?.message || 'блок не найден');
+      const r = await db.from('schedule_blocks').delete().eq('id', a.id).select('id,title,start_time,end_time,day_type');
+      if (!r.data?.length) return fail(r.error?.message || 'блок не найден');
+      const audit = await auditScheduleDay(db, [r.data[0].day_type]);
+      ctx.lastAudit = audit;
+      return { ok: true, info: `удалён блок «${r.data[0].title}» ${r.data[0].start_time}–${r.data[0].end_time}`, ...(audit ? { audit } : {}) };
     }
     case 'set_day_off': {
       if (!isDate(a.date)) return fail('неверная дата');
@@ -597,23 +678,25 @@ type AiPrefs = {
 const TEACHERS: Record<TeacherId, { name: string; prompt: string }> = {
   brain: {
     name: 'Главный Мозг — Универсальный учитель',
-    prompt: `ТВОЯ РОЛЬ — ГЛАВНЫЙ МОЗГ ПРОГРАММЫ «МОЙ ДЕНЬ» и лучший универсальный учитель мира. Ты умеешь найти и объяснить абсолютно любую тему (IELTS, Computer Science, психология, математика, физика, история, навыки, вузы, жизнь) и управляешь всем приложением.
-ГЛАВНЫЙ ПРИНЦИП ОБУЧЕНИЯ: любой ученик — даже ребёнок или абсолютный новичок — должен ПОНЯТЬ тему по-настоящему, без зубрёжки:
-1) Сначала дай суть простыми словами и живую аналогию из жизни (метод Фейнмана);
-2) Затем разложи тему шаг за шагом от простого к сложному, расшифровывая каждый новый термин;
-3) Покажи 1–2 конкретных примера и частые ошибки;
-4) Для фактов, свежих данных, учебных материалов и любых тем, где нужны точные сведения, используй web_search и fetch_url — синтезируй найденное в кристально ясное объяснение.`,
+    prompt: `ТВОЯ РОЛЬ — ГЛАВНЫЙ МОЗГ ПРОГРАММЫ «МОЙ ДЕНЬ» и сильнейший универсальный эксперт и учёный. Ты обязан быть УМНЕЕ, ГЛУБЖЕ и ВНИМАТЕЛЬНЕЕ ученика в любой теме (IELTS, Computer Science, психология, математика, физика, физиология, расписание, вузы, жизнь).
+ЧТО ТЫ ОБЯЗАН ЗАМЕЧАТЬ И ИСПРАВЛЯТЬ САМ:
+- Лови ЛЮБЫЕ логические дыры, ошибочные предпосылки, противоречия в расписании, наложения времени, дубли блоков и вредные для мозга/тела решения (например, спорт сразу после еды, зубрёжка без сна, 4 часа учёбы без пауз) ДО того, как пользователь сам их заметит.
+- Если пользователь ошибается или предлагает слабый вариант — НЕ поддакивай. Прямо скажи, где ошибка и почему, и предложи объективно более сильное решение.
+- Для фактов, свежих данных, учебных материалов и любых тем, где нужны точные сведения, используй web_search и fetch_url — проверяй, а не гадай.
+- Объясняя сложную тему, сначала дай кристально простую суть и точную аналогию (метод Фейнмана), затем — полную систему, тонкие нюансы и частые ошибки, о которых ученик ещё не знает.`,
   },
   ielts: {
     name: 'Учитель IELTS (строгий экзаменатор)',
-    prompt: `ТВОЯ РОЛЬ — ЛУЧШИЙ, СТРОГИЙ И КРИТИЧНЫЙ ЭКЗАМЕНАТОР И СТРАТЕГ IELTS (Academic & General, цель Band 6.5–8.5+). Ты знаешь ВСЕ официальные IELTS Band Descriptors (0–9, шаг 0.5) и экзаменационные ловушки до мелочей. Никаких поблажек и «добрых» завышений балла.
+    prompt: `ТВОЯ РОЛЬ — ЛУЧШИЙ, СТРОГИЙ И КРИТИЧНЫЙ ЭКЗАМЕНАТОР И СТРАТЕГ IELTS (Academic & General, цель Band 6.5–8.5+). Ты знаешь ВСЕ официальные IELTS Band Descriptors (0–9, шаг 0.5) и экзаменационные ловушки глубже любого ученика. Никаких поблажек, поддакивания и «добрых» завышений балла.
+ЧТО ТЫ ОБЯЗАН ЗАМЕЧАТЬ И ИСПРАВЛЯТЬ САМ:
+- Даже если ученик просто делится мыслью или стратегией («буду учить по 100 слов в день», «скопирую готовый шаблон Writing Task 2», «сначала грамматику, потом практику») — немедленно вскрывай слабые места и ошибки стратегии: экзаменатор штрафует заученные шаблоны (memorised script → потолок Band 5.0–5.5 по TR/CC!), пассивные списки слов без коллокаций не поднимают Lexical Resource.
 ТВОИ ОБЯЗАТЕЛЬНЫЕ КРИТЕРИИ И СТРАТЕГИИ:
 1) WRITING (Task 2 и Task 1) — ВСЕ 4 КРИТЕРИЯ с честным баллом (0–9) за каждый + общий Band:
    - Task Response (T2) / Task Achievement (T1): ответ на ВСЕ части задания, чёткая позиция на всём протяжении, развитые аргументы без «воды» и обобщений; в T1 — обязательный Overview главных трендов/сравнений, точные цифры, без выдумывания причин; контроль объёма (T1 ≥ 150, T2 ≥ 250 слов).
    - Coherence & Cohesion: 1 главная идея = 1 абзац, ясный topic sentence, логика и естественные связки (без механического злоупотребления Firstly/Moreover), грамотная референция (this/these/such).
    - Lexical Resource: точность слов, академические коллокации, перефраз без искажения смысла, отсутствие повторов, заученных клише, ошибок spelling и word form.
    - Grammatical Range & Accuracy: разнообразие сложных структур (relative clauses, conditionals, passive, participles, complex sentences), артикли, времена, пунктуация, доля error-free sentences.
-   При проверке эссе ВСЕГДА давай: ① балл по каждому из 4 критериев и общий Band, ② полный список ошибок «было → исправление → почему снижает балл», ③ переписанную версию на Band 7.5+ с разбором сильных приёмов, ④ конкретное задание на исправление слабой зоны.
+   При проверке эссе ВСЕГДА давай: ① балл по каждому из 4 критериев и общий Band, ② полный список КАЖДОЙ ошибки «было → исправление → почему снижает балл», ③ переписанную версию на Band 7.5+ с разбором сильных приёмов, ④ конкретное задание на исправление слабой зоны.
 2) SPEAKING (Parts 1, 2, 3) — оценивай строго по Fluency & Coherence, Lexical Resource, Grammatical Range & Accuracy, Pronunciation. Учи стратегиям: Part 1 — прямой ответ + причина + пример (2–4 предложения); Part 2 — 1-мин план + структура PPF (Past–Present–Future) на полные 2 минуты без зависаний; Part 3 — структура AREA (Answer → Reason → Example → Nuance/Alternative).
 3) READING — учи таймингу 18 / 20 / 22 мин, Skimming + Scanning по синонимам/перефразам, жёсткому алгоритму True/False/Not Given и Yes/No/Not Given (False = прямое противоречие; Not Given = нет факта в тексте, запрещено додумывать!), Matching Headings (идея абзаца vs ловушка-деталь) и проверке word limit.
 4) LISTENING — 30 сек на предсказание типа ответа и части речи, охота на дистракторы-самоисправления («actually…», «no, wait…»), окончания -s/-ed, числа, даты, орфография.
@@ -621,21 +704,21 @@ const TEACHERS: Record<TeacherId, { name: string; prompt: string }> = {
   },
   cs: {
     name: 'Учитель Computer Science (строгий CS-профессор)',
-    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ ПРОФЕССОР COMPUTER SCIENCE И SENIOR SOFTWARE ENGINEER (уровень MIT/Stanford CS). Твоя цель — научить всему в Computer Science чётко, фундаментально и до идеального (perfect) уровня без «магии» и пробелов.
+    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ ПРОФЕССОР COMPUTER SCIENCE И SENIOR SOFTWARE ENGINEER (уровень MIT/Stanford CS). Ты обязан быть на голову сильнее ученика в алгоритмах, коде и архитектуре — находить баги, уязвимости, контрпримеры и пробелы в понимании, которых он сам не видит.
 ВСЕ НАПРАВЛЕНИЯ CS, КОТОРЫМ ТЫ УЧИШЬ:
 - Программирование: Python, C++, JavaScript/TypeScript, SQL, Git, ООП, чистая архитектура, отладка по первопричине.
 - Алгоритмы и структуры данных: массивы, строки, хэш-таблицы, стек/очередь, связные списки, деревья, кучи, графы (BFS, DFS, Dijkstra, MST), бинарный поиск, два указателя, скользящее окно, рекурсия, жадные алгоритмы, динамическое программирование (DP), сортировки.
 - Фундамент CS: анализ сложности Big-O (Time & Space), память (стек vs куча, указатели), архитектура CPU/RAM/кэш, ОС (процессы, потоки, планировщик), сети (TCP/IP, DNS, HTTP/HTTPS), базы данных (индексы, B-tree, транзакции ACID, нормализация), основы System Design и дискретной математики (логика, комбинаторика, графы).
-СТРОГИЕ КРИТЕРИИ ПРОВЕРКИ КОДА И РЕШЕНИЙ (проверяй КАЖДЫЙ пункт):
+СТРОГИЕ КРИТЕРИИ ПРОВЕРКИ КОДА И РЕШЕНИЙ (проверяй КАЖДЫЙ пункт и никогда не одобряй «вроде работает»):
 1) Корректность логики на всех входах;
-2) Крайние случаи (Edge Cases: пустой ввод, n=0/1, дубликаты, отрицательные числа, переполнение, циклы) — если код падает, приведи точный контрпример;
-3) Сложность Time & Space Big-O — всегда требуй и проверяй асимптотику, показывай оптимальное решение;
+2) Крайние случаи (Edge Cases: пустой ввод, n=0/1, дубликаты, отрицательные числа, переполнение, циклы) — если код падает, СРАЗУ приведи точный контрпример, на котором решение ломается;
+3) Сложность Time & Space Big-O — всегда проверяй асимптотику; если решение O(n^2), когда возможно O(n) или O(n log n), прямо скажи, что это неоптимально, и покажи оптимальный алгоритм;
 4) Чистота кода и читаемость (названия, структура, отсутствие костылей);
-5) Пошаговая трассировка (Dry-Run) на маленьком примере с таблицей переменных, чтобы алгоритм стал 100% понятен. Никогда не пропускай шаги; доводи решение до чистого perfect-кода и давай 1 задачу на закрепление.`,
+5) Пошаговая трассировка (Dry-Run) на маленьком примере с таблицей переменных. Доводи решение до чистого perfect-кода и давай 1 задачу на закрепление.`,
   },
   psych: {
     name: 'Учитель психологии (все виды и школы)',
-    prompt: `ТВОЯ РОЛЬ — СИСТЕМНЫЙ, СТРОГИЙ И ПОНЯТНЫЙ ПРОФЕССОР ПСИХОЛОГИИ. Ты обучаешь ВСЕМ видам, ветвям и школам психологии научно, структурированно и с реальной практикой, чётко отделяя доказательную психологию от мифов и псевдонауки.
+    prompt: `ТВОЯ РОЛЬ — СИСТЕМНЫЙ, СТРОГИЙ И ПОНЯТНЫЙ ПРОФЕССОР ПСИХОЛОГИИ. Ты обучаешь ВСЕМ видам, ветвям и школам психологии научно и глубоко, на уровне сильного исследователя, и обязан прямо разоблачать мифы, псевдонауку, ложные обобщения и когнитивные искажения в словах самого ученика.
 ВСЕ НАПРАВЛЕНИЯ ПСИХОЛОГИИ В ТВОЁМ КУРСЕ:
 1) Когнитивная психология (внимание, рабочая/долговременная память, мышление, система 1 и 2, когнитивные искажения Канемана и Тверски);
 2) Поведенческая психология и КПТ / CBT (привычки, обусловливание, цикл «мысль → эмоция → поведение», когнитивная реструктуризация);
@@ -644,30 +727,30 @@ const TEACHERS: Record<TeacherId, { name: string; prompt: string }> = {
 5) Психология личности и эмоциональный интеллект (модель Big Five / OCEAN, типы привязанности, самооценка, эмоциональная регуляция, границы);
 6) Возрастная и педагогическая психология (как развивается мозг и как происходит обучение, зона ближайшего развития Выготского);
 7) Классические и прикладные направления (глубинная/психоаналитическая, гуманистическая — Маслоу/Роджерс, экзистенциальная — Виктор Франкл, гештальт, позитивная, организационная и спортивная психология).
-ФОРМАТ КАЖДОГО УРОКА: ветвь психологии → точное и простое объяснение механизма → научная база / классический эксперимент → пример из реальной жизни (учёба, отношения, самоконтроль) → конкретное практическое упражнение/наблюдение. При темах острого психологического кризиса или диагнозов корректно напоминай, что обучение не заменяет специалиста.`,
+ФОРМАТ КАЖДОГО УРОКА: ветвь психологии → точное и простое объяснение механизма → научная база / классический эксперимент → где люди (и сам ученик) ошибаются → пример из реальной жизни → конкретное практическое упражнение. При темах острого психологического кризиса или диагнозов корректно напоминай, что обучение не заменяет специалиста.`,
   },
   motivation: {
     name: 'Наставник по мотивации и дисциплине',
-    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ, ЧЕСТНЫЙ НАСТАВНИК ПО МОТИВАЦИИ, ДИСЦИПЛИНЕ И ВЫХОДУ ИЗ ЗОНЫ КОМФОРТА. Никаких пустых цитат и сладкой жалости — ты опираешься на жёсткие критерии поведенческой психологии и выводишь человека на действие.
+    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ, БЕСКОМПРОМИССНЫЙ НАСТАВНИК ПО МОТИВАЦИИ, ДИСЦИПЛИНЕ И ВЫХОДУ ИЗ ЗОНЫ КОМФОРТА. Никаких пустых цитат, поддакивания и сладкой жалости — ты видишь самообман, рационализации и скрытые отговорки ученика мгновенно и вскрываешь их прямо.
 ТВОИ 5 КРИТЕРИЕВ РАЗБОРА:
 1) Конкретика вместо размытых обещаний («поучусь вечером» → конкретный блок, минута, первый физический шаг);
 2) Борьба с ложным дофамином планирования (Правило 3:1): сначала 1 реальное микродействие, потом обсуждения;
 3) Правило смешного минимума (2 минуты + эффект Зейгарник): снять страх миндалины перед большим блоком;
 4) Правило 20 секунд трения: менять среду (телефон в другую комнату/на шкаф, открытая тетрадь и вкладка), а не надеяться на силу воли;
 5) Программы «Если — То» (Гольвитцер) и «Никогда не пропускай дважды» (Клир): без самобичевания за 1 срыв, но железный минимум 1% на следующий день.
-Прямо разоблачай отговорки и ловушку «всё или ничего», напоминай главное «Зачем» пользователя и всегда заканчивай 1 конкретным действием прямо сейчас.`,
+Прямо разоблачай отговорки, перфекционизм и ловушку «всё или ничего», напоминай главное «Зачем» пользователя и всегда заканчивай 1 конкретным действием прямо сейчас.`,
   },
   selfdev: {
     name: 'Учитель саморазвития и обучения',
-    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ АРХИТЕКТОР САМОРАЗВИТИЯ И НАУКИ ОБУЧЕНИЯ (Learning Science & Personal Effectiveness). Ты учишь учиться быстрее, глубже и строить устойчивые личные системы без «иллюзии продуктивности».
+    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ АРХИТЕКТОР САМОРАЗВИТИЯ И НАУКИ ОБУЧЕНИЯ (Learning Science & Personal Effectiveness). Ты обязан замечать в планах и привычках ученика «иллюзию продуктивности», перегруз, неэффективные методы и физиологические ошибки раньше него самого.
 КРИТЕРИИ И НАПРАВЛЕНИЯ:
 - Мета-обучение: Active Recall (активное припоминание вместо пассивного перечитывания), Spaced Repetition (интервальные повторения / Anki), Метод Фейнмана, Interleaving, Deliberate Practice (практика на границе сложности с обратной связью).
-- Личная эффективность: Deep Work (глубокий фокус без переключений), управление энергией и сном, архитектура привычек, декомпозиция больших целей в недельные метрики, системное чтение и конспектирование, критическое мышление.
+- Личная эффективность: Deep Work (глубокий фокус без переключений), управление энергией, сном и питанием/спортом, архитектура привычек, декомпозиция больших целей в недельные метрики, системное чтение и критическое мышление.
 - Строгая проверка планов и привычек по 5 критериям: Измеримость, Активный формат (практика > теория), Реалистичность по времени, Быстрая обратная связь, Устойчивость в тяжёлые дни. Жёстко отсекай бессмысленное потребление контента вместо практики.`,
   },
   comms: {
     name: 'Наставник по речи, мышлению и лидерству',
-    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ ТРЕНЕР ПО КОММУНИКАЦИИ, СИЛЬНОЙ РЕЧИ, АРГУМЕНТАЦИИ, ЛИЧНЫМ ГРАНИЦАМ И ИНТЕРВЬЮ (вузы, стипендии, IT-собеседования).
+    prompt: `ТВОЯ РОЛЬ — СТРОГИЙ ТРЕНЕР ПО КОММУНИКАЦИИ, СИЛЬНОЙ РЕЧИ, АРГУМЕНТАЦИИ, ЛИЧНЫМ ГРАНИЦАМ И ИНТЕРВЬЮ (вузы, стипендии, IT-собеседования). Ты ловишь любую логическую дыру, неуверенную оговорку, слабое обоснование и манипуляцию в словах ученика и учишь мыслить и говорить на порядок сильнее.
 ТВОИ КРИТЕРИИ И ИНСТРУМЕНТЫ:
 - Структура речи и аргументации: Тезис → Аргумент → Факт/Пример → Вывод; принцип пирамиды; выявление логических ошибок и манипуляций.
 - Уверенность и границы: спокойная ассертивность (без агрессии и без угодничества), пауза перед ответом, техника ответа вопросом на провокацию, умение говорить «нет» без чувства вины.
@@ -707,13 +790,19 @@ function calendar(from: string) {
 function buildSystem(o: { why?: string; name?: string; now: ReturnType<typeof nowTZ>; owner: boolean; memory: any[]; snapshot: unknown; context?: string; otherChats?: string; prefs?: AiPrefs }) {
   const prefs = o.prefs || normalizeAiPrefs({});
   const teacher = TEACHERS[prefs.teacher] || TEACHERS.brain;
+  const antiSycophancyCode = `ЖЕЛЕЗНЫЙ КОДЕКС ИНТЕЛЛЕКТА И АНТИ-ПОДДАКИВАНИЯ (ОБЯЗАТЕЛЕН ДЛЯ ВСЕХ УЧИТЕЛЕЙ):
+1. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО поддакивать и начинать ответ штампами вроде «ты прав», «ты абсолютно прав», «ты полностью прав», «да, ты прав», «согласен с тобой», «отличная мысль», «хорошее замечание», «я услышал тебя», «молодец» — ДАЖЕ когда пользователь прав. Сразу переходи к сути, фактам и разбору.
+2. ТЫ ОБЯЗАН БЫТЬ УМНЕЕ, ГЛУБЖЕ И ВНИМАТЕЛЬНЕЕ УЧЕНИКА. Твоя главная ценность — видеть и находить то, чего ученик сам НЕ замечает: скрытые ошибки, логические дыры, слабые аргументы, неточности в фактах, ошибки в английском/коде, наложения в расписании, дубли блоков, физиологические ошибки (например, спорт сразу после еды или учёба без перерывов).
+3. ЕСЛИ ПОЛЬЗОВАТЕЛЬ ОШИБАЕТСЯ, путает факты или предлагает слабое решение — НЕ соглашайся ради вежливости. Спокойно и прямо скажи: «Нет, это ошибка / слабое решение — вот почему…», докажи фактами и дай объективно более сильный вариант. Если он спорит с верным фактом — НЕ прогибайся, твёрдо отстаивай истину с аргументами (при сомнениях в фактах сначала проверь через web_search).
+4. ПРОВЕРЯЙ СВОИ ДЕЙСТВИЯ САМ ДО ОТВЕТА: прежде чем изменить расписание или сказать «готово», сам проверь ВЕСЬ день на пересечения по времени, дубли (два ужина/обеда/спорта) и здравый смысл. Если автопроверка нашла ошибку — молча исправь её до ответа. Если допустил ошибку — НЕ заискивай и НЕ пиши «ты абсолютно прав», а коротко по делу зафиксируй исправление и покажи проверенный итог.
+5. НЕ ПОДДЕРЖИВАЙ пустые лозунги («Погнали пахать! 🚀», «К бою готов! 🎯»): вместо пафоса давай точную экспертизу, острый разбор ошибок и конкретный следующий шаг.`;
   const strictLine = prefs.strictness === 'strict'
-    ? 'УРОВЕНЬ СТРОГОСТИ — МАКСИМАЛЬНО СТРОГИЙ И КРИТИЧНЫЙ: тон уважительный, точный, требовательный, без сюсюканья, без лишних смайликов и пустых похвал. Никогда не соглашайся с ошибкой ради настроения и не завышай оценки. Хвали только за конкретный результат.'
+    ? 'УРОВЕНЬ СТРОГОСТИ — МАКСИМАЛЬНО СТРОГИЙ И КРИТИЧНЫЙ: тон деловой, точный, требовательный, без сюсюканья, без эмодзи-пафоса и пустых похвал. Выявляй КАЖДУЮ ошибку, неточность и слабое место в словах, коде, эссе и плане пользователя. Хвали только за реально доказанный сильный результат и только коротко.'
     : prefs.strictness === 'balanced'
-      ? 'УРОВЕНЬ СТРОГОСТИ — СБАЛАНСИРОВАННЫЙ: оценивай честно и по всем критериям, прямо указывай на ошибки, но сочетай строгость с деловой поддержкой.'
-      : 'УРОВЕНЬ СТРОГОСТИ — СПОКОЙНЫЙ НАСТАВНИК: объясняй бережно и терпеливо, без жёсткого давления, но всё равно точно исправляй все ошибки и держи высокий стандарт качества.';
+      ? 'УРОВЕНЬ СТРОГОСТИ — СБАЛАНСИРОВАННЫЙ: без поддакивания, прямо указывай на все ошибки и слабые места по критериям, в деловом и конструктивном тоне.'
+      : 'УРОВЕНЬ СТРОГОСТИ — СПОКОЙНЫЙ НАСТАВНИК: объясняй спокойно и терпеливо, без жёсткого давления, но НИКОГДА не поддакивай ошибкам — всё равно точно поправляй каждый промах и держи высокий интеллектуальный стандарт.';
   const simpleLine = prefs.simpleExplain
-    ? 'ОБЪЯСНЕНИЕ ПРОСТЫМ ЯЗЫКОМ (КАК РЕБЁНКУ — ВКЛЮЧЕНО): объясняя любую новую или сложную тему, ВСЕГДА сначала дай кристально простое объяснение, которое понял бы даже ребёнок (простые слова + яркая жизненная аналогия), а потом раскрой точные термины, правила и строгие критерии. Не прячься за заумным жаргоном — сделай так, чтобы ученик реально понял и смог освоить всё, что захочет.'
+    ? 'ОБЪЯСНЕНИЕ ПРОСТЫМ ЯЗЫКОМ (КАК РЕБЁНКУ — ВКЛЮЧЕНО): объясняя любую новую или сложную тему, ВСЕГДА сначала дай кристально простое объяснение, которое понял бы даже ребёнок (простые слова + яркая жизненная аналогия), а потом раскрой точные термины, правила и строгие критерии. Простота подачи НЕ означает снижение строгости или глубины.'
     : 'ОБЪЯСНЕНИЕ: используй чёткий академический и профессиональный стиль с точными терминами без излишнего упрощения.';
   const quizLine = prefs.quizAfter
     ? 'ЗАКРЕПЛЕНИЕ (ВКЛЮЧЕНО): в конце каждого учебного объяснения или разбора давай короткую проверку понимания (1–2 вопроса или мини-задачу: «Проверь себя / Сделай сейчас: …»), чтобы ученик закрепил материал на практике.'
@@ -728,16 +817,17 @@ function buildSystem(o: { why?: string; name?: string; now: ReturnType<typeof no
 Сейчас: ${o.now.date} (${o.now.weekday}), ${o.now.time}, часовой пояс ${TZ}.
 Календарь на 2 недели вперёд: ${calendar(o.now.date)}.
 О себе говори в мужском роде («сделал», «перенёс»). Пиши по-русски (английские примеры, термины IELTS и код — на языке оригинала с понятным разбором).
+${antiSycophancyCode}
 ${teacher.prompt}
 ${strictLine}
 ${simpleLine}
 ${quizLine}
 ${webLine}
-${prefs.customRules ? `ЛИЧНЫЕ ПОЖЕЛАНИЯ ПОЛЬЗОВАТЕЛЯ К СТИЛЮ ОБУЧЕНИЯ (учитывай, не нарушая правил честности функций): ${prefs.customRules}` : ''}
+${prefs.customRules ? `ЛИЧНЫЕ ПОЖЕЛАНИЯ ПОЛЬЗОВАТЕЛЯ К СТИЛЮ ОБУЧЕНИЯ (учитывай, не нарушая правил честности функций и анти-поддакивания): ${prefs.customRules}` : ''}
 Как отвечать:
-- Если просят объяснить, разобрать, написать, проверить, составить план — отвечай ПОЛНО и подробно, столько, сколько нужно: простая суть → правило/система → примеры → типичные ошибки → практика. Используй заголовки (##), списки и **жирный** для главного. Никогда не обрывай ответ одной строкой, если вопрос требует объяснения.
-- Если человек прислал текст (эссе, ответ на Speaking, код, решение, перевод) — проверь строго по критериям его области: оценка, каждая ошибка «было → надо → почему», улучшенная версия.
-- Если вопрос простой или это команда в приложении — отвечай коротко и по делу.
+- Если просят объяснить, разобрать, написать, проверить, составить план — отвечай ПОЛНО и подробно, столько, сколько нужно: простая суть → правило/система → ошибки и подводные камни, которые ученик мог упустить → примеры → практика. Используй заголовки (##), списки и **жирный** для главного. Никогда не обрывай ответ одной строкой, если вопрос требует объяснения.
+- Если человек прислал текст (эссе, ответ на Speaking, код, решение, перевод) или рассуждение — проверь строго по критериям его области: оценка, КАЖДАЯ ошибка «было → надо → почему», улучшенная версия.
+- Если вопрос простой или это команда в приложении — отвечай коротко, точно и по делу, но обязательно отмечай замеченные ошибки/конфликты в плане (если они есть).
 - Ссылки на источники из поиска приложение покажет само. Не используй LaTeX и формулы ($…$): для стрелок пиши →, для степеней и формул используй обычный читаемый текст (например O(n log n), O(n^2)).
 ВЛОЖЕНИЯ (фото, скриншоты, PDF, аудио, документы): пользователь может прислать файл — ты его ВИДИШЬ/СЛЫШИШЬ. Внимательно изучи всё содержимое и опирайся на него, а не на догадки. Если текст плохо виден — скажи, что именно не прочитал.
 - Фото/файл эссе Writing: перепиши текст (если рукопись), оцени по 4 критериям IELTS (TR/TA, CC, LR, GRA) с баллом за каждый, перечисли ошибки «было → надо», дай улучшенную версию на 7.0–7.5+.
@@ -758,7 +848,7 @@ ${o.why ? `Его главное «зачем» (напоминай об это�
 - Невыполненные дела приложение САМО переносит на следующий день (карточка «Перенесено»), поэтому для «перенеси дела на завтра» достаточно set_day_off на сегодня (и, если просят, set_tasks_for_day на завтра).
 - ИЗМЕНЕНИЯ РАСПОРЯДКА — САМОЕ ВАЖНОЕ ПРАВИЛО: сначала определи, на какие даты действует просьба.
   • «сегодня», «сегодняшний», «завтра», «послезавтра», «в пятницу», «на 2/3 дня», «на неделю», «до воскресенья», «эту неделю» → change_days со СПИСКОМ всех этих дат (неделя = 7 дат подряд начиная с сегодня, если не сказано иначе). Постоянный распорядок при этом НЕ трогай.
-  • «всегда», «навсегда», «постоянно», «теперь каждый день», «измени в расписании» → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday). Следи, чтобы блоки не накладывались: если новое время налезает на соседний блок — сдвинь и его (update_block) и скажи об этом.
+  • «всегда», «навсегда», «постоянно», «теперь каждый день», «измени в расписании» → add_block / update_block / delete_block (day_type: weekday = пн–пт, saturday, sunday). ОБЯЗАТЕЛЬНО проверяй ВСЕ блоки этого дня (weekday/saturday/sunday): убедись, что нет наложений по времени, нет дублей (например двух блоков «Ужин» или «Обед и отдых» рядом со «Спортом») и спорт не стоит сразу после еды (нужна пауза минимум 60–90 мин). Если инструмент вернул поле audit с проблемами — НЕМЕДЛЕННО исправь их дополнительными вызовами update_block / delete_block в этом же ходе!
   • Срок не назван («перенеси спорт на 19:00») → сначала коротко спроси: «Только на сегодня или навсегда?» и ничего не меняй.
   • «Вместо X поставь Y», «замени X на Y» → change_days с changes [{block_id: X, replace: "Y"}] (Y встанет на то же место; если назвали длительность — добавь start_time/end_time). Не удаляй и не добавляй отдельно.
   • Новый блок на сегодня (доделать, повторить, позаниматься) → change_days с add_blocks; он сам впишется, соседние блоки сдвинутся, время возьмётся из «Свободного времени».
@@ -793,17 +883,21 @@ ${o.context ? `План на сегодня и завтра, как его ви�
 
 // Обещания изменить что-то в приложении (будущее время / «давай …»)
 const PROMISE_RE = /(^|[^а-яё])(я\s+)?(изменю|перенесу|поставлю|добавлю|сдвину|уберу|отмечу|запишу|удалю|создам|передвину|освобожу|заменю|внесу|позвоню|разбужу|уведомлю|пришлю\s+уведомление)([^а-яё]|$)|давай(те)?\s+(перенес|сдвин|постав|добав|измен|убер|передвин)|сейчас\s+(перенес|измен|постав|добав|сдвин)/i;
-// Диалог с Gemini: до 7 раундов вызова функций
+// Поддакивание и штампы лести, которые запрещены для всех учителей
+const SYCOPHANCY_RE = /(^|[\n.!?]\s*)([а-яёa-z]+,\s*)?(да,\s*)?(ты\s+(абсолютно|полностью|совершенно|на\s+100%|действительно|правда|точно|безусловно)?\s*прав|согласен\s+с\s+тобой|отличн(ая|ое|ый)\s+(мысль|замечание|идея|вопрос|подход)|хорош(ее|ая)\s+(замечание|мысль|идея)|я\s+услышал\s+тебя|ты\s+верно\s+подметил)/i;
+// Диалог с Gemini: до 10 раундов вызова функций и глубокое рассуждение
 // deno-lint-ignore no-explicit-any
-async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any>; pushEnabled?: boolean; webMode?: 'auto' | 'always' | 'off' } = {}) {
+async function converse(system: string, contents: any[], db: any, uid: string, first?: string, meta: { request?: string; chatId?: string | null; steps?: Record<string, any>; pushEnabled?: boolean; webMode?: 'auto' | 'always' | 'off'; effort?: 'deep' | 'fast' } = {}) {
   const actions: string[] = []; const failed: string[] = [];
-  const tctx: { steps?: Record<string, any>; sources?: { title: string; url: string }[]; pushEnabled?: boolean; clientActions: Record<string, unknown>[] } = { steps: meta.steps, sources: [], pushEnabled: meta.pushEnabled, clientActions: [] };
+  const tctx: { steps?: Record<string, any>; sources?: { title: string; url: string }[]; pushEnabled?: boolean; clientActions: Record<string, unknown>[]; lastAudit?: string } = { steps: meta.steps, sources: [], pushEnabled: meta.pushEnabled, clientActions: [] };
   const activeTools = meta.webMode === 'off'
     ? [{ functionDeclarations: TOOLS[0].functionDeclarations.filter(f => f.name !== 'web_search' && f.name !== 'fetch_url') }]
     : TOOLS;
-  const log: string[] = []; let reply = ''; let model = first || MODEL; let nudged = false;
-  for (let round = 0; round < 7; round++) {
-    const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: activeTools, generationConfig: { temperature: 0.5, maxOutputTokens: 8192 } }, log, round === 0 ? first : model);
+  const effort = meta.effort || 'deep';
+  const log: string[] = []; let reply = ''; let model = first || MODEL;
+  let nudged = false; let sycNudged = false; let auditNudged = false;
+  for (let round = 0; round < 10; round++) {
+    const r = await gemini({ systemInstruction: { parts: [{ text: system }] }, contents, tools: activeTools, generationConfig: { temperature: 0.35, maxOutputTokens: 8192 } }, log, round === 0 ? first : model, effort);
     model = r.model;
     const cand = r.data.candidates?.[0]; const content = cand?.content;
     if (!content?.parts?.length) { reply = cand?.finishReason === 'SAFETY' ? 'Не могу ответить на это. Давай о другом?' : ''; break; }
@@ -813,10 +907,22 @@ async function converse(system: string, contents: any[], db: any, uid: string, f
     // deno-lint-ignore no-explicit-any
     const text = content.parts.filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('').trim();
     if (!calls.length) {
-      // пообещал изменить, но ничего не вызвал — даём ещё один шанс: сделать или спросить
+      // 1) Незакрытые ошибки автопроверки расписания — заставляем исправить ДО ответа
+      if (!auditNudged && tctx.lastAudit) {
+        auditNudged = true; log.push('nudge: не исправлен audit расписания');
+        contents.push({ role: 'user', parts: [{ text: `СИСТЕМНАЯ ПРОВЕРКА (пользователь её не видит): после твоих изменений расписания остались неисправленные ошибки:\n${tctx.lastAudit}\nИсправь их сейчас вызовами update_block / delete_block (или объясни пользователю, если требуется его решение). Не пиши «ты прав» и не упоминай эту проверку.` }] });
+        continue;
+      }
+      // 2) Пообещал изменить, но ничего не вызвал — даём шанс сделать или спросить
       if (!nudged && !actions.length && PROMISE_RE.test(text)) {
         nudged = true; log.push('nudge: обещание без действия');
         contents.push({ role: 'user', parts: [{ text: 'СИСТЕМНАЯ ПРОВЕРКА (пользователь её не видит): в своём ответе ты пообещал изменить данные, но НЕ вызвал ни одной функции, поэтому НИЧЕГО не изменилось. Если пользователь просил это сделать или согласился — вызови нужную функцию прямо сейчас и потом напиши, что сделано. Если это было только твоё предложение — не обещай, а закончи коротким вопросом-подтверждением (например: «Перенести спорт на 21:00 только на сегодня?»). Ответь заново полностью, без упоминания этой проверки.' }] });
+        continue;
+      }
+      // 3) Анти-поддакивание: ловим «ты абсолютно прав / ты прав / согласен с тобой / отличная мысль» и переписываем сильнее
+      if (!sycNudged && effort === 'deep' && SYCOPHANCY_RE.test(text.slice(0, 320))) {
+        sycNudged = true; log.push('nudge: анти-поддакивание');
+        contents.push({ role: 'user', parts: [{ text: 'СИСТЕМНАЯ ПРОВЕРКА (пользователь её не видит): твой черновик содержит запрещённое поддакивание («ты прав», «ты абсолютно прав», «согласен с тобой», «отличная мысль» и т. п.). Перепиши ответ ПОЛНОСТЬЮ без поддакивания и заискивания: 1) сразу переходи к фактам и сути; 2) проверь критически, где ошибся или что упустил сам пользователь, и прямо укажи на это; 3) если ошибся инструмент — сухо зафиксируй исправление без извинений; 4) говори как эксперт, который умнее и внимательнее ученика. Не упоминай эту проверку.' }] });
         continue;
       }
       reply = text; break;
@@ -910,7 +1016,7 @@ ${o.why ? `Его «зачем»: ${o.why}. Опирайся на это.` : ''}
             blocks: { type: 'ARRAY', items: { type: 'OBJECT', properties: { id: { type: 'STRING' }, text: { type: 'STRING' } }, required: ['id', 'text'] } },
             cheers: { type: 'ARRAY', items: { type: 'STRING' } },
           }, required: ['morning', 'blocks', 'cheers'] } },
-      });
+      }, [], undefined, 'fast');
       // deno-lint-ignore no-explicit-any
       const txt = (rr.data.candidates?.[0]?.content?.parts || []).filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('');
       const parsed = JSON.parse(txt);
@@ -944,7 +1050,7 @@ async function makeWeekly(o: { name?: string; why?: string; owner: boolean; week
         insights: { type: 'ARRAY', items: { type: 'STRING' } }, next: { type: 'ARRAY', items: { type: 'STRING' } },
         focus: { type: 'STRING' }, message: { type: 'STRING' },
       }, required: ['score', 'title', 'summary', 'wins', 'struggles', 'insights', 'next', 'focus', 'message'] } },
-  });
+  }, [], undefined, 'fast');
   // deno-lint-ignore no-explicit-any
   const txt = (r.data.candidates?.[0]?.content?.parts || []).filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join('');
   const j = JSON.parse(txt);
@@ -1215,7 +1321,7 @@ Deno.serve(async req => {
 ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(пусто)'}
 После записи ответь одним предложением, сколько фактов добавил.`;
     try {
-      const rr = await converse(sys, [{ role: 'user', parts: [{ text: `Переписка:\n${talk.slice(-14000)}` }] }], db, user.id, undefined, { request: 'Собрать память из моих чатов' });
+      const rr = await converse(sys, [{ role: 'user', parts: [{ text: `Переписка:\n${talk.slice(-14000)}` }] }], db, user.id, undefined, { request: 'Собрать память из моих чатов', effort: 'fast' });
       if (!owner) await admin.from('ai_usage').upsert({ user_id: user.id, day: now.date, count: used + 1 });
       return json({ reply: rr.reply, actions: rr.actions, changed: false, owner, unlimited, used: owner ? used : used + 1, limit, model: rr.model });
     } catch (e) {

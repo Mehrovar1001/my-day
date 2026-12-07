@@ -2555,9 +2555,10 @@ window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); window
 
 // ---------- ИИ-помощник (Gemini через Edge Function) ----------
 const MODEL_NAMES = {
-  auto: 'Авто (самая быстрая свободная)', 'gemini-4-hydrogen': 'Gemini 4 Hydrogen', 'gemini-4-carbon': 'Gemini 4 Carbon', 'gemini-4-argon': 'Gemini 4 Argon',
-  'gemini-3.8-flash': 'Gemini 3.8 Flash', 'gemini-3.7-flash': 'Gemini 3.7 Flash', 'gemini-3.6-flash': 'Gemini 3.6 Flash', 'gemini-3.5-flash': 'Gemini 3.5 Flash',
-  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite', 'gemini-3.1-flash-lite': 'Gemini 3.1 Flash-Lite', 'gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
+  auto: 'Авто (самая умная свободная)', 'gemini-4-hydrogen': 'Gemini 4 Hydrogen', 'gemini-4-carbon': 'Gemini 4 Carbon', 'gemini-4-argon': 'Gemini 4 Argon',
+  'gemini-3.1-pro-preview': 'Gemini 3.1 Pro', 'gemini-3.8-flash': 'Gemini 3.8 Flash', 'gemini-3.7-flash': 'Gemini 3.7 Flash', 'gemini-3.6-flash': 'Gemini 3.6 Flash',
+  'gemini-3.5-flash': 'Gemini 3.5 Flash', 'gemini-2.5-pro': 'Gemini 2.5 Pro', 'gemini-2.5-flash': 'Gemini 2.5 Flash',
+  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash-Lite (резерв)', 'gemini-3.1-flash-lite': 'Gemini 3.1 Flash-Lite (резерв)',
 };
 const modelName = m => MODEL_NAMES[m] || m;
 const ai = {
@@ -2875,10 +2876,10 @@ function renderAI(opt = {}) {
             ${[['strict', 'Строгий'], ['balanced', 'Баланс'], ['gentle', 'Мягкий']].map(([k, v]) => `<button type="button" class="${prefs.strictness === k ? 'on' : ''}" data-act="ai-pref-strict" data-v="${k}">${v}</button>`).join('')}
           </div>
           <p class="small muted">${prefs.strictness === 'strict'
-            ? 'Максимально критичный разбор по всем критериям: честные оценки, все ошибки с исправлениями, без поблажек.'
+            ? 'Без поддакивания и «ты прав»: глубокая проверка логики, фактов и ошибок. Прямо оспаривает слабые идеи и находит всё, что ты упустил.'
             : prefs.strictness === 'balanced'
-              ? 'Честная проверка по критериям в сочетании с деловой поддержкой.'
-              : 'Спокойный и терпеливый разбор шаг за шагом без жёсткого давления.'}</p>
+              ? 'Без поддакивания: честная проверка по критериям и разбор всех ошибок в деловом тоне.'
+              : 'Спокойный разбор шаг за шагом без жёсткого давления, но с точной проверкой каждой ошибки (без согласия с неверными идеями).'}</p>
           <label class="chk ai-pref-chk"><input type="checkbox" data-aipref="simpleExplain" ${prefs.simpleExplain ? 'checked' : ''}>
             <span><b>Объяснять простым языком (как ребёнку)</b><small class="muted">Сначала простая жизненная аналогия и суть без заумных слов (метод Фейнмана), потом термины и практика.</small></span>
           </label>
