@@ -4,6 +4,7 @@ import { sb, store, initUser, clearUser, save, remove, pull, flush, exportJSON, 
 import {
   PLAN_START, EXAM_DAY, DEFAULT_SCHEDULE, KINDS, AREAS, MANDALA, MANDALA_GOAL, mandalaLabel, WEEKS, SIX_MONTHS,
   LEARN_METHOD, COMFORT_INTRO, COMFORT_MECHANISMS, COMFORT_RULES, DEFAULT_ENV_CHECKS, DEFAULT_IF_THEN,
+  AI_TEACHERS, DEFAULT_AI_PREFS,
   blockContent, buildSkillPlan, nowInTZ, humanDate, addDays, diffDays, dayType, mondayOf, weekIdx,
   toMin, PHASE_LABEL, parseD,
 } from './content.js';
@@ -1538,10 +1539,11 @@ function settingsView() {
           ${icon('chevR', 'sm')}
         </div>
       </button>` : ''}
-      <div class="card"><h3 class="h-ic">${icon('sparkles')} Помощник</h3>
-        <label class="small muted" for="settings-model">Модель Gemini (если она занята — автоматически ответит другая)</label>
+      <div class="card"><h3 class="h-ic">${icon('sparkles')} Помощник и учителя ИИ</h3>
+        <div class="small muted">Активный учитель: <b style="color:var(--text)">${esc(activeTeacher().name)}</b> (${esc(activeTeacher().badge)})</div>
+        <label class="small muted mt6" style="display:block" for="settings-model">Модель Gemini (если она занята — автоматически ответит другая)</label>
         <select id="settings-model" class="mt6">${['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))].map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
-        <div class="row gap wrap mt10"><button class="btn small" data-act="go-ai" data-v="chat">${icon('sparkles')} Открыть чат</button><button class="btn small" data-act="go-ai" data-v="chats">${icon('chats')} Мои чаты</button><button class="btn small" data-act="go-ai" data-v="memory">${icon('brain')} Память</button></div>
+        <div class="row gap wrap mt10"><button class="btn small primary" data-act="go-ai" data-v="settings">${icon('sliders', 'sm')} 7 учителей и настройки ИИ</button><button class="btn small" data-act="go-ai" data-v="chat">${icon('sparkles', 'sm')} Чат</button><button class="btn small" data-act="go-ai" data-v="chats">${icon('chats', 'sm')} Чаты</button><button class="btn small" data-act="go-ai" data-v="memory">${icon('brain', 'sm')} Память</button></div>
       </div>
       <div class="card"><div class="row"><h3 class="grow h-ic">${icon('phoneCall')} Звонки и уведомления ИИ</h3><button class="btn small primary" data-act="call-new">${icon('plus')} Звонок</button></div>
         <p class="small muted">Попроси помощника в чате: «Позвони мне в 18:00 и предупреди о делах» — в нужное время придёт уведомление (даже если приложение закрыто), зазвонит экран звонка и ИИ голосом всё расскажет.</p>
@@ -1986,6 +1988,44 @@ document.addEventListener('click', async e => {
     case 'ai-pin': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; c.pinned = !c.pinned; await sb.from('ai_chats').update({ pinned: c.pinned }).eq('id', c.id); await loadChats(); renderAI(); toast(c.pinned ? 'Чат закреплён' : 'Чат откреплён'); break; }
     case 'ai-rename': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break; const t = prompt('Название чата', c.title); if (t && t.trim()) { await sb.from('ai_chats').update({ title: t.trim().slice(0, 80) }).eq('id', c.id); await loadChats(); renderAI(); } break; }
     case 'ai-del-chat': { const c = ai.chats.find(x => x.id === el.dataset.id); if (!c || !confirm(`Удалить чат «${c.title}»? Память помощника останется.`)) break; const fm = await sb.from('ai_messages').select('files').eq('chat_id', c.id).not('files', 'is', null); const paths = (fm.data || []).flatMap(m => (m.files || []).map(f => f.path)); if (paths.length) await sb.storage.from('ai-files').remove(paths); await sb.from('ai_chats').delete().eq('id', c.id); if (ai.chatId === c.id) { setChat(null); ai.msgs = []; } await loadChats(); renderAI(); break; }
+    case 'ai-teacher-pick': {
+      const t = AI_TEACHERS.find(x => x.id === el.dataset.id); if (!t) break;
+      saveAiPrefs({ teacher: t.id });
+      renderAI();
+      toast(`Активен: ${t.name}`);
+      break;
+    }
+    case 'ai-teacher-start': {
+      const t = AI_TEACHERS.find(x => x.id === el.dataset.id); if (!t) break;
+      saveAiPrefs({ teacher: t.id });
+      setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat';
+      renderAI();
+      toast(`Урок с: ${t.name}`);
+      setTimeout(() => $('#ai-q')?.focus(), 50);
+      break;
+    }
+    case 'ai-pref-strict': {
+      const v = el.dataset.v;
+      if (!['strict', 'balanced', 'gentle'].includes(v)) break;
+      saveAiPrefs({ strictness: v });
+      renderAI();
+      toast(v === 'strict' ? 'Режим: Строгий и критичный' : v === 'balanced' ? 'Режим: Сбалансированный' : 'Режим: Спокойный наставник');
+      break;
+    }
+    case 'ai-pref-web': {
+      const v = el.dataset.v;
+      if (!['auto', 'always', 'off'].includes(v)) break;
+      saveAiPrefs({ webMode: v });
+      renderAI();
+      toast(v === 'always' ? 'Интернет-мозг: всегда проверять в сети' : v === 'auto' ? 'Интернет-мозг: авто-поиск' : 'Интернет-поиск выключен');
+      break;
+    }
+    case 'ai-pref-reset': {
+      saveAiPrefs({ ...DEFAULT_AI_PREFS });
+      renderAI();
+      toast('Настройки ИИ сброшены к рекомендуемым');
+      break;
+    }
     case 'why-edit': {
       const st = profile().settings || {};
       modal('Моё «зачем»', `<p class="small muted">Психологи советуют держать перед глазами не только цель, но и причину. В трудный момент именно «зачем» помогает не бросить.</p>
@@ -2140,7 +2180,8 @@ document.addEventListener('click', async e => {
 document.addEventListener('change', async e => {
   const el = e.target;
   if (el.dataset.pref) { const st = { ...(profile().settings || {}) }; st.letters = { ...lettersPrefs(), [el.dataset.pref]: el.checked }; save('profiles', { ...profile(), id: store.user.id, settings: st }); toast('Сохранено'); return; }
-  if (el.id === 'settings-model') { ai.model = el.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); return; }
+  if (el.dataset.aipref) { saveAiPrefs({ [el.dataset.aipref]: el.checked }); toast(el.checked ? 'Включено ✓' : 'Выключено'); return; }
+  if (el.id === 'settings-model' || el.id === 'ai-settings-model') { ai.model = el.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); return; }
   if (el.id === 'settings-call-voice') { lsSet('myday:call-voice', el.value); toast('Голос звонка обновлён — нажми «Проверить звонок»'); return; }
   if (el.id === 'rem-repeat') { $('#rem-days').hidden = el.value === 'once'; $('#rem-date').hidden = el.value !== 'once'; return; }
   if (el.id === 'call-repeat') { $('#call-days').hidden = el.value === 'once'; $('#call-date').hidden = el.value !== 'once'; return; }
@@ -2201,6 +2242,7 @@ document.addEventListener('submit', e => {
   if (f.id === 'auth-form') return onAuthSubmit(f);
   if (f.id === 'modal-form') return modalSubmit?.(fd);
   if (f.id === 'ai-form') { const t = fd.get('q'); if (!String(t || '').trim() && !ai.att.length) return; f.reset(); return sendAI(t); }
+  if (f.id === 'ai-rules-form') { saveAiPrefs({ customRules: String(fd.get('customRules') || '').trim().slice(0, 600) }); toast('Правила для учителя сохранены ✓'); return; }
   if (f.id === 'mem-form') { const fact = String(fd.get('fact') || '').trim(); if (fact) { sb.from('ai_memory').insert({ user_id: store.user.id, fact: fact.slice(0, 300) }).then(async () => { await loadMemory(); renderAI(); toast('Запомнил'); }); } return; }
   if (f.id === 'journal-form') {
     save('journal', { date: f.dataset.date, went_well: fd.get('went_well'), went_bad: fd.get('went_bad'), gratitude: [0, 1, 2].map(i => fd.get('g' + i) || ''), tomorrow: [0, 1, 2].map(i => fd.get('t' + i) || '') });
@@ -2372,21 +2414,154 @@ function aiLimitText() {
 const shortDate = iso => { const d = new Date(iso); const t = today(); const ds = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(d);
   return ds === t ? new Intl.DateTimeFormat('ru', { timeZone: 'Asia/Dushanbe', hour: '2-digit', minute: '2-digit' }).format(d) : humanDate(ds).split(',')[0]; };
 
+function aiPrefs() {
+  const local = lsGet('myday:ai-prefs', {});
+  const remote = profile().settings?.ai_prefs || {};
+  const m = { ...DEFAULT_AI_PREFS, ...local, ...remote };
+  if (!AI_TEACHERS.some(t => t.id === m.teacher)) m.teacher = 'brain';
+  if (!['strict', 'balanced', 'gentle'].includes(m.strictness)) m.strictness = 'strict';
+  if (!['auto', 'always', 'off'].includes(m.webMode)) m.webMode = 'auto';
+  m.simpleExplain = m.simpleExplain !== false;
+  m.quizAfter = m.quizAfter !== false;
+  m.customRules = typeof m.customRules === 'string' ? m.customRules.slice(0, 600) : '';
+  return m;
+}
+function saveAiPrefs(patch) {
+  const next = { ...aiPrefs(), ...patch };
+  lsSet('myday:ai-prefs', next);
+  saveSettingsPatch({ ai_prefs: next });
+  return next;
+}
+function activeTeacher(id) {
+  const tid = id || aiPrefs().teacher;
+  return AI_TEACHERS.find(t => t.id === tid) || AI_TEACHERS[0];
+}
+function aiModeBadges(p) {
+  const strictLbl = p.strictness === 'strict' ? 'Строгий' : p.strictness === 'balanced' ? 'Баланс' : 'Мягкий';
+  const webLbl = p.webMode === 'always' ? 'Интернет: Всегда' : p.webMode === 'auto' ? 'Интернет: Авто' : 'Без интернета';
+  return [
+    strictLbl,
+    p.simpleExplain ? 'Просто как ребёнку' : null,
+    webLbl,
+    p.quizAfter ? 'С проверкой' : null,
+  ].filter(Boolean);
+}
+
 function renderAI() {
   const el = $('#ai'); if (!el || el.hidden) return;
   const md = mdRender;
+  const prefs = aiPrefs();
+  const teacher = activeTeacher(prefs.teacher);
   const chat = ai.chats.find(c => c.id === ai.chatId);
   const models = ['auto', ...((ai.status?.models) || Object.keys(MODEL_NAMES).filter(k => k !== 'auto'))];
+  const limTxt = aiLimitText();
+  const subTitle = ai.view === 'chat'
+    ? `${teacher.name}${limTxt ? ' · ' + limTxt : ''}`
+    : (limTxt || 'Gemini');
   const head = `<div class="ai-head">
       <button class="btn small ai-exit-btn" data-act="ai-exit" aria-label="Выйти из помощника" title="Выйти">${icon('back', 'sm')}<span>Выйти</span></button>
-      <div class="ai-av">${icon('sparkles')}</div>
-      <div class="grow ai-title"><b>${esc(ai.view === 'chat' ? (chat?.title || 'Новый чат') : 'Помощник')}</b><div class="small muted">${esc(aiLimitText()) || 'Gemini'}</div></div>
+      <div class="ai-av" style="--tc:${teacher.color}">${icon(teacher.icon)}</div>
+      <div class="grow ai-title"><b>${esc(ai.view === 'chat' ? (chat?.title || teacher.name) : ai.view === 'settings' ? 'Настройки ИИ и учителя' : 'Помощник')}</b><div class="small muted">${esc(subTitle)}</div></div>
       <button class="btn small" data-act="ai-new" title="Новый чат">${icon('newChat')}<span class="lbl">Новый чат</span></button></div>
     <div class="ai-tabs" role="tablist">
       <button role="tab" class="${ai.view === 'chat' ? 'on' : ''}" data-act="ai-view" data-v="chat">${icon('sparkles', 'sm')} Чат</button>
-      <button role="tab" class="${ai.view === 'chats' ? 'on' : ''}" data-act="ai-view" data-v="chats">${icon('chats', 'sm')} Мои чаты${ai.chats.length ? ` <i>${ai.chats.length}</i>` : ''}</button>
+      <button role="tab" class="${ai.view === 'chats' ? 'on' : ''}" data-act="ai-view" data-v="chats">${icon('chats', 'sm')} Чаты${ai.chats.length ? ` <i>${ai.chats.length}</i>` : ''}</button>
       <button role="tab" class="${ai.view === 'memory' ? 'on' : ''}" data-act="ai-view" data-v="memory">${icon('brain', 'sm')} Память${ai.memory.length ? ` <i>${ai.memory.length}</i>` : ''}</button>
+      <button role="tab" class="${ai.view === 'settings' ? 'on' : ''}" data-act="ai-view" data-v="settings">${icon('sliders', 'sm')} Настройки</button>
     </div>`;
+
+  if (ai.view === 'settings') {
+    el.innerHTML = `${head}<div class="ai-side ai-settings">
+      <div class="ai-set-intro">
+        <div class="row gap">
+          <span class="ai-av sm" style="--tc:${teacher.color}">${icon(teacher.icon)}</span>
+          <div class="grow">
+            <b>7 учителей и «Главный Мозг» программы</b>
+            <div class="small muted">Выбери специалиста под задачу — настройки сохраняются в аккаунте и работают на всех устройствах.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="t-grid">
+        ${AI_TEACHERS.map(t => {
+          const on = t.id === prefs.teacher;
+          return `<div class="t-card ${on ? 'on' : ''}" style="--tc:${t.color}" data-act="ai-teacher-pick" data-id="${t.id}" role="button" tabindex="0">
+            <div class="t-top">
+              <span class="t-ic">${icon(t.icon)}</span>
+              <div class="grow t-head-txt">
+                <b>${esc(t.name)}</b>
+                <span class="t-badge">${esc(t.badge)}</span>
+              </div>
+              ${on ? `<span class="t-active-pill">${icon('check', 'sm')} Выбран</span>` : ''}
+            </div>
+            <p class="t-desc">${esc(t.desc)}</p>
+            <div class="t-tags">${t.criteria.map(c => `<span>${esc(c)}</span>`).join('')}</div>
+            <div class="t-foot">
+              <button type="button" class="btn small ${on ? 'primary' : ''}" data-act="ai-teacher-start" data-id="${t.id}">${icon('sparkles', 'sm')} Начать урок</button>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+
+      <div class="ai-set-grid">
+        <div class="card ai-set-card">
+          <h3 class="h-ic">${icon('shield', 'sm')} Характер и стиль обучения</h3>
+          <div class="small muted mb6">Уровень строгости и критики</div>
+          <div class="seg">
+            ${[['strict', 'Строгий'], ['balanced', 'Баланс'], ['gentle', 'Мягкий']].map(([k, v]) => `<button type="button" class="${prefs.strictness === k ? 'on' : ''}" data-act="ai-pref-strict" data-v="${k}">${v}</button>`).join('')}
+          </div>
+          <p class="small muted">${prefs.strictness === 'strict'
+            ? 'Максимально критичный разбор по всем критериям: честные оценки, все ошибки с исправлениями, без поблажек.'
+            : prefs.strictness === 'balanced'
+              ? 'Честная проверка по критериям в сочетании с деловой поддержкой.'
+              : 'Спокойный и терпеливый разбор шаг за шагом без жёсткого давления.'}</p>
+          <label class="chk ai-pref-chk"><input type="checkbox" data-aipref="simpleExplain" ${prefs.simpleExplain ? 'checked' : ''}>
+            <span><b>Объяснять простым языком (как ребёнку)</b><small class="muted">Сначала простая жизненная аналогия и суть без заумных слов (метод Фейнмана), потом термины и практика.</small></span>
+          </label>
+          <label class="chk ai-pref-chk"><input type="checkbox" data-aipref="quizAfter" ${prefs.quizAfter ? 'checked' : ''}>
+            <span><b>Мини-проверка в конце каждого урока</b><small class="muted">Учитель даёт 1–2 вопроса или задачу на закрепление, чтобы тема усвоилась по-настоящему.</small></span>
+          </label>
+        </div>
+
+        <div class="card ai-set-card">
+          <h3 class="h-ic">${icon('globe', 'sm')} Мозг программы и интернет</h3>
+          <div class="small muted mb6">Поиск данных в интернете и чтение ссылок</div>
+          <div class="seg">
+            ${[['auto', 'Авто'], ['always', 'Всегда искать'], ['off', 'Выкл']].map(([k, v]) => `<button type="button" class="${prefs.webMode === k ? 'on' : ''}" data-act="ai-pref-web" data-v="${k}">${v}</button>`).join('')}
+          </div>
+          <p class="small muted">${prefs.webMode === 'always'
+            ? 'Перед каждым учебным и фактическим ответом ИИ проверяет свежие данные в интернете и прикладывает источники.'
+            : prefs.webMode === 'auto'
+              ? 'ИИ сам ищет в интернете, когда нужны свежие факты, материалы, правила IELTS, документация CS, исследования или требования вузов.'
+              : 'Поиск в сети выключен — ИИ отвечает только по своим знаниям и данным приложения.'}</p>
+          <div class="ai-knows mt10"><b>Что умеет «Главный Мозг»</b>
+            <ul class="small">
+              <li>Искать любую информацию в интернете и открывать присланные ссылки</li>
+              <li>Объяснять любые темы простым языком — до уровня, понятного ребёнку</li>
+              <li>Читать фото, рукописи эссе, аудио Speaking, PDF, Word и код</li>
+              <li>Управлять твоим расписанием, звонками, задачами, целями и памятью</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="card ai-set-card">
+        <h3 class="h-ic">${icon('cpu', 'sm')} Модель и личные правила</h3>
+        <label class="small muted" for="ai-settings-model">Модель Gemini</label>
+        <select id="ai-settings-model" class="mt6">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
+        <form id="ai-rules-form" class="form mt10">
+          <label>Свои правила для всех учителей (необязательно)
+            <textarea name="customRules" rows="3" maxlength="600" placeholder="Например: «Всегда давай таблицу ошибок и исправленную версию на Band 7.5», «Объясняй на примерах из реальной жизни»">${esc(prefs.customRules)}</textarea>
+          </label>
+          <div class="row gap wrap">
+            <button type="submit" class="btn small primary">Сохранить правила</button>
+            <button type="button" class="btn small ghost" data-act="ai-pref-reset">Сбросить настройки ИИ</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+    return;
+  }
 
   if (ai.view === 'chats') {
     const q = ai.q.trim().toLowerCase();
@@ -2406,7 +2581,7 @@ function renderAI() {
   }
   if (ai.view === 'memory') {
     el.innerHTML = `${head}<div class="ai-side">
-      <p class="small muted">Здесь не переписка, а <b>факты о тебе</b>, которые помощник помнит во всех чатах. Переписка — во вкладке «Мои чаты».</p>
+      <p class="small muted">Здесь не переписка, а <b>факты о тебе</b>, которые помощник помнит во всех чатах. Переписка — во вкладке «Чаты».</p>
       <button class="btn primary wide" data-act="ai-distill" ${ai.busy ? 'disabled' : ''}>${icon('brain')} ${ai.busy ? 'Читаю твои чаты…' : 'Собрать память из чатов'}</button>
       <form id="mem-form" class="row gap"><input name="fact" placeholder="Например: «Работаю в субботу с 9 до 14»" maxlength="300" required><button class="btn primary" type="submit" aria-label="Добавить">${icon('plus')}</button></form>
       <div class="chat-list">${ai.memory.map(m => `<div class="chat-item mem"><span class="grow">${esc(m.fact)}</span><span class="small muted">${shortDate(m.created_at)}</span>
@@ -2427,18 +2602,36 @@ function renderAI() {
         <button type="button" class="icon-btn sm" data-act="r31-dismiss" aria-label="Скрыть">${icon('x', 'sm')}</button>
       </div>
     </div>` : '';
+  const chips = teacher.chips?.length ? teacher.chips : AI_CHIPS;
+  const badges = aiModeBadges(prefs);
   el.innerHTML = `${head}
-    <div class="ai-model"><span class="ai-model-ic">${icon('cpu', 'sm')}</span><select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select><span class="grow"></span><span class="r31-pill ${r31.balanced ? 'ok' : (r31.needFirst ? 'warn' : '')}" title="Правило 3:1: микродействий к сообщениям ИИ сегодня">3:1 · ${r31.actions} / ${r31.talks}</span></div>
+    <div class="ai-model">
+      <button type="button" class="ai-t-pill" style="--tc:${teacher.color}" data-act="ai-view" data-v="settings" title="Сменить учителя и настройки ИИ">
+        ${icon(teacher.icon, 'sm')}<span>${esc(teacher.short)}</span>${icon('chevD', 'sm')}
+      </button>
+      <span class="ai-model-ic">${icon('cpu', 'sm')}</span>
+      <select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
+      <span class="grow"></span>
+      <span class="r31-pill ${r31.balanced ? 'ok' : (r31.needFirst ? 'warn' : '')}" title="Правило 3:1: микродействий к сообщениям ИИ сегодня">3:1 · ${r31.actions} / ${r31.talks}</span>
+    </div>
     ${r31Nudge}
     <div class="ai-list" id="ai-list">
-      ${!ai.msgs.length ? `<div class="ai-hello"><div class="ai-big">${icon('sparkles')}</div><b>Привет${profile().name ? ', ' + esc(profile().name) : ''}!</b><p class="muted small">Я вижу твой распорядок, напоминания, дневник и прогресс и могу их менять. Я помню важное о тебе во всех чатах. Скажи, например, «сегодня не могу заниматься» или «перенеси спорт на 19:00».</p></div>` : ''}
-      ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && m.model ? `<div class="msg-model">${esc(modelName(m.model))}</div>` : ''}</div>`).join('')}
+      ${!ai.msgs.length ? `<div class="ai-hello">
+        <div class="ai-big" style="--tc:${teacher.color}">${icon(teacher.icon)}</div>
+        <b>${esc(teacher.name)}</b>
+        <div class="ai-hello-badges">${badges.map(b => `<span>${esc(b)}</span>`).join('')}</div>
+        <p class="muted small">${esc(teacher.hello)}</p>
+        <div class="ai-t-strip" role="group" aria-label="Быстрый выбор учителя">
+          ${AI_TEACHERS.map(t => `<button type="button" class="ai-t-chip ${t.id === teacher.id ? 'on' : ''}" style="--tc:${t.color}" data-act="ai-teacher-pick" data-id="${t.id}">${icon(t.icon, 'sm')}<span>${esc(t.short)}</span></button>`).join('')}
+        </div>
+      </div>` : ''}
+      ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && (m.model || m.teacher) ? `<div class="msg-model">${esc([m.teacher ? activeTeacher(m.teacher).name : '', m.model ? modelName(m.model) : ''].filter(Boolean).join(' · '))}</div>` : ''}</div>`).join('')}
       ${ai.busy ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
-    ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${AI_CHIPS.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
+    ${ai.msgs.length < 2 && !ai.busy ? `<div class="ai-chips">${chips.map(q => `<button class="chip" data-act="ai-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : ''}
     <div id="ai-att" class="ai-att"></div>
     <form id="ai-form" class="ai-form"><button type="button" class="icon-btn clip" data-act="ai-attach" aria-label="Прикрепить фото или файл" ${ai.busy ? 'disabled' : ''}>${icon('clip')}</button>
-      <input type="file" id="ai-file" multiple hidden accept="${ATT_ACCEPT}"><textarea id="ai-q" name="q" rows="1" maxlength="2000" placeholder="${navigator.onLine ? 'Сообщение…' : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
+      <input type="file" id="ai-file" multiple hidden accept="${ATT_ACCEPT}"><textarea id="ai-q" name="q" rows="1" maxlength="2000" placeholder="${navigator.onLine ? `Спроси: ${teacher.short}…` : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
       ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">${icon('mic')}</button>` : ''}
       <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">${icon('send')}</button></form>`;
   const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
@@ -2562,7 +2755,8 @@ async function sendAI(text) {
     ai.msgs[ai.msgs.length - 1].files = files;
   }
   const ctxText = aiContext();
-  const r = await aiCall({ message: text, files, context: ctxText, steps: aiSteps, chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model });
+  const prefs = aiPrefs();
+  const r = await aiCall({ message: text, files, context: ctxText, steps: aiSteps, chat_id: ai.chatId, model: ai.model === 'auto' ? undefined : ai.model, ai_prefs: prefs });
   ai.busy = false;
   if (r.owner !== undefined) ai.status = { ...(ai.status || {}), owner: r.owner, unlimited: !!r.unlimited, used: r.used, limit: r.limit };
   const limitErr = r.limit === 0 ? 'Доступ к ИИ временно ограничен владельцем приложения.' : `На сегодня лимит запросов исчерпан (${fmtNum(r.limit)}). Завтра снова буду рад помочь 🙂`;
@@ -2571,7 +2765,7 @@ async function sendAI(text) {
   const needPushAct = cActs.find(x => x.type === 'request_push');
   const liveCall = cActs.find(x => x.type === 'call_now');
   const needPush = !err && !!needPushAct && !pushState.subscribed;
-  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model, needPush, callNow: liveCall || null });
+  ai.msgs.push(err ? { role: 'model', content: err, error: true } : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model, teacher: r.teacher || prefs.teacher, needPush, callNow: liveCall || null });
   if (r.chat_id && r.chat_id !== ai.chatId) setChat(r.chat_id);
   ai.anchor = err ? null : ai.msgs.length - 2; // индекс вопроса, после него — ответ
   if (r.chat_id && !ai.chats.some(c => c.id === r.chat_id)) ai.chats.unshift({ id: r.chat_id, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, updated_at: new Date().toISOString() });

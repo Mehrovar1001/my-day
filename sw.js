@@ -1,6 +1,6 @@
 // Service worker: приложение открывается без интернета + принимает серверные Web Push звонки и уведомления.
 // При каждом обновлении приложения увеличивай VERSION — тогда телефоны скачают новую версию.
-const VERSION = 'my-day-v3.0.1';
+const VERSION = 'my-day-v3.1.0';
 const SHELL = [
   './', './index.html', './css/style.css', './js/app.js', './js/store.js', './js/content.js', './js/config.js', './js/icons.js',
   './vendor/supabase.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/logo-256.png', './icons/favicon-64.png', './icons/apple-touch-icon.png', './icons/ai-caller.jpg',
