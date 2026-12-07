@@ -623,6 +623,11 @@ export const DEFAULT_AI_PREFS = {
   webMode: 'auto',      // 'auto' | 'always' | 'off'
   quizAfter: true,      // мини-проверка понимания в конце урока
   customRules: '',
+  autoSpeak: false,     // автоматически озвучивать каждый ответ ИИ в чате
+  voiceAutoLoop: true,  // в голосовом режиме слушать дальше после ответа ИИ
+  voiceRate: 1,         // скорость речи: 0.85 | 1 | 1.15 | 1.3 | 1.5
+  voiceLang: 'ru-RU',   // язык микрофона: 'ru-RU' | 'en-US'
+  voiceName: '',        // голос Gemini TTS (пусто = общий голос приложения)
 };
 
 export const AI_TEACHERS = [

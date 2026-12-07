@@ -19,7 +19,7 @@ const cors = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-TTS-Model, X-TTS-Voice',
+  'Access-Control-Expose-Headers': 'X-TTS-Model, X-TTS-Voice, X-TTS-Lang',
 };
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } });
@@ -50,11 +50,24 @@ function ensureWav(bytes: Uint8Array, mimeType: string): Uint8Array {
   return wav;
 }
 
-function ttsPayloads(text: string, voice: string) {
+function detectLang(text: string, reqLang?: unknown): 'ru-RU' | 'en-US' {
+  if (reqLang === 'en-US' || reqLang === 'en') return 'en-US';
+  if (reqLang === 'ru-RU' || reqLang === 'ru') return 'ru-RU';
+  const ru = (text.match(/[а-яё]/gi) || []).length;
+  const en = (text.match(/[a-z]/gi) || []).length;
+  return en > ru * 1.35 && en >= 16 ? 'en-US' : 'ru-RU';
+}
+
+function ttsPayloads(text: string, voice: string, mode: 'call' | 'chat', lang: 'ru-RU' | 'en-US') {
+  const style = mode === 'chat'
+    ? (lang === 'en-US'
+      ? 'Clear, expressive, natural English tutor voice explaining ideas smoothly with authentic pronunciation and comfortable listening pace'
+      : 'Clear, natural, expressive Russian tutor voice explaining ideas smoothly with human intonation and comfortable listening pace')
+    : 'Warm, natural, friendly conversational Russian phone call voice, authentic human intonation, relaxed clear pace';
   return [
     {
-      contents: [{ role: 'user', parts: [{ text, speechMetadata: { style: 'Warm, natural, friendly conversational Russian phone call voice, authentic human intonation, relaxed clear pace' } }] }],
-      generationConfig: { responseModalities: ['AUDIO'], speechConfig: { languageCode: 'ru-RU', voiceConfig: { voice } } },
+      contents: [{ role: 'user', parts: [{ text, speechMetadata: { style } }] }],
+      generationConfig: { responseModalities: ['AUDIO'], speechConfig: { languageCode: lang, voiceConfig: { voice } } },
     },
     {
       contents: [{ role: 'user', parts: [{ text }] }],
@@ -67,11 +80,11 @@ function ttsPayloads(text: string, voice: string) {
   ];
 }
 
-async function synthesizeSpeech(text: string, voice: string): Promise<{ wav: Uint8Array; model: string }> {
+async function synthesizeSpeech(text: string, voice: string, mode: 'call' | 'chat', lang: 'ru-RU' | 'en-US'): Promise<{ wav: Uint8Array; model: string }> {
   let lastErr = 'no_tts_model';
   for (const m of TTS_MODELS) {
     if ((ttsSkipUntil[m] || 0) > Date.now() && m !== TTS_MODELS[TTS_MODELS.length - 1]) continue;
-    const payloads = ttsPayloads(text, voice);
+    const payloads = ttsPayloads(text, voice, mode, lang);
     let v = ttsSchemaOk[m] ?? 0;
     for (let attempt = 0; attempt < 4; attempt++) {
       const ctrl = new AbortController();
@@ -146,16 +159,20 @@ Deno.serve(async req => {
 
   const body = await req.json().catch(() => ({}));
   const clean = String(body.text || '')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, ' ')
     .replace(/[*#_`~>]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 900);
+    .slice(0, 1000);
   if (!clean) return json({ error: 'empty' }, 400);
 
   const voice = typeof body.voice === 'string' && TTS_VOICES.has(body.voice) ? body.voice : 'Charon';
+  const mode: 'call' | 'chat' = body.mode === 'chat' ? 'chat' : 'call';
+  const lang = detectLang(clean, body.lang);
 
   try {
-    const { wav, model } = await synthesizeSpeech(clean, voice);
+    const { wav, model } = await synthesizeSpeech(clean, voice, mode, lang);
     return new Response(wav, {
       status: 200,
       headers: {
@@ -164,6 +181,7 @@ Deno.serve(async req => {
         'Cache-Control': 'private, max-age=3600',
         'X-TTS-Model': model,
         'X-TTS-Voice': voice,
+        'X-TTS-Lang': lang,
       },
     });
   } catch (e) {

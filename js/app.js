@@ -1988,6 +1988,7 @@ document.addEventListener('click', async e => {
         toast('Подожди пару секунд — помощник ещё отвечает, твой чат сохраняется ⏳');
         ai.view = 'chat'; renderAI(); break;
       }
+      stopAiVoice();
       setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat'; renderAI(); setTimeout(() => $('#ai-q')?.focus(), 50); break;
     }
     case 'ai-open-chat': {
@@ -1995,6 +1996,7 @@ document.addEventListener('click', async e => {
       if (ai.busy && ai.pending && cid && ai.pending.chatId === cid) {
         ai.chatId = ai.pending.chatId; ai.msgs = ai.pending.msgs; ai.view = 'chat'; renderAI(); break;
       }
+      stopAiVoice();
       setChat(cid); ai.view = 'chat'; ai.msgs = []; renderAI(); await loadMessages(); renderAI(); break;
     }
     case 'ai-back-pending': {
@@ -2098,6 +2100,95 @@ document.addEventListener('click', async e => {
       saveAiPrefs({ ...DEFAULT_AI_PREFS });
       renderAI();
       toast('Настройки ИИ сброшены к рекомендуемым');
+      break;
+    }
+    case 'ai-speak': {
+      const idx = Number(el.dataset.idx);
+      const m = ai.msgs[idx];
+      if (!m || m.role !== 'model' || !m.content) break;
+      unlockAiAudioCtx();
+      if (isVoiceOnMsg(m, idx)) {
+        if (aiVoice.status === 'playing') pauseAiVoice();
+        else if (aiVoice.status === 'paused') resumeAiVoice();
+        else stopAiVoice();
+      } else {
+        speakChatMsg(idx);
+      }
+      break;
+    }
+    case 'ai-voice-toggle': {
+      unlockAiAudioCtx();
+      if (aiVoice.status === 'playing') pauseAiVoice();
+      else if (aiVoice.status === 'paused') resumeAiVoice();
+      else if (aiVoice.status === 'loading') stopAiVoice();
+      else replayLastAiVoice();
+      break;
+    }
+    case 'ai-voice-stop': stopAiVoice(); break;
+    case 'ai-auto-tts': {
+      const next = !aiPrefs().autoSpeak;
+      if (next) unlockAiAudioCtx();
+      saveAiPrefs({ autoSpeak: next });
+      renderAI();
+      toast(next ? 'Автоозвучка ответов включена 🔊' : 'Автоозвучка ответов выключена');
+      break;
+    }
+    case 'ai-voice-rate': {
+      const rates = [0.85, 1, 1.15, 1.3, 1.5];
+      const cur = aiPrefs().voiceRate;
+      const val = el.dataset.v ? Number(el.dataset.v) : rates[(rates.indexOf(cur) + 1) % rates.length];
+      setAiVoiceRate(val);
+      break;
+    }
+    case 'ai-voice-lang': {
+      const next = el.dataset.v || (aiPrefs().voiceLang === 'en-US' ? 'ru-RU' : 'en-US');
+      saveAiPrefs({ voiceLang: next });
+      renderAI();
+      if (aiVoice.overlay) renderVoiceStudio();
+      toast(next === 'en-US' ? 'Микрофон: English (IELTS)' : 'Микрофон: Русский');
+      break;
+    }
+    case 'ai-voice-loop': {
+      const next = !aiPrefs().voiceAutoLoop;
+      saveAiPrefs({ voiceAutoLoop: next });
+      if (aiVoice.overlay) renderVoiceStudio();
+      toast(next ? 'Автодиалог включён — ИИ сам слушает после ответа' : 'Автодиалог выключен — нажимай микрофон вручную');
+      break;
+    }
+    case 'ai-voice-open': {
+      unlockAiAudioCtx();
+      openVoiceStudio();
+      break;
+    }
+    case 'ai-voice-collapse': closeVoiceStudio({ keepAudio: true }); break;
+    case 'ai-voice-close': closeVoiceStudio({ keepAudio: false }); break;
+    case 'ai-voice-mic': {
+      unlockAiAudioCtx();
+      if (aiVoice.listening) stopVoiceListen({ send: true });
+      else if (!ai.busy) startVoiceListen();
+      break;
+    }
+    case 'ai-voice-replay': {
+      unlockAiAudioCtx();
+      replayLastAiVoice();
+      break;
+    }
+    case 'ai-voice-test': {
+      unlockAiAudioCtx();
+      const lang = aiPrefs().voiceLang;
+      const sample = lang === 'en-US'
+        ? 'Hello! I am your AI teacher. Let us practice speaking clearly and confidently today.'
+        : 'Привет! Это мой голос. Я готов объяснить любую тему простым языком — просто слушай и задавай вопросы.';
+      speakChatText(sample, { label: 'Проверка голоса', teacherId: aiPrefs().teacher, msgIdx: -1 });
+      break;
+    }
+    case 'ai-voice-retry': {
+      if (ai.busy) break;
+      const idx = ai.msgs.findLastIndex ? ai.msgs.findLastIndex(x => x.retry) : (() => { for (let i = ai.msgs.length - 1; i >= 0; i--) if (ai.msgs[i].retry) return i; return -1; })();
+      if (idx < 0) break;
+      const info = ai.msgs[idx].retry;
+      ai.msgs.splice(idx, 1);
+      sendAI(info.text, { retry: info.savedOnServer, retryFiles: info.files, retryChatId: info.chatId, skipUserPush: true, fromVoice: true });
       break;
     }
     case 'why-edit': {
@@ -2254,9 +2345,28 @@ document.addEventListener('click', async e => {
 document.addEventListener('change', async e => {
   const el = e.target;
   if (el.dataset.pref) { const st = { ...(profile().settings || {}) }; st.letters = { ...lettersPrefs(), [el.dataset.pref]: el.checked }; save('profiles', { ...profile(), id: store.user.id, settings: st }); toast('Сохранено'); return; }
-  if (el.dataset.aipref) { saveAiPrefs({ [el.dataset.aipref]: el.checked }); toast(el.checked ? 'Включено ✓' : 'Выключено'); return; }
+  if (el.dataset.aipref) {
+    if (el.dataset.aipref === 'autoSpeak' && el.checked) unlockAiAudioCtx();
+    saveAiPrefs({ [el.dataset.aipref]: el.checked });
+    if (aiVoice.overlay) renderVoiceStudio();
+    toast(el.checked ? 'Включено ✓' : 'Выключено');
+    return;
+  }
   if (el.id === 'settings-model' || el.id === 'ai-settings-model') { ai.model = el.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); return; }
   if (el.id === 'settings-call-voice') { lsSet('myday:call-voice', el.value); toast('Голос звонка обновлён — нажми «Проверить звонок»'); return; }
+  if (el.id === 'ai-settings-voice' || el.id === 'vo-voice') {
+    saveAiPrefs({ voiceName: el.value });
+    lsSet('myday:call-voice', el.value);
+    if (aiVoice.overlay) renderVoiceStudio();
+    const lbl = (callVoices().find(([id]) => id === el.value)?.[1] || el.value).split('—')[0].trim();
+    toast(`Голос ИИ: ${lbl}`);
+    return;
+  }
+  if (el.id === 'vo-teacher') {
+    const t = AI_TEACHERS.find(x => x.id === el.value);
+    if (t) { saveAiPrefs({ teacher: t.id }); renderAI(); renderVoiceStudio(); toast(`Учитель: ${t.name}`); }
+    return;
+  }
   if (el.id === 'rem-repeat') { $('#rem-days').hidden = el.value === 'once'; $('#rem-date').hidden = el.value !== 'once'; return; }
   if (el.id === 'call-repeat') { $('#call-days').hidden = el.value === 'once'; $('#call-date').hidden = el.value !== 'once'; return; }
   if (el.id === 'lim-unlim') {
@@ -2315,7 +2425,8 @@ document.addEventListener('submit', e => {
   const fd = new FormData(f);
   if (f.id === 'auth-form') return onAuthSubmit(f);
   if (f.id === 'modal-form') return modalSubmit?.(fd);
-  if (f.id === 'ai-form') { const t = fd.get('q'); if (!String(t || '').trim() && !ai.att.length) return; f.reset(); return sendAI(t); }
+  if (f.id === 'ai-form') { const t = fd.get('q'); if (!String(t || '').trim() && !ai.att.length) return; if (aiPrefs().autoSpeak) unlockAiAudioCtx(); f.reset(); return sendAI(t); }
+  if (f.id === 'vo-text-form') { const t = String(fd.get('vq') || '').trim(); if (!t || ai.busy) return; unlockAiAudioCtx(); f.reset(); return sendAI(t, { fromVoice: true }); }
   if (f.id === 'ai-rules-form') { saveAiPrefs({ customRules: String(fd.get('customRules') || '').trim().slice(0, 600) }); toast('Правила для учителя сохранены ✓'); return; }
   if (f.id === 'mem-form') { const fact = String(fd.get('fact') || '').trim(); if (fact) { sb.from('ai_memory').insert({ user_id: store.user.id, fact: fact.slice(0, 300) }).then(async () => { await loadMemory(); renderAI(); toast('Запомнил'); }); } return; }
   if (f.id === 'journal-form') {
@@ -2362,6 +2473,7 @@ $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeM
 document.addEventListener('click', e => { if (e.target.id === 'letter' && (e.target.classList.contains('s3') || e.target.classList.contains('s4'))) closeLetter(); });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
+  if (aiVoice.overlay) return closeVoiceStudio({ keepAudio: false });
   if (!$('#modal').hidden) return closeModal();
   if ($('#letter')) return closeLetter();
   if (ui.tab === 'ai' && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName || '')) exitAI();
@@ -2490,7 +2602,12 @@ async function openAI(view) {
     ai.loaded = true; if (ai.open) renderAI();
   }
 }
-function closeAI() { ai.open = false; if (ai.rec) { try { ai.rec.stop(); } catch { /* */ } } }
+function closeAI() {
+  ai.open = false;
+  if (ai.rec) { try { ai.rec.stop(); } catch { /* */ } }
+  if (aiVoice.overlay) closeVoiceStudio({ keepAudio: false });
+  else stopAiVoice();
+}
 function aiLimitText() {
   const s = ai.status; if (!s) return '';
   const who = store.user?.email ? ` · ${store.user.email}` : '';
@@ -2502,6 +2619,7 @@ function aiLimitText() {
 const shortDate = iso => { const d = new Date(iso); const t = today(); const ds = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dushanbe' }).format(d);
   return ds === t ? new Intl.DateTimeFormat('ru', { timeZone: 'Asia/Dushanbe', hour: '2-digit', minute: '2-digit' }).format(d) : humanDate(ds).split(',')[0]; };
 
+const VOICE_RATES = [0.85, 1, 1.15, 1.3, 1.5];
 function aiPrefs() {
   const local = lsGet('myday:ai-prefs', {});
   const remote = profile().settings?.ai_prefs || {};
@@ -2512,6 +2630,12 @@ function aiPrefs() {
   m.simpleExplain = m.simpleExplain !== false;
   m.quizAfter = m.quizAfter !== false;
   m.customRules = typeof m.customRules === 'string' ? m.customRules.slice(0, 600) : '';
+  m.autoSpeak = !!m.autoSpeak;
+  m.voiceAutoLoop = m.voiceAutoLoop !== false;
+  const r = Number(m.voiceRate);
+  m.voiceRate = VOICE_RATES.includes(r) ? r : 1;
+  m.voiceLang = m.voiceLang === 'en-US' ? 'en-US' : 'ru-RU';
+  m.voiceName = typeof m.voiceName === 'string' ? m.voiceName : '';
   return m;
 }
 function saveAiPrefs(patch) {
@@ -2519,6 +2643,12 @@ function saveAiPrefs(patch) {
   lsSet('myday:ai-prefs', next);
   saveSettingsPatch({ ai_prefs: next });
   return next;
+}
+function activeAiVoiceName() {
+  const p = aiPrefs();
+  const valid = callVoices().map(([id]) => id);
+  if (p.voiceName && valid.includes(p.voiceName)) return p.voiceName;
+  return getCallVoice();
 }
 function activeTeacher(id) {
   const tid = id || aiPrefs().teacher;
@@ -2531,12 +2661,63 @@ function aiModeBadges(p) {
     strictLbl,
     p.simpleExplain ? 'Просто как ребёнку' : null,
     webLbl,
+    p.autoSpeak ? 'Автоозвучка' : null,
     p.quizAfter ? 'С проверкой' : null,
   ].filter(Boolean);
 }
 
-function renderAI() {
+function renderAiPlayerBar() {
+  if (aiVoice.status === 'idle') return '';
+  const t = activeTeacher(aiVoice.teacherId || aiPrefs().teacher);
+  const total = Math.max(1, aiVoice.chunks.length);
+  const cur = Math.min(total, aiVoice.chunkIdx + 1);
+  const pct = aiVoice.status === 'loading' ? 12 : Math.round((cur / total) * 100);
+  const stTxt = aiVoice.status === 'loading'
+    ? 'Готовлю студийный голос…'
+    : aiVoice.status === 'paused'
+      ? `Пауза · часть ${cur} из ${total}`
+      : (aiVoice.chunks[aiVoice.chunkIdx] || '').slice(0, 76);
+  const rate = aiPrefs().voiceRate;
+  return `<div class="ai-player ${aiVoice.status}" style="--tc:${t.color}">
+    <div class="ai-player-ic">
+      ${aiVoice.status === 'playing'
+        ? '<span class="vo-eq on" aria-hidden="true"><i></i><i></i><i></i><i></i></span>'
+        : icon(aiVoice.status === 'paused' ? 'pause' : 'volume', 'sm')}
+    </div>
+    <div class="ai-player-meta grow">
+      <b>${esc(aiVoice.label || `Говорит ${t.short}`)}</b>
+      <span class="ai-player-sub">${esc(stTxt)}${(aiVoice.chunks[aiVoice.chunkIdx] || '').length > 76 && aiVoice.status === 'playing' ? '…' : ''}</span>
+    </div>
+    <div class="ai-player-ctrls">
+      <button type="button" class="ai-rate-btn" data-act="ai-voice-rate" title="Скорость речи">${rate}×</button>
+      <button type="button" class="icon-btn sm ai-p-btn" data-act="ai-voice-toggle" aria-label="${aiVoice.status === 'playing' ? 'Пауза' : 'Продолжить'}" title="${aiVoice.status === 'playing' ? 'Пауза' : 'Продолжить'}">${icon(aiVoice.status === 'playing' ? 'pause' : 'play', 'sm')}</button>
+      <button type="button" class="icon-btn sm ai-p-btn" data-act="ai-voice-open" aria-label="Открыть голосовой режим" title="Открыть на весь экран">${icon('waveform', 'sm')}</button>
+      <button type="button" class="icon-btn sm ai-p-btn" data-act="ai-voice-stop" aria-label="Остановить" title="Остановить">${icon('x', 'sm')}</button>
+    </div>
+    <div class="ai-player-prog"><i style="width:${pct}%"></i></div>
+  </div>`;
+}
+
+function renderAiMsgFoot(m, idx) {
+  const canSpeak = m.role === 'model' && !m.error && !!(m.content && m.content.trim());
+  const onThis = canSpeak && isVoiceOnMsg(m, idx);
+  const st = onThis ? aiVoice.status : 'idle';
+  const speakBtn = canSpeak ? `<button type="button" class="msg-speak ${st}" data-act="ai-speak" data-idx="${idx}" aria-label="${st === 'playing' ? 'Пауза' : st === 'paused' ? 'Продолжить' : 'Прослушать ответ'}">${st === 'playing'
+    ? `<span class="vo-eq sm on" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>Пауза</span>`
+    : st === 'loading'
+      ? `<span class="vo-spin" aria-hidden="true"></span><span>Готовлю голос…</span>`
+      : st === 'paused'
+        ? `${icon('play', 'sm')}<span>Продолжить</span>`
+        : `${icon('volume', 'sm')}<span>Слушать</span>`}</button>${onThis && st !== 'idle' ? `<button type="button" class="msg-speak-stop" data-act="ai-voice-stop" aria-label="Остановить" title="Остановить">${icon('stop', 'sm')}</button>` : ''}` : '';
+  const modelMeta = m.role === 'model' && (m.model || m.teacher) ? `<div class="msg-model">${esc([m.teacher ? activeTeacher(m.teacher).name : '', m.model ? modelName(m.model) : ''].filter(Boolean).join(' · '))}</div>` : '';
+  if (!speakBtn && !modelMeta) return '';
+  return `<div class="msg-foot"><div class="msg-foot-l">${speakBtn}</div>${modelMeta}</div>`;
+}
+
+function renderAI(opt = {}) {
   const el = $('#ai'); if (!el || el.hidden) return;
+  const prevList = opt.keepScroll ? $('#ai-list') : null;
+  const prevScroll = prevList ? prevList.scrollTop : null;
   const md = mdRender;
   const prefs = aiPrefs();
   const teacher = activeTeacher(prefs.teacher);
@@ -2553,6 +2734,7 @@ function renderAI() {
       <span class="grow small"><b>Помощник отвечает в твоём чате…</b> Сообщение уже сохраняется.</span>
       <button type="button" class="btn small primary" data-act="ai-back-pending">Вернуться в чат</button>
     </div>` : '';
+  const playerBar = renderAiPlayerBar();
   const head = `<div class="ai-head">
       <button class="btn small ai-exit-btn" data-act="ai-exit" aria-label="Выйти из помощника" title="Выйти">${icon('back', 'sm')}<span>Выйти</span></button>
       <div class="ai-av" style="--tc:${teacher.color}">${icon(teacher.icon)}</div>
@@ -2567,7 +2749,8 @@ function renderAI() {
 
   if (ai.view === 'settings') {
     const hasCurMsgs = ai.msgs.length > 0;
-    el.innerHTML = `${head}<div class="ai-side ai-settings">
+    const curVoice = activeAiVoiceName();
+    el.innerHTML = `${head}${playerBar}<div class="ai-side ai-settings">
       <div class="ai-set-intro">
         <div class="row gap">
           <span class="ai-av sm" style="--tc:${teacher.color}">${icon(teacher.icon)}</span>
@@ -2638,11 +2821,37 @@ function renderAI() {
             <ul class="small">
               <li>Искать любую информацию в интернете и открывать присланные ссылки</li>
               <li>Объяснять любые темы простым языком — до уровня, понятного ребёнку</li>
+              <li>Говорить вслух живым голосом, пока ты слушаешь, и вести голосовой диалог</li>
               <li>Читать фото, рукописи эссе, аудио Speaking, PDF, Word и код</li>
-              <li>Управлять твоим расписанием, звонками, задачами, целями и памятью</li>
             </ul>
           </div>
         </div>
+      </div>
+
+      <div class="card ai-set-card">
+        <h3 class="h-ic">${icon('headphones', 'sm')} Голос и прослушивание ИИ</h3>
+        <p class="small muted">ИИ говорит живым студийным голосом (Gemini Neural TTS) на русском и английском — можно слушать ответы прямо в чате или открыть полноэкранный «Голосовой режим».</p>
+        <div class="row gap wrap mt6">
+          <button type="button" class="btn small primary" data-act="ai-voice-open">${icon('waveform', 'sm')} Открыть голосовой режим</button>
+          <button type="button" class="btn small" data-act="ai-voice-test">${icon('volume', 'sm')} Прослушать голос</button>
+        </div>
+        <label class="small muted mt10" for="ai-settings-voice" style="display:block">Голос учителя</label>
+        <select id="ai-settings-voice" class="mt6">${callVoices().map(([id, label]) => `<option value="${id}" ${id === curVoice ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+        <div class="small muted mt10 mb6">Скорость речи</div>
+        <div class="seg">
+          ${VOICE_RATES.map(r => `<button type="button" class="${prefs.voiceRate === r ? 'on' : ''}" data-act="ai-voice-rate" data-v="${r}">${r}×</button>`).join('')}
+        </div>
+        <div class="small muted mt10 mb6">Язык микрофона (распознавание твоей речи)</div>
+        <div class="seg">
+          <button type="button" class="${prefs.voiceLang === 'ru-RU' ? 'on' : ''}" data-act="ai-voice-lang" data-v="ru-RU">Русский</button>
+          <button type="button" class="${prefs.voiceLang === 'en-US' ? 'on' : ''}" data-act="ai-voice-lang" data-v="en-US">English (IELTS)</button>
+        </div>
+        <label class="chk ai-pref-chk mt10"><input type="checkbox" data-aipref="autoSpeak" ${prefs.autoSpeak ? 'checked' : ''}>
+          <span><b>Автоматически озвучивать ответы ИИ в чате</b><small class="muted">Как только учитель ответит — он сразу начнёт говорить вслух, чтобы ты мог слушать.</small></span>
+        </label>
+        <label class="chk ai-pref-chk"><input type="checkbox" data-aipref="voiceAutoLoop" ${prefs.voiceAutoLoop ? 'checked' : ''}>
+          <span><b>Автодиалог в голосовом режиме</b><small class="muted">Когда ИИ договорит, микрофон сам включится снова — удобно для тренировок IELTS Speaking и живых уроков.</small></span>
+        </label>
       </div>
 
       <div class="card ai-set-card">
@@ -2666,7 +2875,7 @@ function renderAI() {
   if (ai.view === 'chats') {
     const q = ai.q.trim().toLowerCase();
     const list = ai.chats.filter(c => !q || c.title.toLowerCase().includes(q));
-    el.innerHTML = `${head}<div class="ai-side">
+    el.innerHTML = `${head}${playerBar}<div class="ai-side">
       <label class="ai-search">${icon('search', 'sm')}<input id="ai-search" placeholder="Поиск по чатам" value="${esc(ai.q)}"></label>
       <button class="btn primary wide" data-act="ai-new">${icon('newChat')} Новый чат</button>
       <div class="chat-list">${list.map(c => `<div class="chat-item ${c.id === ai.chatId ? 'cur' : ''} ${c.pinned ? 'pinned' : ''}">
@@ -2680,7 +2889,7 @@ function renderAI() {
     return;
   }
   if (ai.view === 'memory') {
-    el.innerHTML = `${head}<div class="ai-side">
+    el.innerHTML = `${head}${playerBar}<div class="ai-side">
       <p class="small muted">Здесь не переписка, а <b>факты о тебе</b>, которые помощник помнит во всех чатах. Переписка — во вкладке «Чаты».</p>
       <button class="btn primary wide" data-act="ai-distill" ${ai.busy ? 'disabled' : ''}>${icon('brain')} ${ai.busy ? 'Читаю твои чаты…' : 'Собрать память из чатов'}</button>
       <form id="mem-form" class="row gap"><input name="fact" placeholder="Например: «Работаю в субботу с 9 до 14»" maxlength="300" required><button class="btn primary" type="submit" aria-label="Добавить">${icon('plus')}</button></form>
@@ -2731,8 +2940,10 @@ function renderAI() {
       <span class="ai-model-ic">${icon('cpu', 'sm')}</span>
       <select id="ai-model" aria-label="Модель">${models.map(m => `<option value="${m}" ${m === ai.model ? 'selected' : ''}>${esc(modelName(m))}</option>`).join('')}</select>
       <span class="grow"></span>
+      <button type="button" class="ai-auto-tts ${prefs.autoSpeak ? 'on' : ''}" data-act="ai-auto-tts" aria-pressed="${prefs.autoSpeak}" title="${prefs.autoSpeak ? 'Автоозвучка ответов включена (нажми, чтобы выключить)' : 'Включить автоозвучку ответов ИИ'}">${icon(prefs.autoSpeak ? 'volume' : 'volumeOff', 'sm')}<span>${prefs.autoSpeak ? 'Голос вкл' : 'Голос'}</span></button>
       <span class="r31-pill ${r31.balanced ? 'ok' : (r31.needFirst ? 'warn' : '')}" title="Правило 3:1: микродействий к сообщениям ИИ сегодня">3:1 · ${r31.actions} / ${r31.talks}</span>
     </div>
+    ${playerBar}
     ${recoverBar}
     ${r31Nudge}
     <div class="ai-list" id="ai-list">
@@ -2741,11 +2952,14 @@ function renderAI() {
         <b>${esc(teacher.name)}</b>
         <div class="ai-hello-badges">${badges.map(b => `<span>${esc(b)}</span>`).join('')}</div>
         <p class="muted small">${esc(teacher.hello)}</p>
+        <div class="ai-hello-voice">
+          <button type="button" class="btn small primary ai-voice-cta" style="--tc:${teacher.color}" data-act="ai-voice-open">${icon('waveform', 'sm')} Голосовой режим — ИИ говорит, ты слушаешь</button>
+        </div>
         <div class="ai-t-strip" role="group" aria-label="Быстрый выбор учителя">
           ${AI_TEACHERS.map(t => `<button type="button" class="ai-t-chip ${t.id === teacher.id ? 'on' : ''}" style="--tc:${t.color}" data-act="ai-teacher-pick" data-id="${t.id}">${icon(t.icon, 'sm')}<span>${esc(t.short)}</span></button>`).join('')}
         </div>
       </div>` : ''}
-      ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.retry ? `<div class="msg-cta"><button type="button" class="btn primary small" data-act="ai-retry" data-idx="${idx}" ${ai.busy ? 'disabled' : ''}>${icon('refresh', 'sm')} Повторить отправку</button></div>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${m.role === 'model' && (m.model || m.teacher) ? `<div class="msg-model">${esc([m.teacher ? activeTeacher(m.teacher).name : '', m.model ? modelName(m.model) : ''].filter(Boolean).join(' · '))}</div>` : ''}</div>`).join('')}
+      ${ai.msgs.map((m, idx) => `<div class="msg ${m.role} ${m.error ? 'err' : ''}${m.role === 'model' && !m.error && isVoiceOnMsg(m, idx) && aiVoice.status === 'playing' ? ' speaking' : ''}">${m.files?.length ? msgFiles(m.files) : ''}${m.content ? md(m.content) : ''}${m.actions?.length || m.failed?.length ? `<ul class="acts">${(m.actions || []).map(a => `<li>${icon('check', 'sm')} ${esc(a)}</li>`).join('')}${(m.failed || []).map(a => `<li class="fail">⚠️ ${esc(a)}</li>`).join('')}</ul>` : ''}${m.retry ? `<div class="msg-cta"><button type="button" class="btn primary small" data-act="ai-retry" data-idx="${idx}" ${ai.busy ? 'disabled' : ''}>${icon('refresh', 'sm')} Повторить отправку</button></div>` : ''}${m.needPush && !pushState.subscribed ? `<div class="msg-cta"><button class="btn primary small" data-act="push-enable" ${pushState.busy ? 'disabled' : ''}>${icon('bell', 'sm')} Разрешить звонки и уведомления</button></div>` : ''}${m.callNow ? `<div class="msg-cta"><button class="btn small" data-act="call-replay" data-idx="${idx}">${icon('phoneCall', 'sm')} Повторить звонок</button></div>` : ''}${m.sources?.length ? `<div class="msg-src"><b>Источники</b>${m.sources.map(x => { let host = ''; try { host = new URL(x.url).hostname.replace(/^www\./, ''); } catch { /* */ } return /^https?:/i.test(x.url) ? `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title || host)}<span>${esc(host)}</span></a>` : ''; }).join('')}</div>` : ''}${renderAiMsgFoot(m, idx)}</div>`).join('')}
       ${needsAnswerBar}
       ${isViewingPending ? '<div class="msg model typing"><i></i><i></i><i></i></div>' : ''}
     </div>
@@ -2753,14 +2967,20 @@ function renderAI() {
     <div id="ai-att" class="ai-att"></div>
     <form id="ai-form" class="ai-form"><button type="button" class="icon-btn clip" data-act="ai-attach" aria-label="Прикрепить фото или файл" ${ai.busy ? 'disabled' : ''}>${icon('clip')}</button>
       <input type="file" id="ai-file" multiple hidden accept="${ATT_ACCEPT}"><textarea id="ai-q" name="q" rows="1" maxlength="4000" placeholder="${navigator.onLine ? `Спроси: ${teacher.short}…` : 'Нужен интернет'}" ${ai.busy ? 'disabled' : ''}></textarea>
-      ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Голос">${icon('mic')}</button>` : ''}
+      ${(window.SpeechRecognition || window.webkitSpeechRecognition) ? `<button type="button" class="icon-btn mic ${ai.rec ? 'on' : ''}" data-act="ai-mic" aria-label="Надиктовать текстом" title="Надиктовать (${prefs.voiceLang === 'en-US' ? 'EN' : 'RU'})">${icon('mic')}</button>` : ''}
+      <button type="button" class="icon-btn voice-live-btn ${aiVoice.status === 'playing' || aiVoice.overlay ? 'on' : ''}" data-act="ai-voice-open" aria-label="Голосовой режим: ИИ говорит, ты слушаешь" title="Голосовой режим — ИИ говорит, ты слушаешь">${icon('waveform')}</button>
       <button class="btn primary send" type="submit" ${ai.busy ? 'disabled' : ''} aria-label="Отправить">${icon('send')}</button></form>`;
-  const list = $('#ai-list'); list.scrollTop = list.scrollHeight;
-  // длинный новый ответ — показываем с начала, а не с конца (пока человек сам не начнёт листать)
-  if (ai.anchor != null) {
-    const msgs = list.querySelectorAll('.msg'); const last = msgs[ai.anchor + 1]; const target = msgs[ai.anchor];
-    if (last && target && last.offsetHeight > list.clientHeight * 0.6) list.scrollTop += target.getBoundingClientRect().top - list.getBoundingClientRect().top - 8;
-    const drop = () => { ai.anchor = null; }; ['wheel', 'touchstart', 'keydown'].forEach(ev => list.addEventListener(ev, drop, { once: true, passive: true }));
+  const list = $('#ai-list');
+  if (prevScroll != null) {
+    list.scrollTop = prevScroll;
+  } else {
+    list.scrollTop = list.scrollHeight;
+    // длинный новый ответ — показываем с начала, а не с конца (пока человек сам не начнёт листать)
+    if (ai.anchor != null) {
+      const msgs = list.querySelectorAll('.msg'); const last = msgs[ai.anchor + 1]; const target = msgs[ai.anchor];
+      if (last && target && last.offsetHeight > list.clientHeight * 0.6) list.scrollTop += target.getBoundingClientRect().top - list.getBoundingClientRect().top - 8;
+      const drop = () => { ai.anchor = null; }; ['wheel', 'touchstart', 'keydown'].forEach(ev => list.addEventListener(ev, drop, { once: true, passive: true }));
+    }
   }
   const ta = $('#ai-q');
   if (ta) {
@@ -2775,7 +2995,7 @@ function renderAI() {
   $('#ai-teacher')?.addEventListener('change', e => {
     const t = AI_TEACHERS.find(x => x.id === e.target.value); if (!t) return;
     saveAiPrefs({ teacher: t.id });
-    renderAI();
+    renderAI({ keepScroll: true });
     toast(`Учитель: ${t.name} (чат сохранён)`);
   });
   $('#ai-model')?.addEventListener('change', e => { ai.model = e.target.value; lsSet('myday:ai-model', ai.model); toast(`Модель: ${modelName(ai.model)}`); });
@@ -2886,8 +3106,10 @@ async function sendAI(text, opts = {}) {
   ai.pending = req;
   ai.anchor = null;
   ai.busy = true;
+  if (opts.fromVoice || aiPrefs().autoSpeak) unlockAiAudioCtx();
   saveInflightBackup({ text, chatId: req.chatId });
   renderAI();
+  if (aiVoice.overlay) renderVoiceStudio();
   if (autoPushPromise) await autoPushPromise;
   // файлы — в личное хранилище (видит только владелец), сервер передаёт их Gemini
   let files = [...presetFiles];
@@ -2901,7 +3123,7 @@ async function sendAI(text, opts = {}) {
     if (!files.length) {
       ai.busy = false; ai.pending = null;
       req.msgs.push({ role: 'model', content: 'Не удалось загрузить файл. Проверь интернет и попробуй ещё раз.', error: true });
-      renderAI(); return;
+      renderAI(); if (aiVoice.overlay) renderVoiceStudio(); return;
     }
     if (files.length < att.length) toast('Часть файлов не загрузилась');
     const lastU = req.msgs[req.msgs.length - 1];
@@ -2931,6 +3153,7 @@ async function sendAI(text, opts = {}) {
     ? { role: 'model', content: err, error: true, retry: canRetry ? { text, files, chatId: savedChatId, savedOnServer: !!r.saved_user_msg } : null }
     : { role: 'model', content: r.reply || 'Готово ✅', actions: r.actions, failed: r.failed, sources: r.sources, model: r.model, teacher: r.teacher || prefs.teacher, needPush, callNow: liveCall || null };
   req.msgs.push(replyMsg);
+  const replyIdx = req.msgs.length - 1;
   if (savedChatId && !ai.chats.some(c => c.id === savedChatId)) {
     ai.chats.unshift({ id: savedChatId, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, updated_at: new Date().toISOString() });
   }
@@ -2949,21 +3172,27 @@ async function sendAI(text, opts = {}) {
     if (ai.open && !ai.busy && (ai.view === 'chats' || (ai.view === 'chat' && stillHere))) {
       const keep = $('#ai-q')?.value || '';
       if (keep) saveDraft(keep);
-      renderAI();
+      renderAI({ keepScroll: true });
     }
   });
   if (r.changed || (r.actions || []).length) { planCache.clear(); await pull(); checkAiCalls(); toast('Помощник обновил твои данные ✨'); }
   else if (err) setTimeout(() => pull(), 1500);
   if (!err && liveCall) {
     startIncomingCall({ id: 'live-' + Date.now(), kind: 'call', title: liveCall.title, message: liveCall.message, time: hm(nowInTZ().minutes) }, { manual: true });
-  } else if (needPush) {
-    promptPushPermission(needPushAct.note);
+  } else {
+    if (!err && stillHere && (aiVoice.overlay || opts.fromVoice || (aiPrefs().autoSpeak && ai.open))) {
+      speakChatMsg(replyIdx, { autoLoop: aiVoice.overlay && aiPrefs().voiceAutoLoop });
+    } else if (aiVoice.overlay) {
+      renderVoiceStudio();
+    }
+    if (needPush) promptPushPermission(needPushAct.note);
   }
 }
 function toggleMic() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition; if (!SR) return;
   if (ai.rec) { ai.rec.stop(); return; }
-  const rec = new SR(); rec.lang = 'ru-RU'; rec.interimResults = true; rec.continuous = false;
+  stopAiVoice();
+  const rec = new SR(); rec.lang = aiPrefs().voiceLang || 'ru-RU'; rec.interimResults = true; rec.continuous = false;
   const ta = $('#ai-q'); const base = ta?.value ? ta.value + ' ' : '';
   let spoken = base;
   rec.onresult = e => {
@@ -2981,6 +3210,639 @@ function toggleMic() {
   };
   rec.onerror = ev => { ai.rec = null; $('.mic')?.classList.remove('on'); if (ev.error === 'not-allowed') toast('Разреши доступ к микрофону'); };
   ai.rec = rec; rec.start(); $('.mic')?.classList.add('on');
+}
+
+// ---------- Живой голос ИИ (студийный Gemini TTS + SpeechSynthesis резерв) и «Голосовой режим» ----------
+const aiVoice = {
+  status: 'idle', // 'idle' | 'loading' | 'playing' | 'paused'
+  token: 0,
+  msgIdx: -1,
+  msgRef: null,
+  chatId: null,
+  teacherId: null,
+  label: '',
+  rawText: '',
+  chunks: [],
+  chunkIdx: 0,
+  engine: null, // 'tts' | 'synth'
+  autoLoop: false,
+  overlay: false,
+  listening: false,
+  transcript: '',
+  interim: '',
+  lastText: '',
+  lastTeacherId: null,
+  audioCtx: null,
+  source: null,
+  analyser: null,
+  rafId: null,
+  loopTimer: null,
+  rec: null,
+  recSendOnEnd: true,
+  abortCtrl: null,
+  cache: new Map(), // `${voice}|${chunk}` -> ArrayBuffer
+  inflight: new Map(), // `${voice}|${chunk}` -> Promise
+};
+
+function isVoiceOnMsg(m, idx) {
+  if (aiVoice.status === 'idle') return false;
+  if (aiVoice.msgRef && aiVoice.msgRef === m) return true;
+  if (aiVoice.msgIdx === idx && aiVoice.chatId === ai.chatId && aiVoice.rawText && aiVoice.rawText === m?.content) return true;
+  return false;
+}
+
+function unlockAiAudioCtx() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!aiVoice.audioCtx || aiVoice.audioCtx.state === 'closed') aiVoice.audioCtx = new AC();
+    const ctx = aiVoice.audioCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    try {
+      const b = ctx.createBuffer(1, 1, 22050);
+      const s = ctx.createBufferSource(); s.buffer = b; s.connect(ctx.destination); s.start(0);
+    } catch { /* */ }
+    return ctx;
+  } catch { return null; }
+}
+
+function cleanChatSpeech(raw) {
+  let s = String(raw || '');
+  s = s.replace(/```[\s\S]*?```/g, '. Далее пример кода в чате. ');
+  s = s.replace(/`([^`]+)`/g, '$1');
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1');
+  s = s.replace(/https?:\/\/\S+/g, ' ');
+  s = s.replace(/^\s*[-*•]\s+/gm, '');
+  s = s.replace(/^\s*#{1,6}\s+/gm, '');
+  s = s.replace(/[*_~>#]+/g, ' ');
+  s = s.replace(/\s*(?:→|->|=>)\s*/g, ' — ');
+  s = s.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  return s;
+}
+
+function prepareSpeechChunks(raw) {
+  const clean = cleanChatSpeech(raw);
+  if (!clean) return [];
+  const sents = (clean.match(/(?:[^.!?\n]|\.(?=\d))+[.!?…]*/g) || [clean]).map(x => x.trim()).filter(Boolean);
+  const chunks = [];
+  let cur = '';
+  const limitFor = n => (n === 0 ? 280 : 520);
+  for (const s of sents) {
+    const maxLen = limitFor(chunks.length);
+    if (!cur) {
+      if (s.length <= 760) cur = s;
+      else {
+        for (let i = 0; i < s.length; i += 520) chunks.push(s.slice(i, i + 520).trim());
+      }
+    } else if ((cur.length + 1 + s.length) <= maxLen) {
+      cur += ' ' + s;
+    } else {
+      chunks.push(cur);
+      if (s.length <= 760) cur = s;
+      else {
+        for (let i = 0; i < s.length; i += 520) chunks.push(s.slice(i, i + 520).trim());
+        cur = '';
+      }
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks.filter(Boolean);
+}
+
+function pickEnVoice() {
+  const synth = window.speechSynthesis; if (!synth) return null;
+  const voices = synth.getVoices() || [];
+  const en = voices.filter(v => /^en\b/i.test(v.lang));
+  if (!en.length) return null;
+  return en.find(v => /premium|enhanced|natural|google|samantha|daniel|karen|alex/i.test(v.name)) || en[0];
+}
+
+function isChunkEnglish(text) {
+  const ru = (text.match(/[а-яё]/gi) || []).length;
+  const en = (text.match(/[a-z]/gi) || []).length;
+  return en > ru * 1.35 && en >= 12;
+}
+
+async function fetchChatTTS(chunkText, voice, signal) {
+  const text = String(chunkText || '').trim().slice(0, 1000);
+  if (!text || !navigator.onLine) return { ok: false };
+  const key = `${voice}|${text}`;
+  const cached = aiVoice.cache.get(key);
+  if (cached) return { ok: true, buf: cached };
+  if (aiVoice.inflight.has(key)) return aiVoice.inflight.get(key);
+  const run = (async () => {
+    const { data } = await sb.auth.getSession();
+    if (!data.session?.access_token) return { ok: false };
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => ctrl.abort(), 24000);
+    try {
+      const res = await fetch(`${SUPABASE_URL}/functions/v1/tts`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${data.session.access_token}`,
+        },
+        body: JSON.stringify({ text, voice, mode: 'chat', lang: 'auto' }),
+      });
+      if (res.ok && /audio\//i.test(res.headers.get('content-type') || '')) {
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength > 200) {
+          if (aiVoice.cache.size >= 24) aiVoice.cache.delete(aiVoice.cache.keys().next().value);
+          aiVoice.cache.set(key, buf);
+          return { ok: true, buf };
+        }
+      }
+      return { ok: false };
+    } catch {
+      return { ok: false };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      aiVoice.inflight.delete(key);
+    }
+  })();
+  aiVoice.inflight.set(key, run);
+  return run;
+}
+
+function stopAiVoiceMeter() {
+  if (aiVoice.rafId) { cancelAnimationFrame(aiVoice.rafId); aiVoice.rafId = null; }
+  aiVoice.analyser = null;
+  const ov = $('#voice-overlay');
+  if (ov) ov.style.setProperty('--vlvl', '0');
+  const pl = $('.ai-player');
+  if (pl) pl.style.setProperty('--vlvl', '0');
+}
+
+function startAiVoiceMeter(analyser) {
+  stopAiVoiceMeter();
+  aiVoice.analyser = analyser;
+  const data = analyser ? new Uint8Array(analyser.fftSize) : null;
+  let smooth = 0;
+  let phase = 0;
+  const tick = () => {
+    if (aiVoice.status !== 'playing') { stopAiVoiceMeter(); return; }
+    let lvl = 0;
+    if (aiVoice.analyser && data) {
+      aiVoice.analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i++) { const n = (data[i] - 128) / 128; sum += n * n; }
+      lvl = Math.min(1, Math.sqrt(sum / data.length) * 4.0);
+    } else {
+      phase += 0.14;
+      lvl = 0.28 + Math.abs(Math.sin(phase) * Math.cos(phase * 0.43)) * 0.55;
+    }
+    smooth = smooth * 0.68 + lvl * 0.32;
+    const v = smooth.toFixed(3);
+    const ov = $('#voice-overlay');
+    if (ov && !ov.hidden) ov.style.setProperty('--vlvl', v);
+    const pl = $('.ai-player');
+    if (pl) pl.style.setProperty('--vlvl', v);
+    aiVoice.rafId = requestAnimationFrame(tick);
+  };
+  aiVoice.rafId = requestAnimationFrame(tick);
+}
+
+function syncVoiceUI() {
+  if (ai.open) renderAI({ keepScroll: true });
+  if (aiVoice.overlay) renderVoiceStudio();
+}
+
+function stopAiAudioNodes() {
+  stopAiVoiceMeter();
+  if (aiVoice.loopTimer) { clearTimeout(aiVoice.loopTimer); aiVoice.loopTimer = null; }
+  if (aiVoice.abortCtrl) { try { aiVoice.abortCtrl.abort(); } catch { /* */ } aiVoice.abortCtrl = null; }
+  if (aiVoice.source) {
+    try { aiVoice.source.onended = null; aiVoice.source.stop(); aiVoice.source.disconnect(); } catch { /* */ }
+    aiVoice.source = null;
+  }
+  try { window.speechSynthesis?.cancel(); } catch { /* */ }
+}
+
+function stopAiVoice(opt = {}) {
+  aiVoice.token++;
+  stopAiAudioNodes();
+  aiVoice.status = 'idle';
+  aiVoice.engine = null;
+  aiVoice.msgIdx = -1;
+  aiVoice.msgRef = null;
+  aiVoice.chunks = [];
+  aiVoice.chunkIdx = 0;
+  aiVoice.autoLoop = false;
+  if (!opt.silent) syncVoiceUI();
+}
+
+function pauseAiVoice() {
+  if (aiVoice.status !== 'playing') return;
+  stopAiVoiceMeter();
+  if (aiVoice.engine === 'tts' && aiVoice.audioCtx && aiVoice.audioCtx.state === 'running') {
+    aiVoice.audioCtx.suspend().catch(() => {});
+  } else if (aiVoice.engine === 'synth') {
+    try { window.speechSynthesis?.pause(); } catch { /* */ }
+  }
+  aiVoice.status = 'paused';
+  syncVoiceUI();
+}
+
+function resumeAiVoice() {
+  if (aiVoice.status !== 'paused') return;
+  const tok = aiVoice.token;
+  if (aiVoice.engine === 'tts' && aiVoice.audioCtx && aiVoice.source) {
+    aiVoice.audioCtx.resume().then(() => {
+      if (aiVoice.token !== tok) return;
+      aiVoice.status = 'playing';
+      if (aiVoice.analyser) startAiVoiceMeter(aiVoice.analyser);
+      syncVoiceUI();
+    }).catch(() => playAiVoiceChunk(aiVoice.chunkIdx, tok));
+  } else if (aiVoice.engine === 'synth') {
+    aiVoice.status = 'playing';
+    try { window.speechSynthesis?.resume(); } catch { /* */ }
+    startAiVoiceMeter(null);
+    syncVoiceUI();
+    setTimeout(() => {
+      if (aiVoice.token === tok && aiVoice.status === 'playing' && !window.speechSynthesis?.speaking) {
+        playAiVoiceChunk(aiVoice.chunkIdx, tok);
+      }
+    }, 180);
+  } else {
+    playAiVoiceChunk(aiVoice.chunkIdx, tok);
+  }
+}
+
+function setAiVoiceRate(val) {
+  const r = VOICE_RATES.includes(Number(val)) ? Number(val) : 1;
+  saveAiPrefs({ voiceRate: r });
+  if (aiVoice.source && aiVoice.engine === 'tts') {
+    try { aiVoice.source.playbackRate.value = r; } catch { /* */ }
+  }
+  syncVoiceUI();
+  toast(`Скорость речи: ${r}×`);
+}
+
+function finishAiVoice(token) {
+  if (aiVoice.token !== token) return;
+  const shouldLoop = aiVoice.autoLoop && aiVoice.overlay && !ai.busy && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+  stopAiAudioNodes();
+  aiVoice.status = 'idle';
+  aiVoice.engine = null;
+  aiVoice.msgIdx = -1;
+  aiVoice.msgRef = null;
+  aiVoice.autoLoop = false;
+  syncVoiceUI();
+  if (shouldLoop) {
+    aiVoice.loopTimer = setTimeout(() => {
+      if (aiVoice.overlay && aiVoice.status === 'idle' && !ai.busy && !aiVoice.listening) {
+        startVoiceListen();
+      }
+    }, 520);
+  }
+}
+
+function speakChunkFallback(chunk, idx, token) {
+  const synth = window.speechSynthesis;
+  if (!synth) {
+    stopAiVoice();
+    toast('Озвучка недоступна в этом браузере');
+    return;
+  }
+  try { synth.cancel(); } catch { /* */ }
+  const u = new SpeechSynthesisUtterance(chunk);
+  const en = isChunkEnglish(chunk);
+  const v = en ? pickEnVoice() : pickRuVoice();
+  u.lang = v?.lang || (en ? 'en-US' : 'ru-RU');
+  if (v) u.voice = v;
+  u.rate = aiPrefs().voiceRate || 1;
+  u.pitch = 1.0;
+  let done = false;
+  u.onstart = () => {
+    if (aiVoice.token !== token) return;
+    aiVoice.engine = 'synth';
+    aiVoice.status = 'playing';
+    startAiVoiceMeter(null);
+    syncVoiceUI();
+  };
+  u.onend = () => {
+    if (done || aiVoice.token !== token) return;
+    done = true;
+    playAiVoiceChunk(idx + 1, token);
+  };
+  u.onerror = e => {
+    if (done || aiVoice.token !== token) return;
+    if (e?.error === 'canceled' || e?.error === 'interrupted') return;
+    done = true;
+    playAiVoiceChunk(idx + 1, token);
+  };
+  aiVoice.engine = 'synth';
+  aiVoice.status = 'playing';
+  startAiVoiceMeter(null);
+  syncVoiceUI();
+  synth.speak(u);
+}
+
+async function playAiVoiceChunk(idx, token) {
+  if (aiVoice.token !== token) return;
+  if (idx >= aiVoice.chunks.length) { finishAiVoice(token); return; }
+  stopAiAudioNodes();
+  aiVoice.chunkIdx = idx;
+  const chunk = aiVoice.chunks[idx];
+  const voice = activeAiVoiceName();
+  // Заранее подгружаем следующий фрагмент, пока играет текущий — речь идёт без пауз
+  if (idx + 1 < aiVoice.chunks.length && navigator.onLine) {
+    fetchChatTTS(aiVoice.chunks[idx + 1], voice);
+  }
+  const key = `${voice}|${chunk.slice(0, 1000)}`;
+  if (!aiVoice.cache.has(key)) {
+    aiVoice.status = 'loading';
+    syncVoiceUI();
+  }
+  const ctrl = new AbortController();
+  aiVoice.abortCtrl = ctrl;
+  const res = await fetchChatTTS(chunk, voice, ctrl.signal);
+  if (aiVoice.token !== token) return;
+
+  const ctx = unlockAiAudioCtx();
+  if (res?.ok && res.buf && ctx) {
+    try {
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+      const decoded = await ctx.decodeAudioData(res.buf.slice(0));
+      if (aiVoice.token !== token) return;
+      const src = ctx.createBufferSource();
+      src.buffer = decoded;
+      src.playbackRate.value = aiPrefs().voiceRate || 1;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      analyser.connect(ctx.destination);
+      aiVoice.source = src;
+      aiVoice.engine = 'tts';
+      aiVoice.status = 'playing';
+      syncVoiceUI();
+      startAiVoiceMeter(analyser);
+      src.onended = () => {
+        if (aiVoice.token !== token || aiVoice.source !== src) return;
+        aiVoice.source = null;
+        playAiVoiceChunk(idx + 1, token);
+      };
+      src.start(0);
+      return;
+    } catch (e) {
+      console.warn('aiVoice decodeAudioData', e);
+    }
+  }
+  if (aiVoice.token !== token) return;
+  speakChunkFallback(chunk, idx, token);
+}
+
+function speakChatText(rawText, opts = {}) {
+  const chunks = prepareSpeechChunks(rawText);
+  if (!chunks.length) { toast('Нет текста для озвучки'); return; }
+  if (aiVoice.listening) stopVoiceListen({ send: false });
+  if (ai.rec) { try { ai.rec.stop(); } catch { /* */ } }
+  const token = ++aiVoice.token;
+  stopAiAudioNodes();
+  const tid = opts.teacherId || aiPrefs().teacher;
+  const t = activeTeacher(tid);
+  aiVoice.msgIdx = opts.msgIdx ?? -1;
+  aiVoice.msgRef = opts.msgRef || null;
+  aiVoice.chatId = ai.chatId;
+  aiVoice.teacherId = tid;
+  aiVoice.label = opts.label || `Говорит ${t.short}`;
+  aiVoice.rawText = rawText;
+  aiVoice.lastText = rawText;
+  aiVoice.lastTeacherId = tid;
+  aiVoice.chunks = chunks;
+  aiVoice.chunkIdx = 0;
+  aiVoice.autoLoop = !!opts.autoLoop;
+  aiVoice.status = 'loading';
+  syncVoiceUI();
+  playAiVoiceChunk(0, token);
+}
+
+function speakChatMsg(idx, opts = {}) {
+  const m = ai.msgs[idx];
+  if (!m || m.role !== 'model' || !m.content) return;
+  const tid = m.teacher || aiPrefs().teacher;
+  speakChatText(m.content, { msgIdx: idx, msgRef: m, teacherId: tid, autoLoop: !!opts.autoLoop });
+}
+
+function replayLastAiVoice() {
+  for (let i = ai.msgs.length - 1; i >= 0; i--) {
+    const m = ai.msgs[i];
+    if (m.role === 'model' && !m.error && m.content?.trim()) {
+      speakChatMsg(i, { autoLoop: aiVoice.overlay && aiPrefs().voiceAutoLoop });
+      return;
+    }
+  }
+  const t = activeTeacher();
+  speakChatText(t.hello, { teacherId: t.id, label: `Говорит ${t.short}`, autoLoop: false });
+}
+
+function stopVoiceListen(opts = {}) {
+  aiVoice.recSendOnEnd = !!opts.send;
+  if (aiVoice.rec) {
+    try { aiVoice.rec.stop(); } catch { /* */ }
+  } else {
+    aiVoice.listening = false;
+    if (aiVoice.overlay) renderVoiceStudio();
+  }
+}
+
+function startVoiceListen() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { toast('Голосовой ввод не поддерживается этим браузером — напиши вопрос ниже'); return; }
+  if (aiVoice.listening) return;
+  if (aiVoice.status !== 'idle') stopAiVoice({ silent: true });
+  const rec = new SR();
+  rec.lang = aiPrefs().voiceLang || 'ru-RU';
+  rec.interimResults = true;
+  rec.continuous = false;
+  aiVoice.transcript = '';
+  aiVoice.interim = '';
+  aiVoice.recSendOnEnd = true;
+  rec.onresult = e => {
+    let fin = '', inter = '';
+    for (let i = 0; i < e.results.length; i++) {
+      if (e.results[i].isFinal) fin += e.results[i][0].transcript;
+      else inter += e.results[i][0].transcript;
+    }
+    aiVoice.transcript = fin.trim();
+    aiVoice.interim = inter.trim();
+    const live = (aiVoice.transcript + (aiVoice.interim ? ' ' + aiVoice.interim : '')).trim();
+    if (live) saveDraft(live);
+    if (aiVoice.overlay) renderVoiceStudio();
+  };
+  rec.onend = () => {
+    aiVoice.rec = null;
+    aiVoice.listening = false;
+    const text = (aiVoice.transcript + (aiVoice.interim ? ' ' + aiVoice.interim : '')).trim();
+    aiVoice.transcript = '';
+    aiVoice.interim = '';
+    if (aiVoice.recSendOnEnd && text && !ai.busy) {
+      sendAI(text, { fromVoice: true });
+    } else if (aiVoice.overlay) {
+      renderVoiceStudio();
+    }
+  };
+  rec.onerror = ev => {
+    aiVoice.rec = null;
+    aiVoice.listening = false;
+    if (ev.error === 'not-allowed') toast('Разреши доступ к микрофону в браузере');
+    else if (ev.error === 'no-speech' && aiVoice.overlay) toast('Не расслышал — нажми микрофон и скажи ещё раз');
+    if (aiVoice.overlay) renderVoiceStudio();
+  };
+  try {
+    aiVoice.rec = rec;
+    aiVoice.listening = true;
+    rec.start();
+    if (aiVoice.overlay) renderVoiceStudio();
+  } catch {
+    aiVoice.rec = null;
+    aiVoice.listening = false;
+    if (aiVoice.overlay) renderVoiceStudio();
+  }
+}
+
+function openVoiceStudio() {
+  const box = $('#voice-overlay');
+  if (!box) return;
+  aiVoice.overlay = true;
+  box.classList.remove('closing');
+  box.hidden = false;
+  renderVoiceStudio();
+}
+
+function closeVoiceStudio(opt = {}) {
+  if (aiVoice.listening) stopVoiceListen({ send: false });
+  if (!opt.keepAudio) stopAiVoice({ silent: true });
+  aiVoice.overlay = false;
+  const box = $('#voice-overlay');
+  if (box && !box.hidden) {
+    box.classList.add('closing');
+    setTimeout(() => { if (!aiVoice.overlay && box) { box.hidden = true; box.innerHTML = ''; box.classList.remove('closing'); } }, 220);
+  }
+  if (ai.open) renderAI({ keepScroll: true });
+}
+
+function renderVoiceStudio() {
+  const box = $('#voice-overlay');
+  if (!box || !aiVoice.overlay) return;
+  const prefs = aiPrefs();
+  const teacher = activeTeacher(aiVoice.status !== 'idle' && aiVoice.teacherId ? aiVoice.teacherId : prefs.teacher);
+  const curVoice = activeAiVoiceName();
+  const hasSR = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+  const lastModel = (() => { for (let i = ai.msgs.length - 1; i >= 0; i--) if (ai.msgs[i].role === 'model') return ai.msgs[i]; return null; })();
+  const liveSpoken = (aiVoice.transcript + (aiVoice.interim ? ' ' + aiVoice.interim : '')).trim();
+  const mode = aiVoice.listening ? 'listening'
+    : ai.busy ? 'thinking'
+      : aiVoice.status === 'loading' ? 'loading'
+        : aiVoice.status === 'playing' ? 'speaking'
+          : aiVoice.status === 'paused' ? 'paused'
+            : 'idle';
+  const totalChunks = Math.max(1, aiVoice.chunks.length);
+  const curChunk = Math.min(totalChunks, aiVoice.chunkIdx + 1);
+  const stateTitle = mode === 'listening' ? 'Слушаю тебя…'
+    : mode === 'thinking' ? `${teacher.short} думает…`
+      : mode === 'loading' ? 'Готовлю голос…'
+        : mode === 'speaking' ? `Говорит ${teacher.short}`
+          : mode === 'paused' ? 'На паузе'
+            : teacher.name;
+  const stateSub = mode === 'listening' ? (prefs.voiceLang === 'en-US' ? 'English · говори свободно' : 'Русский · говори свободно')
+    : mode === 'thinking' ? 'Твой вопрос уже сохранён в чате'
+      : mode === 'loading' ? 'Подключаю студийный голос Gemini'
+        : mode === 'speaking' ? (totalChunks > 1 ? `Фрагмент ${curChunk} из ${totalChunks}` : 'Слушай — можно перебить кнопкой микрофона')
+          : mode === 'paused' ? 'Нажми ▶ чтобы продолжить прослушивание'
+            : (hasSR ? 'Нажми микрофон и говори — я отвечу вслух' : 'Напиши вопрос ниже — я отвечу вслух');
+
+  let cardHtml = '';
+  if (mode === 'listening') {
+    cardHtml = `<div class="vo-card-lbl">Ты говоришь</div><p class="vo-card-txt">${esc(liveSpoken || 'Говори — слова появятся здесь в реальном времени…')}</p>`;
+  } else if (mode === 'thinking') {
+    const q = ai.pending?.text || '';
+    cardHtml = `<div class="vo-card-lbl">Твой вопрос</div><p class="vo-card-txt">${esc(q || 'Формулирую ответ…')}</p>`;
+  } else if (mode === 'speaking' || mode === 'paused' || mode === 'loading') {
+    const snippet = aiVoice.chunks[aiVoice.chunkIdx] || cleanChatSpeech(aiVoice.rawText);
+    cardHtml = `<div class="vo-card-lbl">${esc(teacher.short)}${totalChunks > 1 ? ` · ${curChunk}/${totalChunks}` : ''}</div><p class="vo-card-txt">${esc(snippet)}</p>`;
+  } else if (lastModel?.error) {
+    cardHtml = `<div class="vo-card-lbl">Ошибка</div><p class="vo-card-txt">${esc(lastModel.content)}</p>${lastModel.retry ? `<div class="mt10"><button type="button" class="btn small primary" data-act="ai-voice-retry">${icon('refresh', 'sm')} Повторить отправку</button></div>` : ''}`;
+  } else if (lastModel?.content) {
+    const clean = cleanChatSpeech(lastModel.content);
+    cardHtml = `<div class="vo-card-lbl">Последний ответ</div><p class="vo-card-txt">${esc(clean.slice(0, 320))}${clean.length > 320 ? '…' : ''}</p>`;
+  } else {
+    cardHtml = `<div class="vo-card-lbl">${esc(teacher.badge)}</div><p class="vo-card-txt">${esc(teacher.hello)}</p>`;
+  }
+
+  const leftIcon = mode === 'speaking' ? 'pause' : (mode === 'paused' ? 'play' : 'volume');
+  const leftLabel = mode === 'speaking' ? 'Пауза' : (mode === 'paused' ? 'Слушать' : 'Послушать');
+  const micLabel = mode === 'listening' ? 'Отправить' : (mode === 'speaking' || mode === 'loading' ? 'Сказать' : 'Говорить');
+
+  box.className = `voice-overlay ${mode}`;
+  box.style.setProperty('--tc', teacher.color);
+  box.innerHTML = `<div class="vo-stage">
+    <div class="vo-top">
+      <label class="vo-t-pick" title="Выбрать учителя">
+        <span class="vo-t-ic">${icon(teacher.icon, 'sm')}</span>
+        <select id="vo-teacher" aria-label="Учитель">${AI_TEACHERS.map(t => `<option value="${t.id}" ${t.id === teacher.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
+      </label>
+      <button type="button" class="vo-min-btn" data-act="ai-voice-collapse" title="Свернуть в чат">${icon('chats', 'sm')}<span>В чат</span></button>
+    </div>
+
+    <div class="vo-center">
+      <div class="vo-orb-wrap">
+        <div class="vo-aura" aria-hidden="true"></div>
+        <div class="vo-ring r1" aria-hidden="true"></div>
+        <div class="vo-ring r2" aria-hidden="true"></div>
+        <div class="vo-ring r3" aria-hidden="true"></div>
+        <div class="vo-orb">
+          <div class="vo-orb-in">
+            ${mode === 'speaking'
+              ? '<div class="vo-eq orb-eq on" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>'
+              : mode === 'listening'
+                ? icon('mic')
+                : mode === 'thinking' || mode === 'loading'
+                  ? '<div class="vo-think-dots" aria-hidden="true"><i></i><i></i><i></i></div>'
+                  : icon(teacher.icon)}
+          </div>
+        </div>
+      </div>
+      <div class="vo-status">
+        <div class="vo-title">${esc(stateTitle)}</div>
+        <div class="vo-sub">${esc(stateSub)}</div>
+      </div>
+      <div class="vo-card">${cardHtml}</div>
+    </div>
+
+    <div class="vo-bottom">
+      <div class="vo-pills">
+        <button type="button" class="vo-pill ${prefs.voiceLang === 'en-US' ? 'on' : ''}" data-act="ai-voice-lang" title="Переключить язык распознавания речи">${prefs.voiceLang === 'en-US' ? 'EN · IELTS' : 'RU · Русский'}</button>
+        <button type="button" class="vo-pill" data-act="ai-voice-rate" title="Скорость голоса">${prefs.voiceRate}×</button>
+        <label class="vo-pill vo-voice-pick" title="Выбрать голос ИИ">
+          ${icon('volume', 'sm')}
+          <select id="vo-voice" aria-label="Голос">${callVoices().map(([id, label]) => `<option value="${id}" ${id === curVoice ? 'selected' : ''}>${esc(label.split('—')[0].trim())}</option>`).join('')}</select>
+        </label>
+        <button type="button" class="vo-pill ${prefs.voiceAutoLoop ? 'on' : ''}" data-act="ai-voice-loop" title="Автоматически включать микрофон после ответа ИИ">${prefs.voiceAutoLoop ? 'Автодиалог ✓' : 'Вручную'}</button>
+      </div>
+      ${!hasSR ? `<form id="vo-text-form" class="vo-text-form"><input name="vq" placeholder="Напиши вопрос — учитель ответит вслух…" maxlength="2000" ${ai.busy ? 'disabled' : ''}><button type="submit" class="btn primary small" ${ai.busy ? 'disabled' : ''}>${icon('send', 'sm')}</button></form>` : ''}
+      <div class="vo-dock">
+        <div class="vo-act-col">
+          <button type="button" class="vo-btn sec" data-act="ai-voice-toggle" aria-label="${leftLabel}">${icon(leftIcon)}</button>
+          <span>${leftLabel}</span>
+        </div>
+        <div class="vo-act-col">
+          <button type="button" class="vo-btn main ${mode === 'listening' ? 'rec' : ''}" data-act="ai-voice-mic" ${ai.busy || !hasSR ? 'disabled' : ''} aria-label="${micLabel}">${icon(mode === 'listening' ? 'send' : 'mic')}</button>
+          <span>${micLabel}</span>
+        </div>
+        <div class="vo-act-col">
+          <button type="button" class="vo-btn end" data-act="ai-voice-close" aria-label="Завершить">${icon('x')}</button>
+          <span>Завершить</span>
+        </div>
+      </div>
+    </div>
+  </div>`;
 }
 
 // ---------- Мотивационные письма и импульс дня ----------
@@ -3605,9 +4467,11 @@ function callVoices() {
   return [
     ['Charon', 'Артём — спокойный, уверенный (мужской)'],
     ['Orus', 'Максим — глубокий, тёплый (мужской)'],
+    ['Fenrir', 'Дмитрий — строгий, собранный (мужской)'],
     ['Puck', 'Даниил — бодрый, дружелюбный (мужской)'],
     ['Algieba', 'Алексей — мягкий, естественный (мужской)'],
     ['Aoede', 'Анна — тёплый, естественный (женский)'],
+    ['Kore', 'Ева — чёткий, академический (женский)'],
     ['Zephyr', 'Алина — лёгкий, мягкий (женский)'],
   ];
 }
@@ -4005,6 +4869,8 @@ function startIncomingCall(call, opt = {}) {
   const prevAt = callUI.lastHandled.get(key) || 0;
   if (!opt.manual && call.id !== 'test' && Date.now() - prevAt < 120000) return;
   callUI.lastHandled.set(key, Date.now());
+  if (aiVoice.overlay) closeVoiceStudio({ keepAudio: false });
+  else stopAiVoice({ silent: true });
   endCall();
   const msg = call.message || call.speech || call.body || call.title || 'Пора переходить к делам!';
   callUI.active = {

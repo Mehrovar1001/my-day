@@ -18,7 +18,7 @@
   <link rel="stylesheet" href="css/style.css">
   <script>try { if (sessionStorage.getItem('myday:splash') === '1' || /[?&](call|snooze)=/.test(location.search)) document.documentElement.classList.add('no-splash'); } catch (e) {}</script>
   <style>.no-splash #splash { display: none !important; }</style>
-  <script>window.APP_VERSION = '3.1.1';</script>
+  <script>window.APP_VERSION = '3.2.0';</script>
 </head>
 <body>
   <div class="bgfx" aria-hidden="true"></div>
@@ -141,6 +141,7 @@
   </nav>
   <div id="modal" class="modal" hidden></div>
   <div id="call-overlay" class="call-overlay" hidden></div>
+  <div id="voice-overlay" class="voice-overlay" hidden></div>
   <script src="vendor/supabase.js"></script>
   <script type="module" src="js/app.js"></script>
 </body>
