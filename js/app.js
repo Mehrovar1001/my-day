@@ -1997,7 +1997,80 @@ document.addEventListener('click', async e => {
         ai.chatId = ai.pending.chatId; ai.msgs = ai.pending.msgs; ai.view = 'chat'; renderAI(); break;
       }
       stopAiVoice();
+      const targetChat = ai.chats.find(x => x.id === cid);
+      const chatTid = targetChat ? chatTeacherId(targetChat) : null;
+      if (!ai.busy && chatTid && aiPrefs().teacher !== chatTid) saveAiPrefs({ teacher: chatTid });
       setChat(cid); ai.view = 'chat'; ai.msgs = []; renderAI(); await loadMessages(); renderAI(); break;
+    }
+    case 'ai-chat-filter': {
+      const f = el.dataset.f || 'all';
+      ai.chatFilter = (f === 'all' || AI_TEACHERS.some(t => t.id === f)) ? f : 'all';
+      lsSet('myday:ai-chat-filter', ai.chatFilter);
+      renderAI();
+      break;
+    }
+    case 'ai-chat-group': {
+      ai.chatGroup = el.dataset.g === 'recent' ? 'recent' : 'teacher';
+      lsSet('myday:ai-chat-group', ai.chatGroup);
+      renderAI();
+      break;
+    }
+    case 'ai-group-toggle': {
+      const tid = el.dataset.id; if (!tid) break;
+      ai.collapsedGroups = { ...(ai.collapsedGroups || {}), [tid]: !ai.collapsedGroups?.[tid] };
+      lsSet('myday:ai-chat-collapsed', ai.collapsedGroups);
+      renderAI();
+      break;
+    }
+    case 'ai-new-for-teacher': {
+      const t = AI_TEACHERS.find(x => x.id === el.dataset.id); if (!t) break;
+      saveAiPrefs({ teacher: t.id });
+      if (ai.busy && ai.pending) {
+        ai.chatId = ai.pending.chatId; ai.msgs = ai.pending.msgs; ai.view = 'chat';
+        renderAI();
+        toast(`Учитель переключён на ${t.short} — текущий ответ сохраняется ⏳`);
+        break;
+      }
+      stopAiVoice();
+      setChat(null); ai.fresh = true; ai.msgs = []; ai.view = 'chat';
+      renderAI();
+      toast(`Новый чат · ${t.name}`);
+      setTimeout(() => $('#ai-q')?.focus(), 50);
+      break;
+    }
+    case 'ai-chat-move': {
+      const c = ai.chats.find(x => x.id === el.dataset.id); if (!c) break;
+      const curTid = chatTeacherId(c);
+      modal('Перенести чат в папку учителя', `<p class="small muted mb6">Чат «${esc(c.title)}»</p>
+        <div class="chat-move-list">${AI_TEACHERS.map(t => `<button type="button" class="chat-move-opt ${t.id === curTid ? 'on' : ''}" style="--tc:${t.color}" data-act="ai-chat-move-pick" data-chat="${c.id}" data-teacher="${t.id}">
+          <span class="chat-move-ic">${icon(t.icon, 'sm')}</span>
+          <span class="grow"><b>${esc(t.name)}</b><small class="muted">${esc(t.badge)}</small></span>
+          ${t.id === curTid ? `<span class="chat-move-chk">${icon('check', 'sm')}</span>` : ''}
+        </button>`).join('')}</div>`, null);
+      break;
+    }
+    case 'ai-chat-move-pick': {
+      const cid = el.dataset.chat, tid = el.dataset.teacher;
+      const c = ai.chats.find(x => x.id === cid);
+      const t = AI_TEACHERS.find(x => x.id === tid);
+      if (!c || !t) break;
+      const prev = chatTeacherId(c);
+      c.teacher = t.id;
+      closeModal();
+      if (ai.collapsedGroups?.[t.id]) {
+        ai.collapsedGroups = { ...(ai.collapsedGroups || {}), [t.id]: false };
+        lsSet('myday:ai-chat-collapsed', ai.collapsedGroups);
+      }
+      renderAI();
+      const { error } = await sb.from('ai_chats').update({ teacher: t.id }).eq('id', c.id);
+      if (error) {
+        c.teacher = prev; renderAI(); toast('Не удалось перенести чат');
+      } else {
+        if (ai.chatId === c.id && !ai.busy) saveAiPrefs({ teacher: t.id });
+        await loadChats(); renderAI();
+        toast(`Перенесено в папку «${t.short}»`);
+      }
+      break;
     }
     case 'ai-back-pending': {
       if (!ai.pending) { ai.view = 'chat'; renderAI(); break; }
@@ -2489,6 +2562,9 @@ const MODEL_NAMES = {
 const modelName = m => MODEL_NAMES[m] || m;
 const ai = {
   open: false, view: 'chat', msgs: [], chats: [], memory: [], status: null, busy: false, pending: null, rec: null, loaded: false, q: '',
+  chatFilter: lsGet('myday:ai-chat-filter', 'all'), // 'all' | teacherId
+  chatGroup: lsGet('myday:ai-chat-group', 'teacher'), // 'teacher' | 'recent'
+  collapsedGroups: lsGet('myday:ai-chat-collapsed', {}),
   att: [], urls: {}, // вложения к следующему сообщению; ссылки на просмотр файлов из истории
   // при каждом новом входе в приложение — новый чат (прошлые остаются в «Чаты»); при перезагрузке страницы во время работы чат сохраняется
   chatId: (() => { try { return sessionStorage.getItem('myday:ai-chat') || null; } catch { return null; } })(), model: lsGet('myday:ai-model', 'auto'),
@@ -2575,14 +2651,19 @@ function aiContext() {
   if (rules.length) out.push('  Программы «Если — То»: ' + rules.slice(0, 6).map(r => `ЕСЛИ ${r.trigger} → ТО ${r.action}`).join(' | '));
   return out.join('\n');
 }
+function chatTeacherId(c) {
+  return c && AI_TEACHERS.some(t => t.id === c.teacher) ? c.teacher : 'brain';
+}
 async function loadChats() {
-  const r = await sb.from('ai_chats').select('id,title,pinned,updated_at').order('pinned', { ascending: false }).order('updated_at', { ascending: false }).limit(200);
-  if (!r.error) ai.chats = r.data || [];
+  let r = await sb.from('ai_chats').select('id,title,pinned,teacher,updated_at').order('pinned', { ascending: false }).order('updated_at', { ascending: false }).limit(200);
+  if (r.error) r = await sb.from('ai_chats').select('id,title,pinned,updated_at').order('pinned', { ascending: false }).order('updated_at', { ascending: false }).limit(200);
+  if (!r.error) ai.chats = (r.data || []).map(c => ({ ...c, teacher: chatTeacherId(c) }));
   if (ai.chatId && !ai.chats.some(c => c.id === ai.chatId)) setChat(null);
 }
 async function loadMessages() {
   if (!ai.chatId) { ai.msgs = []; return; }
-  const r = await sb.from('ai_messages').select('role,content,model,actions,failed,sources,files,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
+  let r = await sb.from('ai_messages').select('role,content,model,teacher,actions,failed,sources,files,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
+  if (r.error) r = await sb.from('ai_messages').select('role,content,model,actions,failed,sources,files,created_at').eq('chat_id', ai.chatId).order('created_at', { ascending: true }).limit(200);
   ai.msgs = r.error ? [] : r.data || [];
   await signFiles(ai.msgs.flatMap(m => m.files || []));
 }
@@ -2874,16 +2955,107 @@ function renderAI(opt = {}) {
 
   if (ai.view === 'chats') {
     const q = ai.q.trim().toLowerCase();
-    const list = ai.chats.filter(c => !q || c.title.toLowerCase().includes(q));
-    el.innerHTML = `${head}${playerBar}<div class="ai-side">
-      <label class="ai-search">${icon('search', 'sm')}<input id="ai-search" placeholder="Поиск по чатам" value="${esc(ai.q)}"></label>
-      <button class="btn primary wide" data-act="ai-new">${icon('newChat')} Новый чат</button>
-      <div class="chat-list">${list.map(c => `<div class="chat-item ${c.id === ai.chatId ? 'cur' : ''} ${c.pinned ? 'pinned' : ''}">
-          <button class="chat-open" data-act="ai-open-chat" data-id="${c.id}">${c.pinned ? icon('pin', 'sm pinned-ic') : icon('chats', 'sm')}<span class="grow">${esc(c.title)}</span><span class="small muted">${shortDate(c.updated_at)}</span></button>
+    const validFilter = ai.chatFilter === 'all' || AI_TEACHERS.some(t => t.id === ai.chatFilter) ? ai.chatFilter : 'all';
+    const filterTeacher = validFilter === 'all' ? null : activeTeacher(validFilter);
+    const groupMode = ai.chatGroup === 'recent' ? 'recent' : 'teacher';
+    const counts = Object.fromEntries(AI_TEACHERS.map(t => [t.id, 0]));
+    ai.chats.forEach(c => { const tid = chatTeacherId(c); counts[tid] = (counts[tid] || 0) + 1; });
+    const searchFiltered = ai.chats.filter(c => {
+      if (!q) return true;
+      const t = activeTeacher(chatTeacherId(c));
+      return c.title.toLowerCase().includes(q) || t.name.toLowerCase().includes(q) || t.short.toLowerCase().includes(q);
+    });
+    const list = filterTeacher ? searchFiltered.filter(c => chatTeacherId(c) === filterTeacher.id) : searchFiltered;
+    const renderChatItem = (c, showTag) => {
+      const ct = activeTeacher(chatTeacherId(c));
+      return `<div class="chat-item ${c.id === ai.chatId ? 'cur' : ''} ${c.pinned ? 'pinned' : ''}" style="--tc:${ct.color}">
+          <button class="chat-open" data-act="ai-open-chat" data-id="${c.id}">
+            ${c.pinned ? icon('pin', 'sm pinned-ic') : (showTag ? `<span class="chat-t-dot">${icon(ct.icon, 'sm')}</span>` : icon('chats', 'sm'))}
+            <span class="grow chat-open-txt">
+              <span class="chat-open-title">${esc(c.title)}</span>
+              <span class="chat-open-sub">${showTag ? `<span class="chat-t-tag">${esc(ct.short)}</span>` : ''}<span class="small muted chat-open-date">${shortDate(c.updated_at)}</span></span>
+            </span>
+          </button>
+          <button class="icon-btn sm" data-act="ai-chat-move" data-id="${c.id}" aria-label="Перенести в папку учителя" title="Перенести к другому учителю">${icon('folder')}</button>
           <button class="icon-btn sm ${c.pinned ? 'on' : ''}" data-act="ai-pin" data-id="${c.id}" aria-label="${c.pinned ? 'Открепить' : 'Закрепить'}" title="${c.pinned ? 'Открепить' : 'Закрепить'}">${icon('pin')}</button>
           <button class="icon-btn sm" data-act="ai-rename" data-id="${c.id}" aria-label="Переименовать" title="Переименовать">${icon('edit')}</button>
           <button class="icon-btn sm" data-act="ai-del-chat" data-id="${c.id}" aria-label="Удалить" title="Удалить">${icon('trash')}</button>
-        </div>`).join('') || `<p class="muted small center">${q ? 'Ничего не найдено' : 'Пока нет чатов — начни новый разговор.'}</p>`}</div>
+        </div>`;
+    };
+
+    let bodyHtml = '';
+    if (filterTeacher) {
+      bodyHtml = `<div class="chat-focus-head" style="--tc:${filterTeacher.color}">
+          <span class="chat-g-ic">${icon(filterTeacher.icon, 'sm')}</span>
+          <div class="grow">
+            <b>${esc(filterTeacher.name)}</b>
+            <div class="small muted">${list.length ? `Чатов в папке: ${list.length}` : 'Пока нет чатов в этой папке'}</div>
+          </div>
+          <button type="button" class="btn small ghost" data-act="ai-chat-filter" data-f="all">Все учителя</button>
+        </div>
+        <div class="chat-list">${list.map(c => renderChatItem(c, false)).join('') || `<div class="chat-empty-box">
+          <p class="muted small">${q ? `По запросу «${esc(ai.q)}» в папке «${esc(filterTeacher.short)}» ничего не найдено.` : `В папке «${esc(filterTeacher.name)}» пока пусто — начни первый урок!`}</p>
+          ${!q ? `<button type="button" class="btn small primary" data-act="ai-new-for-teacher" data-id="${filterTeacher.id}">${icon('newChat', 'sm')} Начать чат · ${esc(filterTeacher.short)}</button>` : ''}
+        </div>`}</div>`;
+    } else if (groupMode === 'teacher') {
+      const byTeacher = new Map();
+      list.forEach(c => {
+        const tid = chatTeacherId(c);
+        if (!byTeacher.has(tid)) byTeacher.set(tid, []);
+        byTeacher.get(tid).push(c);
+      });
+      const filled = AI_TEACHERS
+        .filter(t => (byTeacher.get(t.id) || []).length > 0)
+        .map(t => {
+          const items = byTeacher.get(t.id);
+          const latest = items.reduce((mx, x) => (!mx || String(x.updated_at || '') > mx ? String(x.updated_at || '') : mx), '');
+          const hasCur = items.some(x => x.id === ai.chatId);
+          return { t, items, latest, hasCur };
+        })
+        .sort((a, b) => String(b.latest).localeCompare(String(a.latest)));
+      const emptyTeachers = !q ? AI_TEACHERS.filter(t => !counts[t.id]) : [];
+      bodyHtml = filled.length
+        ? `<div class="chat-groups">${filled.map(({ t, items, hasCur }) => {
+            const collapsed = !q && !!ai.collapsedGroups?.[t.id];
+            return `<section class="chat-group ${collapsed ? 'collapsed' : ''} ${hasCur ? 'has-cur' : ''}" style="--tc:${t.color}" data-teacher-group="${t.id}">
+              <div class="chat-g-head">
+                <button type="button" class="chat-g-toggle" data-act="ai-group-toggle" data-id="${t.id}" aria-expanded="${!collapsed}">
+                  <span class="chat-g-ic">${icon(t.icon, 'sm')}</span>
+                  <span class="chat-g-name grow"><b>${esc(t.name)}</b><span class="chat-g-cnt">${items.length}</span></span>
+                  <span class="chat-g-chev">${icon(collapsed ? 'chevR' : 'chevD', 'sm')}</span>
+                </button>
+                <button type="button" class="icon-btn sm chat-g-add" data-act="ai-new-for-teacher" data-id="${t.id}" aria-label="Новый чат · ${esc(t.name)}" title="Новый чат · ${esc(t.name)}">${icon('plus', 'sm')}</button>
+              </div>
+              ${collapsed ? '' : `<div class="chat-list">${items.map(c => renderChatItem(c, false)).join('')}</div>`}
+            </section>`;
+          }).join('')}</div>`
+        : `<p class="muted small center">${q ? 'Ничего не найдено' : 'Пока нет чатов — начни новый разговор.'}</p>`;
+      if (emptyTeachers.length) {
+        bodyHtml += `<div class="chat-empty-teachers">
+          <div class="small muted">Другие учителя — начни первый чат:</div>
+          <div class="chat-et-row">${emptyTeachers.map(t => `<button type="button" class="chat-et-pill" style="--tc:${t.color}" data-act="ai-new-for-teacher" data-id="${t.id}">${icon(t.icon, 'sm')}<span>${esc(t.short)}</span>${icon('plus', 'sm')}</button>`).join('')}</div>
+        </div>`;
+      }
+    } else {
+      bodyHtml = `<div class="chat-list">${list.map(c => renderChatItem(c, true)).join('') || `<p class="muted small center">${q ? 'Ничего не найдено' : 'Пока нет чатов — начни новый разговор.'}</p>`}</div>`;
+    }
+
+    el.innerHTML = `${head}${playerBar}<div class="ai-side">
+      <div class="chat-bar">
+        <label class="ai-search grow">${icon('search', 'sm')}<input id="ai-search" placeholder="Поиск по чатам или учителям" value="${esc(ai.q)}"></label>
+        <div class="chat-mode-seg" role="group" aria-label="Сортировка чатов">
+          <button type="button" class="${groupMode === 'teacher' ? 'on' : ''}" data-act="ai-chat-group" data-g="teacher" title="Сгруппировать по папкам учителей">${icon('folder', 'sm')}<span>Учителя</span></button>
+          <button type="button" class="${groupMode === 'recent' ? 'on' : ''}" data-act="ai-chat-group" data-g="recent" title="Все чаты по дате">${icon('chats', 'sm')}<span>По дате</span></button>
+        </div>
+      </div>
+      <div class="chat-t-strip" role="tablist" aria-label="Фильтр по учителям">
+        <button type="button" role="tab" aria-selected="${validFilter === 'all'}" class="chat-t-pill ${validFilter === 'all' ? 'on' : ''}" data-act="ai-chat-filter" data-f="all"><span>Все</span><i>${ai.chats.length}</i></button>
+        ${AI_TEACHERS.map(t => `<button type="button" role="tab" aria-selected="${validFilter === t.id}" class="chat-t-pill ${validFilter === t.id ? 'on' : ''} ${!counts[t.id] ? 'zero' : ''}" style="--tc:${t.color}" data-act="ai-chat-filter" data-f="${t.id}">${icon(t.icon, 'sm')}<span>${esc(t.short)}</span><i>${counts[t.id] || 0}</i></button>`).join('')}
+      </div>
+      ${filterTeacher
+        ? `<button class="btn primary wide chat-new-cta" style="--tc:${filterTeacher.color}" data-act="ai-new-for-teacher" data-id="${filterTeacher.id}">${icon('newChat')} Новый чат · ${esc(filterTeacher.name)}</button>`
+        : `<button class="btn primary wide" data-act="ai-new">${icon('newChat')} Новый чат · ${esc(teacher.short)}</button>`}
+      ${bodyHtml}
     </div>`;
     const si = $('#ai-search'); si?.addEventListener('input', () => { ai.q = si.value; const pos = si.selectionStart; renderAI(); const n = $('#ai-search'); n.focus(); n.setSelectionRange(pos, pos); });
     return;
@@ -3155,7 +3327,7 @@ async function sendAI(text, opts = {}) {
   req.msgs.push(replyMsg);
   const replyIdx = req.msgs.length - 1;
   if (savedChatId && !ai.chats.some(c => c.id === savedChatId)) {
-    ai.chats.unshift({ id: savedChatId, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, updated_at: new Date().toISOString() });
+    ai.chats.unshift({ id: savedChatId, title: r.title || text.slice(0, 48) || '📎 Файл', pinned: false, teacher: chatTeacherId({ teacher: r.chat_teacher || prefs.teacher }), updated_at: new Date().toISOString() });
   }
   const stillHere = ai.msgs === req.msgs;
   if (stillHere) {

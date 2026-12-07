@@ -1235,9 +1235,14 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   // ---- чат ----
   let chatId: string | null = typeof body.chat_id === 'string' ? body.chat_id : null;
   let chatTitle = '';
+  let chatTeacher: TeacherId | null = null;
   if (chatId) {
-    const c = await db.from('ai_chats').select('id,title').eq('id', chatId).maybeSingle();
-    if (!c.data) chatId = null; else chatTitle = c.data.title;
+    const c = await db.from('ai_chats').select('id,title,teacher').eq('id', chatId).maybeSingle();
+    if (!c.data) chatId = null; else {
+      chatTitle = c.data.title;
+      const t = c.data.teacher as TeacherId;
+      chatTeacher = Object.prototype.hasOwnProperty.call(TEACHERS, t) ? t : null;
+    }
   }
   const first = typeof body.model === 'string' && CHOOSABLE.includes(body.model) ? body.model : undefined;
 
@@ -1266,10 +1271,11 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     journal_last_7_days: journal.data, checked_steps_per_day_last_7: doneByDay,
     ...(owner ? { ielts_mock_tests: mocks.data, universities: unis.data } : {}),
   };
-  const others = await db.from('ai_chats').select('id,title,updated_at').order('updated_at', { ascending: false }).limit(8);
+  const others = await db.from('ai_chats').select('id,title,teacher,updated_at').order('updated_at', { ascending: false }).limit(8);
   const otherChats = (others.data || []).filter((c: { id: string }) => c.id !== chatId).slice(0, 6)
-    .map((c: { title: string; updated_at: string }) => `- «${c.title}» (${String(c.updated_at).slice(0, 10)})`).join('\n');
+    .map((c: { title: string; teacher?: string; updated_at: string }) => `- «${c.title}»${c.teacher && TEACHERS[c.teacher as TeacherId] ? ` [${TEACHERS[c.teacher as TeacherId].name}]` : ''} (${String(c.updated_at).slice(0, 10)})`).join('\n');
   const prefs = normalizeAiPrefs(body.ai_prefs, prof.data?.settings?.ai_prefs);
+  if (!chatTeacher) chatTeacher = prefs.teacher;
   const system = buildSystem({ why: prof.data?.settings?.why, name: prof.data?.name, now, owner, memory: mem.data || [], snapshot, context: body.context, otherChats, prefs });
 
   // история: старые → новые; первая реплика должна быть от пользователя
@@ -1307,7 +1313,8 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   if (!chatId) {
     const named = message || ('📎 ' + files.map(f => f.name).join(', '));
     chatTitle = named.replace(/\s+/g, ' ').slice(0, 48) + (named.length > 48 ? '…' : '');
-    const c = await db.from('ai_chats').insert({ user_id: user.id, title: chatTitle, updated_at: userIso }).select('id').single();
+    chatTeacher = prefs.teacher;
+    const c = await db.from('ai_chats').insert({ user_id: user.id, title: chatTitle, teacher: chatTeacher, updated_at: userIso }).select('id').single();
     chatId = c.data?.id || null;
   } else {
     await db.from('ai_chats').update({ updated_at: userIso }).eq('id', chatId);
@@ -1326,7 +1333,7 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
     const msg = String((e as Error).message || e);
     const trace = (e as { log?: string[] }).log?.join(' | ') || '';
     console.error('gemini', msg, trace);
-    return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, unlimited, used, limit, chat_id: chatId, title: chatTitle, saved_user_msg: savedUserMsg }, 502);
+    return json({ error: /high demand|overloaded|timeout|unavailable|429|quota/i.test(msg) ? 'busy' : 'gemini', detail: msg, owner, unlimited, used, limit, chat_id: chatId, title: chatTitle, chat_teacher: chatTeacher, saved_user_msg: savedUserMsg }, 502);
   }
 
   // считаем только успешные запросы
@@ -1335,9 +1342,9 @@ ${(mem0.data || []).map((m: { fact: string }) => '- ' + m.fact).join('\n') || '(
   if (chatId) {
     await db.from('ai_chats').update({ updated_at: replyIso }).eq('id', chatId);
     await db.from('ai_messages').insert({
-      user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model,
+      user_id: user.id, chat_id: chatId, role: 'model', content: r.reply, model: r.model, teacher: prefs.teacher,
       actions: r.actions.length ? r.actions : null, failed: r.failed.length ? r.failed : null, sources: r.sources.length ? r.sources : null, created_at: replyIso,
     });
   }
-  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, client_actions: r.clientActions || [], changed: r.actions.length > 0, owner, unlimited, used: owner ? used : used + 1, limit, model: r.model, teacher: prefs.teacher, chat_id: chatId, title: chatTitle, saved_user_msg: savedUserMsg });
+  return json({ reply: r.reply, actions: r.actions, failed: [...failedFiles.map(x => 'файл не прочитан — ' + x), ...r.failed], sources: r.sources, client_actions: r.clientActions || [], changed: r.actions.length > 0, owner, unlimited, used: owner ? used : used + 1, limit, model: r.model, teacher: prefs.teacher, chat_id: chatId, title: chatTitle, chat_teacher: chatTeacher, saved_user_msg: savedUserMsg });
 });

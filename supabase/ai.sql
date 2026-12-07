@@ -97,6 +97,23 @@ create policy "own rows" on public.ai_messages for all to authenticated
   using ((select auth.uid()) = user_id)
   with check ((select auth.uid()) = user_id and (chat_id is null or exists (select 1 from public.ai_chats c where c.id = chat_id and c.user_id = (select auth.uid()))));
 
+alter table public.ai_chats add column if not exists teacher text not null default 'brain';
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'ai_chats_teacher_check' and conrelid = 'public.ai_chats'::regclass) then
+    alter table public.ai_chats add constraint ai_chats_teacher_check check (teacher in ('brain','ielts','cs','psych','motivation','selfdev','comms'));
+  end if;
+end $$;
+create index if not exists ai_chats_user_teacher_idx on public.ai_chats(user_id, teacher, pinned desc, updated_at desc);
+
+alter table public.ai_messages add column if not exists teacher text;
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'ai_messages_teacher_check' and conrelid = 'public.ai_messages'::regclass) then
+    alter table public.ai_messages add constraint ai_messages_teacher_check check (teacher is null or teacher in ('brain','ielts','cs','psych','motivation','selfdev','comms'));
+  end if;
+end $$;
+
 -- перенос старой переписки в чат «Первый чат»
 insert into public.ai_chats (user_id, title, created_at, updated_at)
 select m.user_id, 'Первый чат', min(m.created_at), max(m.created_at) from public.ai_messages m
